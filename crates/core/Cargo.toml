@@ -1,0 +1,13 @@
+[package]
+name = "lexq-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+memmap2.workspace = true
+bytemuck.workspace = true
+xxhash-rust.workspace = true

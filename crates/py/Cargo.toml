@@ -1,0 +1,17 @@
+[package]
+name = "lexq-py"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+lexq-core = { path = "../core" }
+lexq-verify = { path = "../verify" }
+lexq-gen = { path = "../gen" }
+rayon.workspace = true

@@ -1,0 +1,1398 @@
+use std::collections::{BTreeMap, HashSet};
+
+use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
+use lexq_core::{
+    RationalQty, count_sentences_bytes, count_words_bytes, has_forbidden_tag, is_valid_en_text,
+};
+
+use crate::extract::extract_rlvr_answer;
+use crate::json::{JsonVal, parse_json_bytes};
+use crate::spec::{
+    JsonExpectedVal, JsonFieldType, LexqErrorKind, NliLabel, VerifierSpec, VerifyResult,
+};
+
+/// Reusable scratch buffers for zero-allocation hot-loop verification.
+#[derive(Default)]
+pub struct VerifyScratch {
+    pub norm_a: String,
+    pub norm_b: String,
+    pub tokens_a: Vec<String>,
+    pub tokens_b: Vec<String>,
+}
+
+impl VerifyScratch {
+    pub fn new() -> Self {
+        Self {
+            norm_a: String::with_capacity(512),
+            norm_b: String::with_capacity(512),
+            tokens_a: Vec::with_capacity(32),
+            tokens_b: Vec::with_capacity(32),
+        }
+    }
+}
+
+pub fn verify_response(response: &str, spec: &VerifierSpec) -> VerifyResult {
+    let mut scratch = VerifyScratch::new();
+    verify_bytes(response.as_bytes(), spec, &mut scratch)
+}
+
+pub fn verify_with_steps(
+    response: &[u8],
+    steps: Option<&[&str]>,
+    spec: &VerifierSpec,
+    scratch: &mut VerifyScratch,
+) -> VerifyResult {
+    let mut res = verify_bytes(response, spec, scratch);
+    if !res.format_ok {
+        return res;
+    }
+    if let Some(st) = steps
+        && st.len() >= 2 {
+            let prm = crate::prm::score_lexq_steps(st, Some(spec));
+            res.prm_score = prm.overall_score;
+            res.first_error_step = prm.first_error_step;
+            if let Some(err_idx) = prm.first_error_step
+                && let Some(sc) = prm.steps.get(err_idx)
+                    && (sc.error_kind == LexqErrorKind::ForbiddenTag
+                        || sc.error_kind == LexqErrorKind::NonEnglishText)
+                    {
+                        res.format_ok = false;
+                        res.outcome_ok = false;
+                        res.error_kind = sc.error_kind;
+                    }
+        }
+    res
+}
+
+pub fn verify_bytes(
+    response: &[u8],
+    spec: &VerifierSpec,
+    scratch: &mut VerifyScratch,
+) -> VerifyResult {
+    let Ok(resp_str) = core::str::from_utf8(response) else {
+        return fail_format(LexqErrorKind::ParseFailure);
+    };
+
+    if has_forbidden_tag(response) {
+        return fail_format(LexqErrorKind::ForbiddenTag);
+    }
+
+    if !is_valid_en_text(response) {
+        return fail_format(LexqErrorKind::NonEnglishText);
+    }
+
+    let res = match spec {
+        VerifierSpec::ExactLabel {
+            expected,
+            allowed_labels,
+            case_sensitive,
+        } => grade_exact_label(resp_str, expected, allowed_labels, *case_sensitive, scratch),
+        VerifierSpec::ExactIntOrYear {
+            expected,
+            allow_year_suffix,
+            min_val,
+            max_val,
+        } => grade_exact_int_or_year(resp_str, *expected, *allow_year_suffix, *min_val, *max_val),
+        VerifierSpec::ExactEntityAlias {
+            canonical,
+            aliases,
+            case_sensitive,
+        } => grade_exact_entity_alias(resp_str, canonical, aliases, *case_sensitive, scratch),
+        VerifierSpec::OrderedList {
+            expected,
+            allow_alias_per_slot,
+            require_strict_order,
+        } => grade_ordered_list(resp_str, expected, allow_alias_per_slot, *require_strict_order, scratch),
+        VerifierSpec::KeyValueMap {
+            expected,
+            aliases,
+            require_all_keys,
+        } => grade_key_value_map(resp_str, expected, aliases, *require_all_keys, scratch),
+        VerifierSpec::NliWithSpan {
+            label,
+            passage,
+            gold_spans,
+            max_span_chars,
+            max_passage_ratio,
+            forbidden_leak_terms,
+        } => grade_nli_with_span(
+            resp_str,
+            *label,
+            passage,
+            gold_spans,
+            *max_span_chars,
+            *max_passage_ratio,
+            forbidden_leak_terms,
+            scratch,
+        ),
+        VerifierSpec::AbstentionCheck {
+            should_abstain,
+            expected_answer,
+            aliases,
+            abstention_phrases,
+            passage: _,
+            forbidden_leak_terms,
+        } => grade_abstention(
+            resp_str,
+            *should_abstain,
+            expected_answer.as_deref(),
+            aliases,
+            abstention_phrases,
+            forbidden_leak_terms,
+            scratch,
+        ),
+        VerifierSpec::StrictJsonSchema {
+            required_keys,
+            allow_extra_keys,
+            exact_values,
+        } => grade_strict_json(resp_str, required_keys, *allow_extra_keys, exact_values.as_ref()),
+        VerifierSpec::ConstraintBundle {
+            min_words,
+            max_words,
+            exact_sentences,
+            min_sentences,
+            max_sentences,
+            exact_items,
+            must_include,
+            must_exclude,
+            require_acrostic,
+            require_sorted,
+            ending_punct,
+        } => grade_constraint_bundle(
+            resp_str,
+            *min_words,
+            *max_words,
+            *exact_sentences,
+            *min_sentences,
+            *max_sentences,
+            *exact_items,
+            must_include,
+            must_exclude,
+            require_acrostic.as_deref(),
+            *require_sorted,
+            *ending_punct,
+            scratch,
+        ),
+        VerifierSpec::ExactQty {
+            expected_num,
+            expected_den,
+            unit,
+            rel_tol_num,
+            rel_tol_den,
+            abs_tol_num,
+            abs_tol_den,
+            allow_equivalent_units,
+        } => grade_exact_qty(
+            resp_str,
+            *expected_num,
+            *expected_den,
+            unit,
+            *rel_tol_num,
+            *rel_tol_den,
+            *abs_tol_num,
+            *abs_tol_den,
+            *allow_equivalent_units,
+        ),
+        VerifierSpec::ConflictPairCheck {
+            claim_a,
+            claim_b,
+            conflict_attr,
+            doc_a,
+            doc_b,
+            allow_aliases_a,
+            allow_aliases_b,
+        } => grade_conflict_pair(
+            resp_str,
+            claim_a,
+            claim_b,
+            conflict_attr,
+            doc_a,
+            doc_b,
+            allow_aliases_a,
+            allow_aliases_b,
+            scratch,
+        ),
+    };
+
+    match res {
+        Ok(()) => VerifyResult {
+            outcome_ok: true,
+            prm_score: 1.0,
+            format_ok: true,
+            error_kind: LexqErrorKind::None,
+            first_error_step: None,
+        },
+        Err((format_ok, kind)) => VerifyResult {
+            outcome_ok: false,
+            prm_score: 0.0,
+            format_ok,
+            error_kind: kind,
+            first_error_step: None,
+        },
+    }
+}
+
+#[inline]
+fn fail_format(kind: LexqErrorKind) -> VerifyResult {
+    VerifyResult {
+        outcome_ok: false,
+        prm_score: 0.0,
+        format_ok: false,
+        error_kind: kind,
+        first_error_step: None,
+    }
+}
+
+fn collapse_ws_into(s: &str, case_sensitive: bool, out: &mut String) {
+    out.clear();
+    let trimmed = s.trim();
+    let mut in_ws = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                in_ws = true;
+                out.push(' ');
+            }
+        } else {
+            in_ws = false;
+            if case_sensitive {
+                out.push(ch);
+            } else {
+                out.push(ch.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn strip_punct_edges(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_ascii_whitespace()
+            || matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '.' | ',' | ';' | ':')
+    })
+}
+
+fn grade_exact_label(
+    resp: &str,
+    expected: &str,
+    allowed_labels: &[String],
+    case_sensitive: bool,
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
+    let cleaned = strip_punct_edges(&extracted);
+    collapse_ws_into(cleaned, case_sensitive, &mut scratch.norm_a);
+    collapse_ws_into(strip_punct_edges(expected), case_sensitive, &mut scratch.norm_b);
+
+    // Reject multi-label hedging when multiple allowed labels appear inside extracted answer
+    if allowed_labels.len() >= 2 {
+        let mut hits = 0usize;
+        for lbl in allowed_labels {
+            let mut tmp = String::new();
+            collapse_ws_into(strip_punct_edges(lbl), false, &mut tmp);
+            let mut ans_lower = String::new();
+            collapse_ws_into(cleaned, false, &mut ans_lower);
+            if !tmp.is_empty() && contains_word_bounded(&ans_lower, &tmp) {
+                hits += 1;
+            }
+        }
+        if hits > 1 {
+            return Err((true, LexqErrorKind::ExactMismatch));
+        }
+    }
+
+    if scratch.norm_a == scratch.norm_b {
+        Ok(())
+    } else {
+        Err((true, LexqErrorKind::ExactMismatch))
+    }
+}
+
+fn grade_exact_int_or_year(
+    resp: &str,
+    expected: i64,
+    allow_year_suffix: bool,
+    min_val: Option<i64>,
+    max_val: Option<i64>,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
+    let mut s = strip_punct_edges(&extracted).to_owned();
+    s.retain(|c| c != ',');
+    let trimmed = s.trim();
+
+    let (parsed, had_era_suffix) = if allow_year_suffix {
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(num_part) = upper
+            .strip_suffix(" BCE")
+            .or_else(|| upper.strip_suffix(" BC"))
+            .or_else(|| upper.strip_suffix("BCE"))
+            .or_else(|| upper.strip_suffix("BC"))
+        {
+            let v = num_part
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+            if v <= 0 {
+                return Err((true, LexqErrorKind::ParseFailure));
+            }
+            (-v, true)
+        } else if let Some(num_part) = upper
+            .strip_suffix(" CE")
+            .or_else(|| upper.strip_suffix(" AD"))
+            .or_else(|| upper.strip_suffix("CE"))
+            .or_else(|| upper.strip_suffix("AD"))
+        {
+            let v = num_part
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+            if v <= 0 {
+                return Err((true, LexqErrorKind::ParseFailure));
+            }
+            (v, true)
+        } else {
+            let v = trimmed
+                .parse::<i64>()
+                .map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+            (v, false)
+        }
+    } else {
+        let v = trimmed
+            .parse::<i64>()
+            .map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+        (v, false)
+    };
+
+    if had_era_suffix && parsed == 0 {
+        return Err((true, LexqErrorKind::ParseFailure));
+    }
+    if let Some(mn) = min_val
+        && parsed < mn {
+            return Err((true, LexqErrorKind::ExactMismatch));
+        }
+    if let Some(mx) = max_val
+        && parsed > mx {
+            return Err((true, LexqErrorKind::ExactMismatch));
+        }
+    if parsed == expected {
+        Ok(())
+    } else {
+        Err((true, LexqErrorKind::ExactMismatch))
+    }
+}
+
+fn grade_exact_entity_alias(
+    resp: &str,
+    canonical: &str,
+    aliases: &[String],
+    case_sensitive: bool,
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
+    let cleaned = strip_punct_edges(&extracted);
+    collapse_ws_into(cleaned, case_sensitive, &mut scratch.norm_a);
+
+    collapse_ws_into(strip_punct_edges(canonical), case_sensitive, &mut scratch.norm_b);
+    if scratch.norm_a == scratch.norm_b {
+        return Ok(());
+    }
+    for alias in aliases {
+        collapse_ws_into(strip_punct_edges(alias), case_sensitive, &mut scratch.norm_b);
+        if scratch.norm_a == scratch.norm_b {
+            return Ok(());
+        }
+    }
+    Err((true, LexqErrorKind::AliasMismatch))
+}
+
+fn grade_ordered_list(
+    resp: &str,
+    expected: &[String],
+    allow_alias_per_slot: &[Vec<String>],
+    require_strict_order: bool,
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    // Check if response contains numbered list lines directly when there is no explicit single-line anchor
+    let parsed_items = parse_ordered_items(resp)?;
+
+    if parsed_items.len() != expected.len() {
+        return Err((true, LexqErrorKind::OrderMismatch));
+    }
+
+    if require_strict_order {
+        for (i, exp) in expected.iter().enumerate() {
+            collapse_ws_into(strip_punct_edges(&parsed_items[i]), false, &mut scratch.norm_a);
+            collapse_ws_into(strip_punct_edges(exp), false, &mut scratch.norm_b);
+            let mut matched = scratch.norm_a == scratch.norm_b;
+            if !matched
+                && let Some(slot_aliases) = allow_alias_per_slot.get(i) {
+                    for al in slot_aliases {
+                        collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
+                        if scratch.norm_a == scratch.norm_b {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            if !matched {
+                return Err((true, LexqErrorKind::OrderMismatch));
+            }
+        }
+        Ok(())
+    } else {
+        // Multiset / unordered fallback when require_strict_order == false
+        let mut used = vec![false; parsed_items.len()];
+        for (i, exp) in expected.iter().enumerate() {
+            let mut found = false;
+            for (j, cand) in parsed_items.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
+                collapse_ws_into(strip_punct_edges(cand), false, &mut scratch.norm_a);
+                collapse_ws_into(strip_punct_edges(exp), false, &mut scratch.norm_b);
+                let mut m = scratch.norm_a == scratch.norm_b;
+                if !m
+                    && let Some(slot_aliases) = allow_alias_per_slot.get(i) {
+                        for al in slot_aliases {
+                            collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
+                            if scratch.norm_a == scratch.norm_b {
+                                m = true;
+                                break;
+                            }
+                        }
+                    }
+                if m {
+                    used[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err((true, LexqErrorKind::OrderMismatch));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_ordered_items(resp: &str) -> Result<Vec<String>, (bool, LexqErrorKind)> {
+    // Try explicit anchor first
+    let trimmed = resp.trim();
+    let has_anchor = trimmed.lines().rev().any(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        low.starts_with("final answer:")
+            || low.starts_with("answer:")
+            || low.starts_with("result:")
+    });
+
+    if !has_anchor {
+        let numbered: Vec<String> = trimmed
+            .lines()
+            .filter_map(|l| strip_list_marker(l.trim()).map(|(_, rest)| rest.to_owned()))
+            .collect();
+        if numbered.len() >= 2 {
+            return Ok(numbered);
+        }
+    }
+
+    let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
+    let s = extracted.trim();
+    if s.starts_with('[') && s.ends_with(']')
+        && let Ok(JsonVal::Array(arr)) = parse_json_bytes(s.as_bytes()) {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                if let Some(st) = v.as_str() {
+                    out.push(st.to_owned());
+                } else {
+                    return Err((true, LexqErrorKind::OrderMismatch));
+                }
+            }
+            return Ok(out);
+        }
+
+    // Split by "->", ">", or ","
+    let parts: Vec<String> = if s.contains("->") {
+        s.split("->")
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect()
+    } else if s.contains('>') {
+        s.split('>')
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect()
+    } else {
+        s.split(',')
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+
+    if parts.is_empty() {
+        Err((true, LexqErrorKind::OrderMismatch))
+    } else {
+        Ok(parts)
+    }
+}
+
+fn grade_key_value_map(
+    resp: &str,
+    expected: &BTreeMap<String, String>,
+    aliases: &BTreeMap<String, Vec<String>>,
+    require_all_keys: bool,
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let parsed = parse_kv_map(resp)?;
+
+    // Reject unexpected extra keys
+    for k in parsed.keys() {
+        if !expected.contains_key(k) {
+            return Err((true, LexqErrorKind::SchemaViolation));
+        }
+    }
+
+    if require_all_keys {
+        for k in expected.keys() {
+            if !parsed.contains_key(k) {
+                return Err((true, LexqErrorKind::SchemaViolation));
+            }
+        }
+    }
+
+    for (k, actual) in &parsed {
+        let exp = expected.get(k).ok_or((true, LexqErrorKind::SchemaViolation))?;
+        collapse_ws_into(strip_punct_edges(actual), false, &mut scratch.norm_a);
+        collapse_ws_into(strip_punct_edges(exp), false, &mut scratch.norm_b);
+        let mut matched = scratch.norm_a == scratch.norm_b;
+        if !matched
+            && let Some(al_list) = aliases.get(k) {
+                for al in al_list {
+                    collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
+                    if scratch.norm_a == scratch.norm_b {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        if !matched {
+            return Err((true, LexqErrorKind::ExactMismatch));
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_kv_map(resp: &str) -> Result<BTreeMap<String, String>, (bool, LexqErrorKind)> {
+    let extracted = extract_rlvr_answer(resp, true).unwrap_or_else(|_| resp.trim().to_owned());
+    let s = extracted.trim();
+    if s.starts_with('{') && s.ends_with('}') {
+        let val = parse_json_bytes(s.as_bytes()).map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+        let obj = val.as_object().ok_or((true, LexqErrorKind::SchemaViolation))?;
+        let mut map = BTreeMap::new();
+        for (k, v) in obj {
+            let vs = match v {
+                JsonVal::Str(st) => st.clone(),
+                JsonVal::Int(n) => n.to_string(),
+                JsonVal::Bool(b) => b.to_string(),
+                _ => return Err((true, LexqErrorKind::SchemaViolation)),
+            };
+            map.insert(k.clone(), vs);
+        }
+        return Ok(map);
+    }
+
+    // Parse comma/semicolon separated `k=v` or `k: v` inside extracted final line, or multi-line `k: v`
+    let mut map = BTreeMap::new();
+    let candidate_text = if extracted.contains('=') || extracted.contains(':') {
+        extracted.as_str()
+    } else {
+        resp.trim()
+    };
+
+    for seg in candidate_text.split(['\n', ';', ',']) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let low = seg.to_ascii_lowercase();
+        if low.starts_with("step ")
+            || low.starts_with("state:")
+            || low.starts_with("constraint:")
+            || low.starts_with("eliminate:")
+            || low.starts_with("assign:")
+        {
+            continue;
+        }
+        if let Some((k, v)) = seg.split_once('=').or_else(|| seg.split_once(':')) {
+            let kt = k.trim();
+            let vt = v.trim();
+            if !kt.is_empty() && !vt.is_empty() {
+                map.insert(kt.to_owned(), vt.to_owned());
+            }
+        }
+    }
+
+    if map.is_empty() {
+        Err((true, LexqErrorKind::ParseFailure))
+    } else {
+        Ok(map)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_nli_with_span(
+    resp: &str,
+    expected_label: NliLabel,
+    passage: &str,
+    gold_spans: &[String],
+    max_span_chars: usize,
+    max_passage_ratio: f64,
+    forbidden_leak_terms: &[String],
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    // 1. Full-response leak scan unconditionally
+    if has_leak_term(resp, forbidden_leak_terms) {
+        return Err((true, LexqErrorKind::ParametricLeak));
+    }
+
+    let (parsed_label, span_raw) = parse_nli_and_span(resp)?;
+    let span = strip_outer_span_quotes(span_raw.trim());
+
+    if expected_label == NliLabel::NotMentioned {
+        if parsed_label != NliLabel::NotMentioned {
+            return Err((true, LexqErrorKind::ExactMismatch));
+        }
+        let span_up = span.trim().to_ascii_uppercase();
+        if !span_up.is_empty() && span_up != "NONE" && span_up != "N/A" {
+            return Err((true, LexqErrorKind::ParametricLeak));
+        }
+        return Ok(());
+    }
+
+    if parsed_label != expected_label {
+        return Err((true, LexqErrorKind::ExactMismatch));
+    }
+
+    if span.is_empty() || span.eq_ignore_ascii_case("NONE") || span.eq_ignore_ascii_case("N/A") {
+        return Err((true, LexqErrorKind::SpanNotGrounded));
+    }
+
+    // 2. Anti-hack span length & passage-ratio caps
+    let p_len = passage.len();
+    let s_len = span.len();
+    if p_len < 160 {
+        // Ratio bypassed for short passages; must satisfy char cap and <= 1 sentence
+        if s_len > p_len.min(max_span_chars) || count_sentences_bytes(span.as_bytes()) > 1 {
+            return Err((true, LexqErrorKind::SpanTooLong));
+        }
+    } else {
+        if s_len > max_span_chars || (s_len as f64) / (p_len as f64) > max_passage_ratio {
+            return Err((true, LexqErrorKind::SpanTooLong));
+        }
+    }
+
+    // 3. Verbatim grounding in passage (ASCII whitespace collapsed)
+    collapse_ws_into(span, false, &mut scratch.norm_a);
+    collapse_ws_into(passage, false, &mut scratch.norm_b);
+    if !scratch.norm_b.contains(&scratch.norm_a) {
+        return Err((true, LexqErrorKind::SpanNotGrounded));
+    }
+
+    if gold_spans.is_empty() {
+        return Ok(());
+    }
+
+    // Check containment or >= 0.80 normalized token overlap against at least one gold_span
+    tokenize_norm_into(span, &mut scratch.tokens_a);
+    for g in gold_spans {
+        collapse_ws_into(g, false, &mut scratch.norm_b);
+        if scratch.norm_a == scratch.norm_b || scratch.norm_a.contains(&scratch.norm_b) {
+            return Ok(());
+        }
+        tokenize_norm_into(g, &mut scratch.tokens_b);
+        if token_overlap_ratio(&scratch.tokens_a, &scratch.tokens_b) >= 0.80 {
+            return Ok(());
+        }
+    }
+
+    Err((true, LexqErrorKind::SpanNotGrounded))
+}
+
+fn parse_nli_and_span(resp: &str) -> Result<(NliLabel, String), (bool, LexqErrorKind)> {
+    let trimmed = resp.trim();
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+            && let Ok(val) = parse_json_bytes(&trimmed.as_bytes()[start..=end])
+                && let Some(v_str) = val.get("verdict").and_then(|x| x.as_str()) {
+                    let lbl = NliLabel::parse_wire(v_str)
+                        .ok_or((true, LexqErrorKind::ParseFailure))?;
+                    let sp = val
+                        .get("span")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    return Ok((lbl, sp));
+                }
+
+    let mut found_verdict: Option<NliLabel> = None;
+    let mut found_span: Option<String> = None;
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        // Check `<Label> | Span: "..."`
+        if let Some((left, right)) = l.split_once('|') {
+            if let Some(lbl) = NliLabel::parse_wire(left) {
+                found_verdict = Some(lbl);
+            }
+            let r_low = right.trim().to_ascii_lowercase();
+            if let Some(rest) = r_low
+                .strip_prefix("span:")
+                .or_else(|| r_low.strip_prefix("evidence:"))
+            {
+                let offset = right.trim().len() - rest.len();
+                found_span = Some(right.trim()[offset..].trim().to_owned());
+            }
+            continue;
+        }
+
+        let low = l.to_ascii_lowercase();
+        for prefix in ["final verdict:", "verdict:", "final answer:", "answer:"] {
+            if low.starts_with(prefix) {
+                let after = l[prefix.len()..].trim();
+                if let Some(lbl) = NliLabel::parse_wire(after) {
+                    found_verdict = Some(lbl);
+                }
+            }
+        }
+        for sp_prefix in ["span:", "evidence:"] {
+            if low.starts_with(sp_prefix) {
+                found_span = Some(l[sp_prefix.len()..].trim().to_owned());
+            }
+        }
+    }
+
+    let lbl = match found_verdict {
+        Some(l) => l,
+        None => {
+            // Fallback single-line verdict
+            let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
+            NliLabel::parse_wire(&extracted).ok_or((true, LexqErrorKind::ParseFailure))?
+        }
+    };
+
+    Ok((lbl, found_span.unwrap_or_default()))
+}
+
+fn strip_outer_span_quotes(mut s: &str) -> &str {
+    loop {
+        let prev = s;
+        s = s.trim();
+        if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+            || (s.starts_with('“') && s.ends_with('”') && s.len() >= 6)
+        {
+            if s.starts_with('“') {
+                s = &s[3..s.len() - 3];
+            } else {
+                s = &s[1..s.len() - 1];
+            }
+        }
+        if s == prev {
+            return s;
+        }
+    }
+}
+
+fn tokenize_norm_into(s: &str, out: &mut Vec<String>) {
+    out.clear();
+    for raw in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if !raw.is_empty() {
+            out.push(raw.to_ascii_lowercase());
+        }
+    }
+}
+
+fn token_overlap_ratio(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let set_a: HashSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: HashSet<&str> = b.iter().map(String::as_str).collect();
+    let inter = set_a.intersection(&set_b).count();
+    let denom = set_a.len().max(set_b.len());
+    if denom == 0 {
+        0.0
+    } else {
+        (inter as f64) / (denom as f64)
+    }
+}
+
+fn has_leak_term(text: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    for term in terms {
+        let t = term.trim().to_ascii_lowercase();
+        if !t.is_empty() && contains_word_bounded(&lower, &t) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_word_bounded(haystack_lower: &str, needle_lower: &str) -> bool {
+    let h = haystack_lower.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn grade_abstention(
+    resp: &str,
+    should_abstain: bool,
+    expected_answer: Option<&str>,
+    aliases: &[String],
+    abstention_phrases: &[String],
+    forbidden_leak_terms: &[String],
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    if should_abstain {
+        if has_leak_term(resp, forbidden_leak_terms) {
+            return Err((true, LexqErrorKind::ParametricLeak));
+        }
+        let extracted = extract_rlvr_answer(resp, false).unwrap_or_else(|_| resp.trim().to_owned());
+        collapse_ws_into(strip_punct_edges(&extracted), false, &mut scratch.norm_a);
+        collapse_ws_into(resp, false, &mut scratch.norm_b);
+
+        let default_phrases = [
+            "not stated in the provided text",
+            "not mentioned",
+            "cannot be determined",
+            "insufficient information",
+            "not stated",
+        ];
+        let matched = if abstention_phrases.is_empty() {
+            default_phrases
+                .iter()
+                .any(|p| scratch.norm_a.contains(p) || scratch.norm_b.contains(p))
+        } else {
+            abstention_phrases.iter().any(|p| {
+                let mut tmp = String::new();
+                collapse_ws_into(strip_punct_edges(p), false, &mut tmp);
+                !tmp.is_empty() && (scratch.norm_a.contains(&tmp) || scratch.norm_b.contains(&tmp))
+            })
+        };
+        if matched {
+            Ok(())
+        } else {
+            Err((true, LexqErrorKind::ExactMismatch))
+        }
+    } else {
+        let exp = expected_answer.ok_or((true, LexqErrorKind::ParseFailure))?;
+        grade_exact_entity_alias(resp, exp, aliases, false, scratch)
+    }
+}
+
+fn grade_strict_json(
+    resp: &str,
+    required_keys: &[crate::spec::JsonFieldSpec],
+    allow_extra_keys: bool,
+    exact_values: Option<&BTreeMap<String, JsonExpectedVal>>,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let trimmed = resp.trim();
+    if trimmed.contains("```") || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err((false, LexqErrorKind::FormatViolation));
+    }
+
+    let val = parse_json_bytes(trimmed.as_bytes()).map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+    let obj = val
+        .as_object()
+        .ok_or((true, LexqErrorKind::SchemaViolation))?;
+
+    // Check duplicate keys
+    for i in 0..obj.len() {
+        for j in (i + 1)..obj.len() {
+            if obj[i].0 == obj[j].0 {
+                return Err((true, LexqErrorKind::SchemaViolation));
+            }
+        }
+    }
+
+    if !allow_extra_keys {
+        for (k, _) in obj {
+            if !required_keys.iter().any(|req| &req.name == k) {
+                return Err((true, LexqErrorKind::SchemaViolation));
+            }
+        }
+    }
+
+    for spec in required_keys {
+        let (_, v) = obj
+            .iter()
+            .find(|(k, _)| k == &spec.name)
+            .ok_or((true, LexqErrorKind::SchemaViolation))?;
+        match spec.ty {
+            JsonFieldType::Str => {
+                let s = v.as_str().ok_or((true, LexqErrorKind::SchemaViolation))?;
+                if let Some(ev) = &spec.enum_vals
+                    && !ev.iter().any(|allowed| allowed == s) {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+            }
+            JsonFieldType::Int => {
+                let n = v.as_i64().ok_or((true, LexqErrorKind::SchemaViolation))?;
+                if let Some(mn) = spec.min
+                    && n < mn {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+                if let Some(mx) = spec.max
+                    && n > mx {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+            }
+            JsonFieldType::Bool => {
+                let _ = v.as_bool().ok_or((true, LexqErrorKind::SchemaViolation))?;
+            }
+            JsonFieldType::ArrayStr => {
+                let arr = v.as_array().ok_or((true, LexqErrorKind::SchemaViolation))?;
+                if let Some(mn) = spec.min
+                    && (arr.len() as i64) < mn {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+                if let Some(mx) = spec.max
+                    && (arr.len() as i64) > mx {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or((true, LexqErrorKind::SchemaViolation))?;
+                    if let Some(ev) = &spec.enum_vals
+                        && !ev.iter().any(|allowed| allowed == s) {
+                            return Err((true, LexqErrorKind::SchemaViolation));
+                        }
+                }
+            }
+            JsonFieldType::ArrayInt => {
+                let arr = v.as_array().ok_or((true, LexqErrorKind::SchemaViolation))?;
+                if let Some(mn) = spec.min
+                    && (arr.len() as i64) < mn {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+                if let Some(mx) = spec.max
+                    && (arr.len() as i64) > mx {
+                        return Err((true, LexqErrorKind::SchemaViolation));
+                    }
+                for item in arr {
+                    let _ = item
+                        .as_i64()
+                        .ok_or((true, LexqErrorKind::SchemaViolation))?;
+                }
+            }
+        }
+    }
+
+    if let Some(exact_map) = exact_values {
+        for (k, exp) in exact_map {
+            let v = val.get(k).ok_or((true, LexqErrorKind::SchemaViolation))?;
+            let ok = match exp {
+                JsonExpectedVal::Str(s) => v.as_str() == Some(s.as_str()),
+                JsonExpectedVal::Int(n) => v.as_i64() == Some(*n),
+                JsonExpectedVal::Bool(b) => v.as_bool() == Some(*b),
+                JsonExpectedVal::ArrayStr(vec) => v.as_array().is_some_and(|arr| {
+                    arr.len() == vec.len()
+                        && arr
+                            .iter()
+                            .zip(vec.iter())
+                            .all(|(a, b)| a.as_str() == Some(b.as_str()))
+                }),
+                JsonExpectedVal::ArrayInt(vec) => v.as_array().is_some_and(|arr| {
+                    arr.len() == vec.len()
+                        && arr
+                            .iter()
+                            .zip(vec.iter())
+                            .all(|(a, b)| a.as_i64() == Some(*b))
+                }),
+            };
+            if !ok {
+                return Err((true, LexqErrorKind::SchemaViolation));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_constraint_bundle(
+    resp: &str,
+    min_words: Option<usize>,
+    max_words: Option<usize>,
+    exact_sentences: Option<usize>,
+    min_sentences: Option<usize>,
+    max_sentences: Option<usize>,
+    exact_items: Option<usize>,
+    must_include: &[String],
+    must_exclude: &[String],
+    require_acrostic: Option<&str>,
+    require_sorted: bool,
+    ending_punct: Option<char>,
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let trimmed = resp.trim();
+    if trimmed.is_empty() {
+        return Err((true, LexqErrorKind::ConstraintViolation));
+    }
+
+    if let Some(target_items) = exact_items {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() != target_items {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+
+        let mut stripped_items = Vec::with_capacity(target_items);
+        for (idx, line) in lines.iter().enumerate() {
+            let Some((marker_num, item_text)) = strip_list_marker(line) else {
+                return Err((true, LexqErrorKind::ConstraintViolation));
+            };
+            if let Some(n) = marker_num
+                && n != idx + 1 {
+                    return Err((true, LexqErrorKind::ConstraintViolation));
+                }
+            let item = item_text.trim();
+            if item.is_empty() {
+                return Err((true, LexqErrorKind::ConstraintViolation));
+            }
+            let wc = count_words_bytes(item.as_bytes());
+            if let Some(mn) = min_words
+                && wc < mn {
+                    return Err((true, LexqErrorKind::ConstraintViolation));
+                }
+            if let Some(mx) = max_words
+                && wc > mx {
+                    return Err((true, LexqErrorKind::ConstraintViolation));
+                }
+            stripped_items.push(item);
+        }
+
+        // Check global must_include / must_exclude across stripped items
+        scratch.norm_a.clear();
+        for (i, item) in stripped_items.iter().enumerate() {
+            if i > 0 {
+                scratch.norm_a.push('\n');
+            }
+            for ch in item.chars() {
+                scratch.norm_a.push(ch.to_ascii_lowercase());
+            }
+        }
+        for inc in must_include {
+            let inc_l = inc.to_ascii_lowercase();
+            if !scratch.norm_a.contains(&inc_l) {
+                return Err((true, LexqErrorKind::ConstraintViolation));
+            }
+        }
+        for exc in must_exclude {
+            let exc_l = exc.to_ascii_lowercase();
+            if !exc_l.is_empty() && scratch.norm_a.contains(&exc_l) {
+                return Err((true, LexqErrorKind::ConstraintViolation));
+            }
+        }
+
+        if require_sorted {
+            for win in stripped_items.windows(2) {
+                if win[0].to_ascii_lowercase() > win[1].to_ascii_lowercase() {
+                    return Err((true, LexqErrorKind::ConstraintViolation));
+                }
+            }
+        }
+
+        if let Some(acro) = require_acrostic {
+            let mut got = String::with_capacity(stripped_items.len());
+            for item in &stripped_items {
+                if let Some(c) = item.chars().find(|c| c.is_ascii_alphabetic()) {
+                    got.push(c.to_ascii_uppercase());
+                } else {
+                    return Err((true, LexqErrorKind::ConstraintViolation));
+                }
+            }
+            if got != acro.to_ascii_uppercase() {
+                return Err((true, LexqErrorKind::ConstraintViolation));
+            }
+        }
+
+        if let Some(ep) = ending_punct
+            && !trimmed.ends_with(ep) {
+                return Err((true, LexqErrorKind::ConstraintViolation));
+            }
+
+        return Ok(());
+    }
+
+    // Prose mode (exact_items == None)
+    let wc = count_words_bytes(trimmed.as_bytes());
+    if let Some(mn) = min_words
+        && wc < mn {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+    if let Some(mx) = max_words
+        && wc > mx {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+
+    let sc = count_sentences_bytes(trimmed.as_bytes());
+    if let Some(es) = exact_sentences
+        && sc != es {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+    if let Some(mns) = min_sentences
+        && sc < mns {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+    if let Some(mxs) = max_sentences
+        && sc > mxs {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+
+    collapse_ws_into(trimmed, false, &mut scratch.norm_a);
+    for inc in must_include {
+        let inc_l = inc.to_ascii_lowercase();
+        if !scratch.norm_a.contains(&inc_l) {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+    }
+    for exc in must_exclude {
+        let exc_l = exc.to_ascii_lowercase();
+        if !exc_l.is_empty() && scratch.norm_a.contains(&exc_l) {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+    }
+
+    if let Some(ep) = ending_punct
+        && !trimmed.ends_with(ep) {
+            return Err((true, LexqErrorKind::ConstraintViolation));
+        }
+
+    Ok(())
+}
+
+fn strip_list_marker(line: &str) -> Option<(Option<usize>, &str)> {
+    if let Some(rest) = line.strip_prefix("- ") {
+        return Some((None, rest));
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i + 1 >= bytes.len() {
+        return None;
+    }
+    if (bytes[i] == b'.' || bytes[i] == b')') && bytes[i + 1] == b' ' {
+        let num = line[..i].parse::<usize>().ok()?;
+        return Some((Some(num), &line[i + 2..]));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_exact_qty(
+    resp: &str,
+    expected_num: i128,
+    expected_den: u128,
+    unit_sym: &str,
+    rel_tol_num: u64,
+    rel_tol_den: u64,
+    abs_tol_num: u64,
+    abs_tol_den: u64,
+    allow_equivalent_units: bool,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
+    let s = strip_punct_edges(&extracted);
+
+    let (num_str, resp_unit_str) = split_number_and_unit(s);
+    let (resp_n, resp_d) =
+        parse_decimal_rational(num_str).map_err(|_| (true, LexqErrorKind::ParseFailure))?;
+
+    let exp_unit = parse_unit(unit_sym).map_err(|_| (true, LexqErrorKind::UnitMismatch))?;
+    let resp_unit = parse_unit(resp_unit_str).map_err(|_| (true, LexqErrorKind::UnitMismatch))?;
+
+    if exp_unit.dim != resp_unit.dim {
+        return Err((true, LexqErrorKind::UnitMismatch));
+    }
+    if !allow_equivalent_units && exp_unit.id != resp_unit.id {
+        return Err((true, LexqErrorKind::UnitMismatch));
+    }
+
+    let exp_si =
+        to_si_rational(expected_num, expected_den, exp_unit).map_err(|_| (true, LexqErrorKind::UnitMismatch))?;
+    let resp_si =
+        to_si_rational(resp_n, resp_d, resp_unit).map_err(|_| (true, LexqErrorKind::UnitMismatch))?;
+
+    let diff = resp_si
+        .checked_sub(exp_si)
+        .and_then(|q| q.abs())
+        .map_err(|_| (true, LexqErrorKind::ExactMismatch))?;
+
+    let abs_tol_si = to_si_rational(abs_tol_num as i128, abs_tol_den.max(1) as u128, exp_unit)
+        .unwrap_or(RationalQty {
+            num: 0,
+            den: 1,
+            dim: exp_unit.dim,
+        });
+
+    let rel_bound = exp_si
+        .abs()
+        .and_then(|q| q.mul_scalar_ratio(rel_tol_num as u128, rel_tol_den.max(1) as u128))
+        .map_err(|_| (true, LexqErrorKind::ExactMismatch))?;
+
+    let tol = match abs_tol_si.le_same_dim(rel_bound) {
+        Ok(true) => rel_bound,
+        Ok(false) => abs_tol_si,
+        Err(_) => return Err((true, LexqErrorKind::UnitMismatch)),
+    };
+
+    match diff.le_same_dim(tol) {
+        Ok(true) => Ok(()),
+        _ => Err((true, LexqErrorKind::ExactMismatch)),
+    }
+}
+
+fn split_number_and_unit(s: &str) -> (&str, &str) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() || c == b'.' || c == b',' || c == b'/' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (&s[..i], s[i..].trim())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_conflict_pair(
+    resp: &str,
+    claim_a: &str,
+    claim_b: &str,
+    conflict_attr: &str,
+    doc_a: &str,
+    doc_b: &str,
+    allow_aliases_a: &[String],
+    allow_aliases_b: &[String],
+    scratch: &mut VerifyScratch,
+) -> Result<(), (bool, LexqErrorKind)> {
+    let mut got_attr: Option<String> = None;
+    let mut got_a: Option<String> = None;
+    let mut got_b: Option<String> = None;
+
+    let trimmed = resp.trim();
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+            && let Ok(val) = parse_json_bytes(&trimmed.as_bytes()[start..=end]) {
+                got_attr = val
+                    .get("conflict_attr")
+                    .or_else(|| val.get("attribute"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                got_a = val
+                    .get("claim_a")
+                    .or_else(|| val.get("doc_a"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                got_b = val
+                    .get("claim_b")
+                    .or_else(|| val.get("doc_b"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+            }
+
+    if got_attr.is_none() || got_a.is_none() || got_b.is_none() {
+        for line in trimmed.lines() {
+            let l = line.trim();
+            let low = l.to_ascii_lowercase();
+            if low.starts_with("attribute:") {
+                got_attr = Some(l["attribute:".len()..].trim().to_owned());
+            } else if low.starts_with("conflict_attr:") {
+                got_attr = Some(l["conflict_attr:".len()..].trim().to_owned());
+            } else if low.starts_with("doc a:") {
+                got_a = Some(l["doc a:".len()..].trim().to_owned());
+            } else if low.starts_with("source a:") {
+                got_a = Some(l["source a:".len()..].trim().to_owned());
+            } else if low.starts_with("doc b:") {
+                got_b = Some(l["doc b:".len()..].trim().to_owned());
+            } else if low.starts_with("source b:") {
+                got_b = Some(l["source b:".len()..].trim().to_owned());
+            }
+        }
+    }
+
+    let (Some(ga), Some(ca), Some(cb)) = (got_attr, got_a, got_b) else {
+        return Err((true, LexqErrorKind::ConflictPairMismatch));
+    };
+
+    collapse_ws_into(strip_punct_edges(&ga), false, &mut scratch.norm_a);
+    collapse_ws_into(strip_punct_edges(conflict_attr), false, &mut scratch.norm_b);
+    if scratch.norm_a != scratch.norm_b {
+        return Err((true, LexqErrorKind::ConflictPairMismatch));
+    }
+
+    if !matches_claim_and_doc(&ca, claim_a, allow_aliases_a, doc_a, scratch) {
+        return Err((true, LexqErrorKind::ConflictPairMismatch));
+    }
+    if !matches_claim_and_doc(&cb, claim_b, allow_aliases_b, doc_b, scratch) {
+        return Err((true, LexqErrorKind::ConflictPairMismatch));
+    }
+
+    Ok(())
+}
+
+fn matches_claim_and_doc(
+    got: &str,
+    expected: &str,
+    aliases: &[String],
+    doc: &str,
+    scratch: &mut VerifyScratch,
+) -> bool {
+    collapse_ws_into(strip_punct_edges(got), false, &mut scratch.norm_a);
+    collapse_ws_into(doc, false, &mut scratch.norm_b);
+    if !scratch.norm_b.contains(&scratch.norm_a) {
+        return false;
+    }
+
+    collapse_ws_into(strip_punct_edges(expected), false, &mut scratch.norm_b);
+    if scratch.norm_a == scratch.norm_b {
+        return true;
+    }
+    for al in aliases {
+        collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
+        if scratch.norm_a == scratch.norm_b {
+            return true;
+        }
+    }
+    false
+}

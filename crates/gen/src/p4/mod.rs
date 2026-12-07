@@ -1,0 +1,951 @@
+use lexq_core::pack::schema::{
+    COARSE_TYPE_MASK, ClaimRec, EntityRec, SUBTYPE_MASK, VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX,
+    VAL_KIND_QTY,
+};
+use lexq_core::{
+    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, Pillar, SplitMix64,
+    TraceStyle, count_sentences_bytes, indefinite_article, related_country_demonyms,
+};
+use lexq_verify::{NliLabel, VerifierSpec};
+
+use crate::index::PackGenIndex;
+use crate::p1::choose_answer_style;
+use crate::p3::{format_claim_value, possessive};
+use crate::sample::SyntheticSample;
+
+pub fn generate_p4_sample(
+    id: u64,
+    family: FamilyId,
+    tier: DifficultyTier,
+    mode: GenMode,
+    pack: &KnowledgePack,
+    index: &PackGenIndex,
+    rng: &mut SplitMix64,
+) -> Option<SyntheticSample> {
+    let answer_style = choose_answer_style(family, mode, rng.next_u64());
+    match family {
+        FamilyId::RagClaimVerify => {
+            gen_rag_claim_verify(id, tier, mode, answer_style, pack, index, rng)
+        }
+        FamilyId::RagExtractiveQa => {
+            gen_rag_extractive_qa(id, tier, mode, answer_style, pack, index, rng)
+        }
+        FamilyId::RagTwoDocConflict => {
+            gen_rag_two_doc_conflict(id, tier, mode, answer_style, pack, index, rng)
+        }
+        _ => None,
+    }
+}
+
+/// Checks if a single-point mutation span `span` occurs EXACLY ONCE in `doc` with ASCII non-alphanumeric boundaries.
+pub fn is_word_bounded_unique(doc: &str, span: &str) -> Option<usize> {
+    if span.is_empty() || doc.len() < span.len() {
+        return None;
+    }
+    let d = doc.as_bytes();
+    let s = span.as_bytes();
+    let mut found: Option<usize> = None;
+    let mut i = 0usize;
+    while i + s.len() <= d.len() {
+        if &d[i..i + s.len()] == s {
+            let left_ok = i == 0 || !d[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + s.len() == d.len() || !d[i + s.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                if found.is_some() {
+                    return None; // Not unique!
+                }
+                found = Some(i);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+pub fn has_age_or_duration_cue(doc: &str) -> bool {
+    let low = doc.to_ascii_lowercase();
+    for cue in [
+        "aged ",
+        "age ",
+        "years old",
+        "year-old",
+        "anniversary",
+        "decade",
+        "century",
+    ] {
+        if low.contains(cue) {
+            return true;
+        }
+    }
+    // Check "for <number> years"
+    let words: Vec<&str> = low.split_whitespace().collect();
+    for win in words.windows(3) {
+        if win[0] == "for"
+            && win[1].bytes().all(|b| b.is_ascii_digit())
+            && win[2].starts_with("year")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mutates a unique word-bounded span `span` -> `replacement` in `doc`, updating
+/// immediately preceding `"a "`/`"an "` (case-matched) via `lexq-core::text::indefinite_article`.
+pub fn mutate_unique_span(doc: &str, span: &str, replacement: &str) -> Option<String> {
+    if span == replacement {
+        return None;
+    }
+    let idx = is_word_bounded_unique(doc, span)?;
+    let prefix = &doc[..idx];
+    let suffix = &doc[idx + span.len()..];
+
+    let needs_the = matches!(replacement, "United States" | "United Kingdom")
+        && !prefix.to_ascii_lowercase().ends_with("the ")
+        && ["of ", "in ", "from ", "to "]
+            .iter()
+            .any(|prep| prefix.to_ascii_lowercase().ends_with(prep));
+
+    let art = indefinite_article(replacement, None);
+    let adjusted_prefix = if prefix.ends_with(" a ") {
+        format!("{}{} ", &prefix[..prefix.len() - 2], art)
+    } else if prefix.ends_with(" A ") {
+        let cap = if art == "an" { "An" } else { "A" };
+        format!("{}{} ", &prefix[..prefix.len() - 2], cap)
+    } else if prefix.ends_with(" an ") {
+        format!("{}{} ", &prefix[..prefix.len() - 3], art)
+    } else if prefix.ends_with(" An ") {
+        let cap = if art == "an" { "An" } else { "A" };
+        format!("{}{} ", &prefix[..prefix.len() - 3], cap)
+    } else if needs_the {
+        format!("{prefix}the ")
+    } else {
+        prefix.to_owned()
+    };
+
+    let adjusted_suffix = if replacement.ends_with('.') && suffix.starts_with('.') {
+        &suffix[1..]
+    } else {
+        suffix
+    };
+    Some(format!("{adjusted_prefix}{replacement}{adjusted_suffix}"))
+}
+
+#[inline]
+fn lowercase_first(s: &str) -> String {
+    let mut chs = s.chars();
+    match chs.next() {
+        None => String::new(),
+        Some(c) => c.to_lowercase().collect::<String>() + chs.as_str(),
+    }
+}
+
+#[inline]
+fn end_dot(s: &str) -> &'static str {
+    if s.ends_with('.') { "" } else { "." }
+}
+
+fn contains_word_bounded_ci(haystack_lower: &str, needle_lower: &str) -> bool {
+    let h = haystack_lower.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=h.len() - n.len() {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Comprehensive `Not Mentioned` / Abstention leak guard (§4.3):
+/// Checks EVERY sentence of `passage` for:
+/// 1. Normalized year/date tokens matching claim
+/// 2. Numbers/units within 5% of target numeric claim
+/// 3. ~180 country-demonym equivalences
+/// 4. PropertyMetaRec.trigger_keywords
+pub fn has_not_mentioned_leak(
+    pack: &KnowledgePack,
+    passage: &str,
+    claim: &ClaimRec,
+    val_str: &str,
+    aliases: &[String],
+) -> (bool, Vec<String>) {
+    let low_passage = passage.to_ascii_lowercase();
+    let mut forbidden_terms = Vec::new();
+
+    // 1. Direct value & aliases
+    let val_low = val_str.trim().to_ascii_lowercase();
+    if !val_low.is_empty() {
+        forbidden_terms.push(val_str.trim().to_owned());
+        if contains_word_bounded_ci(&low_passage, &val_low) {
+            return (true, forbidden_terms);
+        }
+    }
+    for al in aliases {
+        let al_low = al.trim().to_ascii_lowercase();
+        if !al_low.is_empty() {
+            forbidden_terms.push(al.trim().to_owned());
+            if contains_word_bounded_ci(&low_passage, &al_low) {
+                return (true, forbidden_terms);
+            }
+        }
+    }
+
+    // 2. Date / Year token leak check
+    if claim.val_kind == VAL_KIND_DATE_ISO {
+        let (year, _, _) = ClaimRec::unpack_date_iso(claim.val_a);
+        let y_abs = year.unsigned_abs().to_string();
+        forbidden_terms.push(y_abs.clone());
+        if contains_word_bounded_ci(&low_passage, &y_abs) {
+            return (true, forbidden_terms);
+        }
+    }
+
+    // 3. 5%-tolerant numeric scan on passage numbers
+    let target_num: Option<f64> = if claim.val_kind == VAL_KIND_QTY && claim.val_b >= 1 {
+        Some((claim.val_a as f64) / (claim.val_b as f64))
+    } else if claim.val_kind == lexq_core::pack::schema::VAL_KIND_INT {
+        Some(claim.val_a as f64)
+    } else {
+        None
+    };
+    if let Some(tnum) = target_num
+        && tnum.abs() > 0.0 {
+            for raw_tok in passage.split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',') {
+                let cleaned: String = raw_tok.chars().filter(|&c| c != ',').collect();
+                if let Ok(pnum) = cleaned.parse::<f64>() {
+                    let rel = (pnum - tnum).abs() / tnum.abs();
+                    if rel <= 0.05 {
+                        return (true, forbidden_terms);
+                    }
+                }
+            }
+        }
+
+    // 4. ~180 Country-Demonym table check
+    for term in core::iter::once(val_str).chain(aliases.iter().map(String::as_str)) {
+        for dem in related_country_demonyms(term) {
+            forbidden_terms.push(dem.to_owned());
+            if contains_word_bounded_ci(&low_passage, dem) {
+                return (true, forbidden_terms);
+            }
+        }
+    }
+
+    // 5. PropertyMetaRec.trigger_keywords check
+    if let Some(pm) = pack.property_meta(claim.prop_pid) {
+        let kws = pack.str_at(pm.trigger_keywords);
+        for kw in kws.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+            let kw_low = kw.to_ascii_lowercase();
+            forbidden_terms.push(kw.to_owned());
+            if contains_word_bounded_ci(&low_passage, &kw_low) {
+                return (true, forbidden_terms);
+            }
+        }
+    }
+
+    (false, forbidden_terms)
+}
+
+fn reconstruct_passage(sents: &[&str]) -> String {
+    sents.join(" ")
+}
+
+fn minimal_span_from_sentence(sent: &str, passage_len: usize) -> Option<String> {
+    let max_allowed = if passage_len < 160 {
+        220.min(passage_len)
+    } else {
+        220.min(((passage_len as f64) * 0.44).floor() as usize)
+    };
+    if sent.len() <= max_allowed && count_sentences_bytes(sent.as_bytes()) <= 1 {
+        return Some(sent.to_owned());
+    }
+    // Trim cleanly at comma/semicolon or word boundary <= max_allowed
+    if max_allowed < 24 {
+        return None;
+    }
+    let prefix = &sent[..max_allowed.min(sent.len())];
+    if let Some(comma) = prefix.rfind(',')
+        && comma >= 24 {
+            return Some(prefix[..comma].trim().to_owned());
+        }
+    if let Some(sp) = prefix.rfind(' ')
+        && sp >= 24 {
+            return Some(prefix[..sp].trim().to_owned());
+        }
+    None
+}
+
+fn find_same_type_sibling<'a>(
+    pack: &'a KnowledgePack,
+    index: &PackGenIndex,
+    target_idx: usize,
+    rng: &mut SplitMix64,
+) -> Option<&'a EntityRec> {
+    let ents = pack.entities();
+    let target = ents.get(target_idx)?;
+    let key = (
+        target.type_mask & COARSE_TYPE_MASK,
+        target.type_mask & SUBTYPE_MASK,
+    );
+    let bucket = index.siblings_by_type.get(&key)?;
+    if bucket.len() < 2 {
+        return None;
+    }
+    let tgt_u32 = target_idx as u32;
+    for _ in 0..16 {
+        let pick = bucket[rng.gen_range_usize(bucket.len())];
+        if pick != tgt_u32 {
+            return ents.get(pick as usize);
+        }
+    }
+    bucket
+        .iter()
+        .find(|&&id| id != tgt_u32)
+        .and_then(|&id| ents.get(id as usize))
+}
+
+fn natural_prop_phrase(pid: u32, fallback: &str) -> &str {
+    match pid {
+        569 => "birth date",
+        570 => "death date",
+        571 => "founding or construction date",
+        576 => "dissolution date",
+        577 => "publication date",
+        19 => "birthplace",
+        20 => "place of death",
+        27 => "citizenship",
+        17 => "country",
+        36 => "capital",
+        131 => "city or administrative location",
+        30 => "continent",
+        495 => "country of origin",
+        159 => "headquarters",
+        1082 => "population",
+        2046 => "area",
+        2044 => "elevation",
+        2043 => "length",
+        2048 => "height",
+        2067 => "mass",
+        2120 => "radius",
+        2146 => "orbital period",
+        2233 => "semi-major axis",
+        _ => fallback,
+    }
+}
+
+fn natural_qa_question(ent_name: &str, pid: u32, fallback_label: &str) -> String {
+    let ent_poss = possessive(ent_name);
+    match pid {
+        569 => format!("When was {ent_name} born?"),
+        570 => format!("When did {ent_name} die?"),
+        571 => format!("When was {ent_name} founded or constructed?"),
+        576 => format!("When was {ent_name} dissolved?"),
+        577 => format!("When was {ent_name} released or published?"),
+        19 => format!("Where was {ent_name} born?"),
+        20 => format!("Where did {ent_name} die?"),
+        27 => format!("What country held {ent_poss} citizenship?"),
+        17 => format!("In which country is {ent_name} located?"),
+        36 => format!("What is the capital of {ent_name}?"),
+        131 => format!("In which city or administrative region is {ent_name} located?"),
+        30 => format!("On which continent is {ent_name} located?"),
+        495 => format!("What is {ent_poss} country of origin?"),
+        159 => format!("Where is {ent_name} headquartered?"),
+        _ => {
+            let ph = natural_prop_phrase(pid, fallback_label);
+            format!("What is {ent_poss} {ph}?")
+        }
+    }
+}
+
+fn natural_claim_statement(doc_title: &str, pid: u32, fallback_label: &str, val_s: &str) -> String {
+    let dot = end_dot(val_s);
+    match pid {
+        569 => format!("{doc_title} was born on {val_s}{dot}"),
+        570 => format!("{doc_title} died on {val_s}{dot}"),
+        19 => format!("{doc_title} was born in {val_s}{dot}"),
+        20 => format!("{doc_title} died in {val_s}{dot}"),
+        27 => format!("{doc_title} held citizenship of {val_s}{dot}"),
+        17 => format!("{doc_title} is located in {val_s}{dot}"),
+        131 => format!("{doc_title} is situated in {val_s}{dot}"),
+        36 => format!("The capital of {doc_title} is {val_s}{dot}"),
+        30 => format!("{doc_title} is located on the continent of {val_s}{dot}"),
+        571 => format!("{doc_title} was founded in {val_s}{dot}"),
+        576 => format!("{doc_title} was dissolved in {val_s}{dot}"),
+        577 => format!("{doc_title} was published on {val_s}{dot}"),
+        1082 => format!("{doc_title} has a population of {val_s}{dot}"),
+        2046 => format!("{doc_title} covers an area of {val_s}{dot}"),
+        2048 => format!("{doc_title} has a height of {val_s}{dot}"),
+        159 => format!("{doc_title} is headquartered in {val_s}{dot}"),
+        50 => format!("{doc_title} was written by {val_s}{dot}"),
+        57 => format!("{doc_title} was directed by {val_s}{dot}"),
+        112 => format!("{doc_title} was founded by {val_s}{dot}"),
+        _ => {
+            let ph = natural_prop_phrase(pid, fallback_label);
+            format!("The {ph} of {doc_title} is {val_s}{dot}")
+        }
+    }
+}
+
+fn find_mutable_span_in_sentence(
+    pack: &KnowledgePack,
+    index: &PackGenIndex,
+    passage: &str,
+    sent: &str,
+    linked_ent_idx: u32,
+    rng: &mut SplitMix64,
+) -> Option<(String, String, String, Vec<String>)> {
+    let ents = pack.entities();
+
+    // 1. Try mutating a linked EntityIdx claim value appearing uniquely in both passage & sent
+    if (linked_ent_idx as usize) < ents.len() {
+        let main_ent = &ents[linked_ent_idx as usize];
+        for c in pack.entity_claims(main_ent) {
+            if c.val_kind == VAL_KIND_ENTITY_IDX {
+                let target_idx = c.val_a as usize;
+                let target_label = pack.str_at(ents[target_idx].label);
+                if target_label.len() >= 3
+                    && is_word_bounded_unique(passage, target_label).is_some()
+                    && sent.contains(target_label)
+                    && let Some(sib) = find_same_type_sibling(pack, index, target_idx, rng) {
+                        let sib_label = pack.str_at(sib.label);
+                        if sib_label != target_label && !passage.contains(sib_label) {
+                            let attr = pack
+                                .property_meta(c.prop_pid)
+                                .map(|m| pack.str_at(m.label))
+                                .unwrap_or("attribute")
+                                .to_owned();
+                            let aliases = pack
+                                .entity_aliases(&ents[target_idx])
+                                .iter()
+                                .map(|a| pack.str_at(a.alias).to_owned())
+                                .collect();
+                            return Some((target_label.to_owned(), sib_label.to_owned(), attr, aliases));
+                        }
+                    }
+            }
+        }
+    }
+
+    // 2. Try mutating a unique 4-digit year in `sent` (only if passage has zero age/duration cues!)
+    if !has_age_or_duration_cue(passage) {
+        for raw_tok in sent.split(|c: char| !c.is_ascii_digit()) {
+            if raw_tok.len() == 4
+                && let Ok(yr) = raw_tok.parse::<i32>()
+                    && (1000..=2030).contains(&yr)
+                        && is_word_bounded_unique(passage, raw_tok).is_some()
+                    {
+                        let shift = (rng.gen_range_u64(18) as i32) + 3;
+                        let new_yr = if yr > 1995 { yr - shift } else { yr + shift };
+                        let new_s = new_yr.to_string();
+                        if !passage.contains(&new_s) {
+                            return Some((raw_tok.to_owned(), new_s, "year".to_owned(), Vec::new()));
+                        }
+                    }
+        }
+    }
+
+    None
+}
+
+fn gen_rag_claim_verify(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    _answer_style: AnswerStyle,
+    pack: &KnowledgePack,
+    index: &PackGenIndex,
+    rng: &mut SplitMix64,
+) -> Option<SyntheticSample> {
+    let docs = pack.wiki_docs();
+    if docs.is_empty() {
+        return None;
+    }
+
+    let target_mode = rng.gen_range_usize(3); // 0=Supported, 1=Refuted, 2=NotMentioned
+    let use_linked = target_mode == 2 && !index.docs_with_entity.is_empty();
+    let pool_len = if use_linked {
+        index.docs_with_entity.len()
+    } else {
+        docs.len()
+    };
+    let probes = pool_len.min(64);
+    let random_probe = pool_len > 64;
+    let start = rng.gen_range_usize(pool_len);
+
+    for off in 0..probes {
+        let doc = if use_linked {
+            let idx = if random_probe {
+                index.docs_with_entity[rng.gen_range_usize(pool_len)]
+            } else {
+                index.docs_with_entity[(start + off) % pool_len]
+            };
+            &docs[idx as usize]
+        } else {
+            let idx = if random_probe {
+                rng.gen_range_usize(pool_len)
+            } else {
+                (start + off) % pool_len
+            };
+            &docs[idx]
+        };
+        let sents: Vec<&str> = pack
+            .doc_sents(doc)
+            .iter()
+            .map(|s| pack.str_at(s.text))
+            .collect();
+        if sents.is_empty() {
+            continue;
+        }
+        let passage = reconstruct_passage(&sents);
+        let doc_title = pack.str_at(doc.title);
+
+        if target_mode == 2 && (doc.entity_idx as usize) < pack.entities().len() {
+            // Try NotMentioned
+            let ent = &pack.entities()[doc.entity_idx as usize];
+            for c in pack.entity_claims(ent) {
+                let Some((val_s, aliases)) = format_claim_value(pack, c) else {
+                    continue;
+                };
+                let (leaked, forbidden) = has_not_mentioned_leak(pack, &passage, c, &val_s, &aliases);
+                if leaked {
+                    continue;
+                }
+                let pl = pack
+                    .property_meta(c.prop_pid)
+                    .map(|m| pack.str_at(m.label))
+                    .unwrap_or("attribute");
+                let claim_text = natural_claim_statement(doc_title, c.prop_pid, pl, &val_s);
+                let mut prompt = format!(
+                    "Passage:\n{passage}\n\nClaim: {claim_text}\nClassify the claim as Supported, Refuted, or Not Mentioned based strictly on the passage."
+                );
+                if mode == GenMode::Rlvr {
+                    prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+                }
+                let pl_nat = natural_prop_phrase(c.prop_pid, pl);
+                let steps = vec![
+                    format!("Check: scan passage for any mention of {} {pl_nat}.", possessive(doc_title)),
+                    "Span: NONE — the passage omits this attribute.".to_owned(),
+                ];
+                let response = format!(
+                    "{}\nVerdict: Not Mentioned\nSpan: NONE",
+                    steps.join("\n")
+                );
+                let mut sample = SyntheticSample {
+                    id,
+                    pillar: Pillar::Rag,
+                    domain: Domain::Rag,
+                    family: FamilyId::RagClaimVerify,
+                    difficulty_tier: tier,
+                    style: TraceStyle::VerifyAndCite,
+                    template_id: (doc.page_id % 100) as u16,
+                    answer_style: AnswerStyle::Labeled,
+                    approx_tokens: 0,
+                    rule_tags: vec!["rag_claim_verify", "nli_span", "abstention"],
+                    prompt,
+                    response,
+                    steps,
+                    final_answer: "Not Mentioned".to_owned(),
+                    verifier_spec: VerifierSpec::NliWithSpan {
+                        label: NliLabel::NotMentioned,
+                        passage,
+                        gold_spans: Vec::new(),
+                        max_span_chars: 220,
+                        max_passage_ratio: 0.45,
+                        forbidden_leak_terms: forbidden,
+                    },
+                    verified: false,
+                };
+                sample.recompute_approx_tokens();
+                return Some(sample);
+            }
+        }
+
+        // Try Supported or Refuted on a grounded sentence with minimal span
+        let s_idx = rng.gen_range_usize(sents.len());
+        let sent = sents[s_idx];
+        let Some(gold_span) = minimal_span_from_sentence(sent, passage.len()) else {
+            continue;
+        };
+
+        if target_mode == 1
+            && let Some((orig, repl, _attr, _)) =
+                find_mutable_span_in_sentence(pack, index, &passage, sent, doc.entity_idx, rng)
+                && let Some(refuted_claim) = mutate_unique_span(sent, &orig, &repl) {
+                    let mut prompt = format!(
+                        "Passage:\n{passage}\n\nClaim: {refuted_claim}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
+                    );
+                    if mode == GenMode::Rlvr {
+                        prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+                    }
+                    let steps = vec![
+                        format!("Check: passage specifies {orig}, contradicting {repl}{}", end_dot(&repl)),
+                        format!("Span: \"{gold_span}\""),
+                    ];
+                    let response = format!(
+                        "{}\nVerdict: Refuted\nSpan: \"{gold_span}\"",
+                        steps.join("\n")
+                    );
+                    let mut sample = SyntheticSample {
+                        id,
+                        pillar: Pillar::Rag,
+                        domain: Domain::Rag,
+                        family: FamilyId::RagClaimVerify,
+                        difficulty_tier: tier,
+                        style: TraceStyle::VerifyAndCite,
+                        template_id: (doc.page_id % 100) as u16,
+                        answer_style: AnswerStyle::Labeled,
+                        approx_tokens: 0,
+                        rule_tags: vec!["rag_claim_verify", "nli_span", "refuted"],
+                        prompt,
+                        response,
+                        steps,
+                        final_answer: "Refuted".to_owned(),
+                        verifier_spec: VerifierSpec::NliWithSpan {
+                            label: NliLabel::Refuted,
+                            passage,
+                            gold_spans: vec![gold_span],
+                            max_span_chars: 220,
+                            max_passage_ratio: 0.45,
+                            forbidden_leak_terms: Vec::new(),
+                        },
+                        verified: false,
+                    };
+                    sample.recompute_approx_tokens();
+                    return Some(sample);
+                }
+
+        // Default Supported claim grounded directly on gold_span
+        let mut prompt = format!(
+            "Passage:\n{passage}\n\nClaim: {sent}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
+        );
+        if mode == GenMode::Rlvr {
+            prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+        }
+        let steps = vec![
+            "Check: locate direct supporting statement in passage.".to_owned(),
+            format!("Span: \"{gold_span}\""),
+        ];
+        let response = format!(
+            "{}\nVerdict: Supported\nSpan: \"{gold_span}\"",
+            steps.join("\n")
+        );
+        let mut sample = SyntheticSample {
+            id,
+            pillar: Pillar::Rag,
+            domain: Domain::Rag,
+            family: FamilyId::RagClaimVerify,
+            difficulty_tier: tier,
+            style: TraceStyle::VerifyAndCite,
+            template_id: (doc.page_id % 100) as u16,
+            answer_style: AnswerStyle::Labeled,
+            approx_tokens: 0,
+            rule_tags: vec!["rag_claim_verify", "nli_span", "supported"],
+            prompt,
+            response,
+            steps,
+            final_answer: "Supported".to_owned(),
+            verifier_spec: VerifierSpec::NliWithSpan {
+                label: NliLabel::Supported,
+                passage,
+                gold_spans: vec![gold_span],
+                max_span_chars: 220,
+                max_passage_ratio: 0.45,
+                forbidden_leak_terms: Vec::new(),
+            },
+            verified: false,
+        };
+        sample.recompute_approx_tokens();
+        return Some(sample);
+    }
+
+    None
+}
+
+fn gen_rag_extractive_qa(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    answer_style: AnswerStyle,
+    pack: &KnowledgePack,
+    index: &PackGenIndex,
+    rng: &mut SplitMix64,
+) -> Option<SyntheticSample> {
+    let docs = pack.wiki_docs();
+    if index.docs_with_entity.is_empty() {
+        return None;
+    }
+
+    let want_abstain = rng.gen_range_usize(4) == 0; // ~25% abstention
+    let pool_len = index.docs_with_entity.len();
+    let probes = pool_len.min(64);
+    let random_probe = pool_len > 64;
+    let start = rng.gen_range_usize(pool_len);
+    let eff_style = if answer_style == AnswerStyle::StrictStructured {
+        AnswerStyle::Labeled
+    } else {
+        answer_style
+    };
+
+    for off in 0..probes {
+        let d_idx = if random_probe {
+            index.docs_with_entity[rng.gen_range_usize(pool_len)]
+        } else {
+            index.docs_with_entity[(start + off) % pool_len]
+        };
+        let doc = &docs[d_idx as usize];
+        let ent = &pack.entities()[doc.entity_idx as usize];
+        let sents: Vec<&str> = pack
+            .doc_sents(doc)
+            .iter()
+            .map(|s| pack.str_at(s.text))
+            .collect();
+        if sents.is_empty() {
+            continue;
+        }
+        let passage = reconstruct_passage(&sents);
+        let ent_name = pack.str_at(ent.label);
+
+        for c in pack.entity_claims(ent) {
+            let Some((val_s, aliases)) = format_claim_value(pack, c) else {
+                continue;
+            };
+            let raw_pl = pack
+                .property_meta(c.prop_pid)
+                .map(|m| pack.str_at(m.label))
+                .unwrap_or("attribute");
+            let pl = natural_prop_phrase(c.prop_pid, raw_pl);
+            let qa_q = lowercase_first(&natural_qa_question(ent_name, c.prop_pid, raw_pl));
+
+            if want_abstain {
+                let (leaked, forbidden) = has_not_mentioned_leak(pack, &passage, c, &val_s, &aliases);
+                if leaked {
+                    continue;
+                }
+                let mut prompt = format!(
+                    "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q} If not stated, reply \"Not stated in the provided text.\""
+                );
+                if mode == GenMode::Rlvr {
+                    prompt.push_str("\nEnd with a final line: Final answer: <answer or Not stated in the provided text.>");
+                }
+                let steps = vec![
+                    format!("Check: search passage for {} {pl}.", possessive(ent_name)),
+                    "Check: attribute absent from passage; abstain without guessing.".to_owned(),
+                ];
+                let ans = "Not stated in the provided text.";
+                let tail = match eff_style {
+                    AnswerStyle::Natural => format!("Based on the passage, this is {ans}"),
+                    _ => format!("Final answer: {ans}"),
+                };
+                let mut response = steps.join("\n");
+                response.push('\n');
+                response.push_str(&tail);
+
+                let mut sample = SyntheticSample {
+                    id,
+                    pillar: Pillar::Rag,
+                    domain: Domain::Rag,
+                    family: FamilyId::RagExtractiveQa,
+                    difficulty_tier: tier,
+                    style: TraceStyle::VerifyAndCite,
+                    template_id: (doc.page_id % 100) as u16,
+                    answer_style: eff_style,
+                    approx_tokens: 0,
+                    rule_tags: vec!["rag_extractive_qa", "abstention"],
+                    prompt,
+                    response,
+                    steps,
+                    final_answer: ans.to_owned(),
+                    verifier_spec: VerifierSpec::AbstentionCheck {
+                        should_abstain: true,
+                        expected_answer: None,
+                        aliases: Vec::new(),
+                        abstention_phrases: vec![
+                            "not stated in the provided text".to_owned(),
+                            "not mentioned".to_owned(),
+                            "not stated".to_owned(),
+                        ],
+                        passage,
+                        forbidden_leak_terms: forbidden,
+                    },
+                    verified: false,
+                };
+                sample.recompute_approx_tokens();
+                return Some(sample);
+            } else {
+                // Answerable only if value (or year for DateIso) appears verbatim in passage
+                let verbatim = if c.val_kind == VAL_KIND_DATE_ISO {
+                    let (yr, _, _) = ClaimRec::unpack_date_iso(c.val_a);
+                    let y_str = if yr < 0 {
+                        format!("{} BCE", -yr)
+                    } else {
+                        yr.to_string()
+                    };
+                    if contains_word_bounded_ci(&passage.to_ascii_lowercase(), &y_str.to_ascii_lowercase()) {
+                        Some(y_str)
+                    } else {
+                        None
+                    }
+                } else if contains_word_bounded_ci(
+                    &passage.to_ascii_lowercase(),
+                    &val_s.to_ascii_lowercase(),
+                ) {
+                    Some(val_s.clone())
+                } else {
+                    None
+                };
+
+                let Some(ans) = verbatim else {
+                    continue;
+                };
+                let mut prompt = format!(
+                    "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"
+                );
+                if mode == GenMode::Rlvr {
+                    prompt.push_str("\nEnd with a final line: Final answer: <exact answer>");
+                }
+                let ent_poss = possessive(ent_name);
+                let steps = vec![
+                    format!("Check: locate {ent_poss} {pl} directly in the passage."),
+                    format!("Span: exact match found ({ans})."),
+                ];
+                let tail = match eff_style {
+                    AnswerStyle::Natural => {
+                        format!("Based on the passage, {ent_poss} {pl} is {ans}{}", end_dot(&ans))
+                    }
+                    _ => format!("Final answer: {ans}"),
+                };
+                let mut response = steps.join("\n");
+                response.push('\n');
+                response.push_str(&tail);
+
+                let mut sample = SyntheticSample {
+                    id,
+                    pillar: Pillar::Rag,
+                    domain: Domain::Rag,
+                    family: FamilyId::RagExtractiveQa,
+                    difficulty_tier: tier,
+                    style: TraceStyle::VerifyAndCite,
+                    template_id: (doc.page_id % 100) as u16,
+                    answer_style: eff_style,
+                    approx_tokens: 0,
+                    rule_tags: vec!["rag_extractive_qa", "grounded_qa"],
+                    prompt,
+                    response,
+                    steps,
+                    final_answer: ans.clone(),
+                    verifier_spec: VerifierSpec::AbstentionCheck {
+                        should_abstain: false,
+                        expected_answer: Some(ans),
+                        aliases,
+                        abstention_phrases: Vec::new(),
+                        passage,
+                        forbidden_leak_terms: Vec::new(),
+                    },
+                    verified: false,
+                };
+                sample.recompute_approx_tokens();
+                return Some(sample);
+            }
+        }
+    }
+
+    None
+}
+
+fn gen_rag_two_doc_conflict(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    _answer_style: AnswerStyle,
+    pack: &KnowledgePack,
+    index: &PackGenIndex,
+    rng: &mut SplitMix64,
+) -> Option<SyntheticSample> {
+    let docs = pack.wiki_docs();
+    if docs.is_empty() {
+        return None;
+    }
+
+    let pool_len = docs.len();
+    let probes = pool_len.min(64);
+    let random_probe = pool_len > 64;
+    let start = rng.gen_range_usize(pool_len);
+    for off in 0..probes {
+        let d_idx = if random_probe {
+            rng.gen_range_usize(pool_len)
+        } else {
+            (start + off) % pool_len
+        };
+        let doc = &docs[d_idx];
+        let sents: Vec<&str> = pack
+            .doc_sents(doc)
+            .iter()
+            .map(|s| pack.str_at(s.text))
+            .collect();
+        if sents.is_empty() {
+            continue;
+        }
+        let doc_a = reconstruct_passage(&sents);
+        for sent in &sents {
+            if let Some((orig, repl, attr, aliases_a)) =
+                find_mutable_span_in_sentence(pack, index, &doc_a, sent, doc.entity_idx, rng)
+            {
+                let Some(doc_b) = mutate_unique_span(&doc_a, &orig, &repl) else {
+                    continue;
+                };
+                let mut prompt = format!(
+                    "Source A:\n{doc_a}\n\nSource B:\n{doc_b}\n\nIdentify the single conflicting attribute and the distinct values stated by Source A and Source B."
+                );
+                if mode == GenMode::Rlvr {
+                    prompt.push_str("\nEnd with lines:\nAttribute: <attribute>\nDoc A: <value>\nDoc B: <value>");
+                }
+                let steps = vec![
+                    format!("Check: compare Source A and Source B on {attr}."),
+                    format!("Check: Source A states {orig}; Source B states {repl}{}", end_dot(&repl)),
+                ];
+                let response = format!(
+                    "{}\nAttribute: {attr}\nDoc A: {orig}\nDoc B: {repl}",
+                    steps.join("\n")
+                );
+
+                let mut sample = SyntheticSample {
+                    id,
+                    pillar: Pillar::Rag,
+                    domain: Domain::Rag,
+                    family: FamilyId::RagTwoDocConflict,
+                    difficulty_tier: tier,
+                    style: TraceStyle::VerifyAndCite,
+                    template_id: (doc.page_id % 100) as u16,
+                    answer_style: AnswerStyle::Labeled,
+                    approx_tokens: 0,
+                    rule_tags: vec!["rag_two_doc_conflict", "two_doc_conflict"],
+                    prompt,
+                    response,
+                    steps,
+                    final_answer: format!("{attr}: {orig} vs {repl}"),
+                    verifier_spec: VerifierSpec::ConflictPairCheck {
+                        claim_a: orig,
+                        claim_b: repl,
+                        conflict_attr: attr.to_owned(),
+                        doc_a,
+                        doc_b,
+                        allow_aliases_a: aliases_a,
+                        allow_aliases_b: Vec::new(),
+                    },
+                    verified: false,
+                };
+                sample.recompute_approx_tokens();
+                return Some(sample);
+            }
+        }
+    }
+
+    None
+}

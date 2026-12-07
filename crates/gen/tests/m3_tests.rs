@@ -1,0 +1,768 @@
+use std::fs;
+use std::path::PathBuf;
+
+use lexq_core::pack::schema::{
+    KAIKKI_ACTION_TRANSITIVE, KAIKKI_PHRASAL, KAIKKI_STATIVE, WN_FLAG_CONCRETE,
+    WN_FLAG_MONOSEMOUS_DOMINANT,
+};
+use lexq_core::{
+    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat, Pillar,
+    has_forbidden_tag, is_valid_en_text,
+};
+use lexq_gen::miner::{MineConfig, mine_hard_examples_with_pack};
+use lexq_gen::p2::shares_stem;
+use lexq_gen::{GenerateConfig, generate_batch_with_pack, generate_stream_with_pack};
+use lexq_ingest::{IngestConfig, run_ingest};
+use lexq_verify::{VerifyScratch, verify_with_steps};
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests/fixtures")
+}
+
+fn build_m3_pack(tag: &str) -> (PathBuf, KnowledgePack) {
+    let out = std::env::temp_dir().join(format!("lexq_m3_pack_{}_{}.bin", std::process::id(), tag));
+    let cfg = IngestConfig {
+        out_path: out.clone(),
+        wikidata_path: Some(fixtures_dir().join("wikidata_mini.jsonl.zst")),
+        wiki_leads_path: Some(fixtures_dir().join("wiki_leads_mini.jsonl.zst")),
+        wordnet_dir: Some(fixtures_dir().join("wordnet_mini")),
+        kaikki_path: Some(fixtures_dir().join("kaikki_mini.jsonl.zst")),
+        conceptnet_path: Some(fixtures_dir().join("conceptnet_mini.csv.gz")),
+        min_sitelinks: 3,
+        ..IngestConfig::default()
+    };
+    run_ingest(&cfg).unwrap();
+    let pack = KnowledgePack::open(&out).unwrap();
+    (out, pack)
+}
+
+#[test]
+fn test_p2_hygiene_and_stem_leak() {
+    assert!(shares_stem("calibrate", "Adjust precision by calibration."));
+    assert!(shares_stem("inspect", "Careful inspection prevents failure."));
+    assert!(!shares_stem("compass", "Magnetic instrument indicating geographic north."));
+
+    let (pack_path, pack) = build_m3_pack("hygiene");
+
+    // Verify Kaikki action-transitive allowlist excludes stative and phrasal verbs
+    let mut saw_inspect_action = false;
+    let mut saw_resemble_stative = false;
+    let mut saw_phrasal = false;
+    for e in pack.kaikki_entries() {
+        let w = pack.str_at(e.word);
+        if w == "inspect" {
+            assert_ne!(e.morph_flags & KAIKKI_ACTION_TRANSITIVE, 0);
+            saw_inspect_action = true;
+        } else if w == "resemble" {
+            assert_eq!(e.morph_flags & KAIKKI_ACTION_TRANSITIVE, 0);
+            assert_ne!(e.morph_flags & KAIKKI_STATIVE, 0);
+            saw_resemble_stative = true;
+        } else if w == "break down" {
+            assert_eq!(e.morph_flags & KAIKKI_ACTION_TRANSITIVE, 0);
+            assert_ne!(e.morph_flags & KAIKKI_PHRASAL, 0);
+            saw_phrasal = true;
+        }
+    }
+    assert!(saw_inspect_action && saw_resemble_stative && saw_phrasal);
+
+    // Verify concrete monosemous/sense-dominant nouns flagged in WordNet
+    let concrete_mono_count = pack
+        .wn_synsets()
+        .iter()
+        .filter(|s| (s.flags & (WN_FLAG_CONCRETE | WN_FLAG_MONOSEMOUS_DOMINANT)) == (WN_FLAG_CONCRETE | WN_FLAG_MONOSEMOUS_DOMINANT))
+        .count();
+    assert!(concrete_mono_count >= 10);
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_all_18_families_and_full_4pillar_mix() {
+    let (pack_path, pack) = build_m3_pack("all18");
+
+    let cfg = GenerateConfig {
+        seed: 2026,
+        shard_id: 0,
+        domain: Domain::Mixed,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        ..GenerateConfig::default()
+    };
+    let samples = generate_batch_with_pack(&cfg, 1_200, Some(&pack)).unwrap();
+    assert!(!samples.is_empty());
+
+    let mut scratch = VerifyScratch::new();
+    let mut seen = [false; FamilyId::COUNT];
+    let mut pillar_counts = [0usize; 4];
+
+    for s in &samples {
+        assert!(s.verified);
+        assert!(!has_forbidden_tag(s.prompt.as_bytes()));
+        assert!(!has_forbidden_tag(s.response.as_bytes()));
+        assert!(is_valid_en_text(s.prompt.as_bytes()));
+        assert!(is_valid_en_text(s.response.as_bytes()));
+
+        seen[s.family.index()] = true;
+        pillar_counts[s.pillar as usize] += 1;
+
+        let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let vr = verify_with_steps(
+            s.response.as_bytes(),
+            if step_refs.len() >= 2 {
+                Some(&step_refs)
+            } else {
+                None
+            },
+            &s.verifier_spec,
+            &mut scratch,
+        );
+        assert!(vr.outcome_ok && vr.format_ok, "failed on {:?}: {:?}", s.family, vr);
+        if step_refs.len() >= 2 {
+            assert!((vr.prm_score - 1.0).abs() < 1e-9);
+        }
+    }
+
+    for f in FamilyId::ALL {
+        assert!(seen[f.index()], "missing family {:?} in 4-pillar mixed run", f);
+    }
+
+    // Verify approximate 25 / 15 / 30 / 30 proportions across P1 / P2 / P3 / P4
+    let total = samples.len() as f64;
+    let p1 = (pillar_counts[Pillar::Logic as usize] as f64) / total;
+    let p2 = (pillar_counts[Pillar::Ling as usize] as f64) / total;
+    let p3 = (pillar_counts[Pillar::World as usize] as f64) / total;
+    let p4 = (pillar_counts[Pillar::Rag as usize] as f64) / total;
+    assert!((0.18..=0.32).contains(&p1), "p1={p1}");
+    assert!((0.09..=0.22).contains(&p2), "p2={p2}");
+    assert!((0.23..=0.37).contains(&p3), "p3={p3}");
+    assert!((0.23..=0.37).contains(&p4), "p4={p4}");
+
+    // Test mine_hard_examples routing across all 18 families
+    let all_csv: Vec<&str> = FamilyId::ALL.iter().map(|f| f.as_str()).collect();
+    let mine_cfg = MineConfig {
+        seed: 9001,
+        shard_id: 1,
+        count: 128,
+        failed_rules_csv: all_csv.join(","),
+        failed_domains_csv: "logic,ling,world,rag".to_owned(),
+        pack_path: Some(pack_path.clone()),
+    };
+    let hard = mine_hard_examples_with_pack(&mine_cfg, Some(&pack)).unwrap();
+    assert!(!hard.is_empty());
+    assert!(hard.iter().all(|s| s.verified));
+
+    // Stream 4-pillar .zst shard
+    let stream_dir = std::env::temp_dir().join(format!("lexq_m3_stream_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stream_dir);
+    let scfg = GenerateConfig {
+        seed: 2026,
+        domain: Domain::Mixed,
+        format: OutputFormat::Textbook,
+        mode: GenMode::Pretrain,
+        curriculum: CurriculumProfile::Balanced,
+        compress: Compression::Zstd,
+        out_dir: stream_dir.clone(),
+        target_tokens: 60_000,
+        shard_tokens: 60_000,
+        pack_path: Some(pack_path.clone()),
+        ..GenerateConfig::default()
+    };
+    let manifest = generate_stream_with_pack(&scfg, Some(&pack)).unwrap();
+    assert!(manifest.by_pillar.contains_key("P1"));
+    assert!(manifest.by_pillar.contains_key("P2"));
+    assert!(manifest.by_pillar.contains_key("P3"));
+    assert!(manifest.by_pillar.contains_key("P4"));
+
+    let _ = fs::remove_dir_all(&stream_dir);
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_syntax_isomorphism_and_drt_hardening_hygiene() {
+    let (pack_path, pack) = build_m3_pack("iso_hygiene");
+    let cfg = GenerateConfig {
+        seed: 888,
+        shard_id: 0,
+        domain: Domain::Ling,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        ..GenerateConfig::default()
+    };
+    let samples = generate_batch_with_pack(&cfg, 300, Some(&pack)).unwrap();
+    assert!(!samples.is_empty());
+
+    let mut saw_iso = false;
+    for s in &samples {
+        if s.family == FamilyId::SyntaxIsomorphism {
+            saw_iso = true;
+            let low = s.prompt.to_ascii_lowercase();
+            assert!(
+                !low.contains("falcon") && !low.contains("apricot") && !low.contains("whale"),
+                "non-human agent or edible patient leaked into syntax_isomorphism: {}",
+                s.prompt
+            );
+        }
+    }
+    assert!(saw_iso);
+
+    // Verify P1 drt_schedule_grid uses natural slot phrasing
+    let p1_cfg = GenerateConfig {
+        seed: 888,
+        shard_id: 0,
+        domain: Domain::Logic,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        ..GenerateConfig::default()
+    };
+    let p1_samples = generate_batch_with_pack(&p1_cfg, 120, Some(&pack)).unwrap();
+    for s in &p1_samples {
+        assert!(
+            !s.prompt.contains("earlier slot index")
+                && !s.prompt.contains("earlier day index")
+                && !s.prompt.contains("earlier bay index"),
+            "stiff index wording in P1: {}",
+            s.prompt
+        );
+    }
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_conjugate_action_verb_coverage() {
+    use lexq_gen::p2::conjugate_action_verb;
+    use lexq_ingest::kaikki::ACTION_TRANSITIVE_VERBS;
+
+    assert!(ACTION_TRANSITIVE_VERBS.contains(&"steer"));
+    assert!(!ACTION_TRANSITIVE_VERBS.contains(&"steered"));
+
+    for &v in ACTION_TRANSITIVE_VERBS {
+        let (past, pp) = conjugate_action_verb(v);
+        assert!(!past.is_empty() && !pp.is_empty(), "empty conjugation for {v}");
+    }
+    assert_eq!(conjugate_action_verb("steer"), ("steered".to_owned(), "steered".to_owned()));
+    assert_eq!(conjugate_action_verb("map"), ("mapped".to_owned(), "mapped".to_owned()));
+    assert_eq!(conjugate_action_verb("plan"), ("planned".to_owned(), "planned".to_owned()));
+    assert_eq!(conjugate_action_verb("scan"), ("scanned".to_owned(), "scanned".to_owned()));
+    assert_eq!(conjugate_action_verb("ship"), ("shipped".to_owned(), "shipped".to_owned()));
+    assert_eq!(conjugate_action_verb("tag"), ("tagged".to_owned(), "tagged".to_owned()));
+    assert_eq!(conjugate_action_verb("trim"), ("trimmed".to_owned(), "trimmed".to_owned()));
+    assert_eq!(conjugate_action_verb("wrap"), ("wrapped".to_owned(), "wrapped".to_owned()));
+    assert_eq!(conjugate_action_verb("log"), ("logged".to_owned(), "logged".to_owned()));
+    assert_eq!(conjugate_action_verb("write"), ("wrote".to_owned(), "written".to_owned()));
+}
+
+#[test]
+fn test_audit_dataset_on_jsonl_and_zst() {
+    use lexq_gen::{AuditConfig, audit_dataset};
+
+    let dir = std::env::temp_dir().join(format!("lexq_audit_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let scfg = GenerateConfig {
+        seed: 4242,
+        domain: Domain::Logic,
+        format: OutputFormat::Jsonl,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        compress: Compression::Zstd,
+        out_dir: dir.clone(),
+        target_tokens: 20_000,
+        shard_tokens: 50_000,
+        ..GenerateConfig::default()
+    };
+    let manifest = generate_stream_with_pack(&scfg, None).unwrap();
+    assert!(!manifest.shards.is_empty());
+
+    let rep = audit_dataset(&AuditConfig {
+        input_path: dir.join(&manifest.shards[0]),
+        max_records: None,
+    })
+    .unwrap();
+    assert!(rep.total_records > 0);
+    assert_eq!(rep.passed_records, rep.total_records);
+    assert_eq!(rep.failed_records, 0);
+    assert_eq!(rep.forbidden_tag_count, 0);
+    assert_eq!(rep.non_en_count, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_large_scale_50k_pack_o1_throughput() {
+    use lexq_core::pack::schema::{
+        AliasRec, CN_REL_NOT_USED_FOR, CN_REL_USED_FOR, ClaimRec, CnEdgeRec, DATE_FLAG_HAS_DAY,
+        DATE_FLAG_HAS_MONTH, EntityRec, FLAG_CONCEPTNET, FLAG_KAIKKI, FLAG_WIKIDATA,
+        FLAG_WIKIPEDIA_LEADS, FLAG_WORDNET, KAIKKI_ACTION_TRANSITIVE, KaikkiEntryRec,
+        KaikkiSenseRec, PropertyMetaRec, SS_NOUN_ARTIFACT, SS_NOUN_FOOD, SS_NOUN_PERSON,
+        SUBTYPE_CITY, SUBTYPE_COUNTRY, TYPE_PERSON, TYPE_PLACE, VAL_KIND_DATE_ISO,
+        VAL_KIND_ENTITY_IDX, VAL_KIND_QTY, WN_FLAG_CONCRETE, WN_FLAG_MONOSEMOUS_DOMINANT,
+        WN_POS_NOUN, WN_POS_VERB, WikiDocRec, WikiSentRec, WnHyperEdge, WnLemmaRec, WnSynsetRec,
+    };
+    use lexq_ingest::props::CURATED_PROPERTIES;
+    use lexq_ingest::writer::{PackWriteData, StringArenaBuilder, write_pack_atomic};
+
+    let out = std::env::temp_dir().join(format!("lexq_scale50k_{}.bin", std::process::id()));
+    let _ = fs::remove_file(&out);
+
+    let mut arena = StringArenaBuilder::new();
+    let mut prop_meta = Vec::with_capacity(CURATED_PROPERTIES.len());
+    for p in CURATED_PROPERTIES {
+        prop_meta.push(PropertyMetaRec {
+            pid: p.pid,
+            domain_mask: p.domain_mask,
+            label: arena.intern(p.label).unwrap(),
+            trigger_keywords: arena.intern(p.trigger_keywords).unwrap(),
+            range_kind: p.range_kind,
+            is_functional: p.is_functional,
+            is_temporal: p.is_temporal,
+            _pad: [0; 5],
+        });
+    }
+
+    // 50,000 entities: 0..2 Countries, 2..10002 Cities, 10002..50000 Persons
+    let n_ents = 50_000usize;
+    let mut entities = Vec::with_capacity(n_ents);
+    let mut claims = Vec::with_capacity(n_ents * 2);
+    let aliases: [AliasRec; 0] = [];
+    let mut docs = Vec::with_capacity(5_000);
+    let mut sents = Vec::with_capacity(10_000);
+
+    let country_names = ["CountryAlpha", "CountryBeta"];
+    for i in 0..n_ents {
+        let claim_start = claims.len() as u32;
+        if i < 2 {
+            let lbl = arena.intern(country_names[i]).unwrap();
+            claims.push(ClaimRec {
+                prop_pid: 1082,
+                val_kind: VAL_KIND_QTY,
+                val_flags: 0,
+                unit_id: 0,
+                val_a: 10_000_000 + (i as i64) * 5_000_000,
+                val_b: 1,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            claims.push(ClaimRec {
+                prop_pid: 2046,
+                val_kind: VAL_KIND_QTY,
+                val_flags: 0,
+                unit_id: 11, // km^2
+                val_a: 100_000 + (i as i64) * 50_000,
+                val_b: 1,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            entities.push(EntityRec {
+                qid_num: (i + 1) as u64,
+                label: lbl,
+                alias_start: 0,
+                alias_len: 0,
+                claim_start,
+                claim_len: 2,
+                type_mask: TYPE_PLACE | SUBTYPE_COUNTRY,
+                pop_score: 200,
+            });
+        } else if i < 10_002 {
+            let name = format!("CityNode{i}");
+            let lbl = arena.intern(&name).unwrap();
+            let c_idx = (i % 2) as i64;
+            claims.push(ClaimRec {
+                prop_pid: 17,
+                val_kind: VAL_KIND_ENTITY_IDX,
+                val_flags: 0,
+                unit_id: 0,
+                val_a: c_idx,
+                val_b: 0,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            claims.push(ClaimRec {
+                prop_pid: 2046,
+                val_kind: VAL_KIND_QTY,
+                val_flags: 0,
+                unit_id: 11,
+                val_a: 100 + (i as i64),
+                val_b: 1,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            entities.push(EntityRec {
+                qid_num: (i + 1) as u64,
+                label: lbl,
+                alias_start: 0,
+                alias_len: 0,
+                claim_start,
+                claim_len: 2,
+                type_mask: TYPE_PLACE | SUBTYPE_CITY,
+                pop_score: 80,
+            });
+        } else {
+            let name = format!("PersonNode{i}");
+            let lbl = arena.intern(&name).unwrap();
+            let city_idx = 2 + (i % 100);
+            claims.push(ClaimRec {
+                prop_pid: 19,
+                val_kind: VAL_KIND_ENTITY_IDX,
+                val_flags: 0,
+                unit_id: 0,
+                val_a: city_idx as i64,
+                val_b: 0,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            claims.push(ClaimRec {
+                prop_pid: 569,
+                val_kind: VAL_KIND_DATE_ISO,
+                val_flags: DATE_FLAG_HAS_MONTH | DATE_FLAG_HAS_DAY,
+                unit_id: 0,
+                val_a: ClaimRec::pack_date_iso(1850 + (i as i32 % 140), 3, 15),
+                val_b: 0,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            claims.push(ClaimRec {
+                prop_pid: 2048,
+                val_kind: VAL_KIND_QTY,
+                val_flags: 0,
+                unit_id: 10, // m
+                val_a: 2 + (i as i64 % 50),
+                val_b: 1,
+                qual_str: lexq_core::PackedStr::EMPTY,
+            });
+            entities.push(EntityRec {
+                qid_num: (i + 1) as u64,
+                label: lbl,
+                alias_start: 0,
+                alias_len: 0,
+                claim_start,
+                claim_len: 3,
+                type_mask: TYPE_PERSON,
+                pop_score: 50,
+            });
+        }
+
+        if (2..5_002).contains(&i) {
+            let doc_idx = docs.len() as u32;
+            let s_start = sents.len() as u32;
+            let cname = country_names[i % 2];
+            let s1 = format!("CityNode{i} is a major municipality situated in {cname}.");
+            let s2 = format!("Surveyors recorded the municipal perimeter of CityNode{i} in 1924.");
+            sents.push(WikiSentRec {
+                text: arena.intern(&s1).unwrap(),
+                doc_idx,
+                sent_ord: 0,
+                flags: 0,
+            });
+            sents.push(WikiSentRec {
+                text: arena.intern(&s2).unwrap(),
+                doc_idx,
+                sent_ord: 1,
+                flags: 0,
+            });
+            let dname = format!("CityNode{i}");
+            docs.push(WikiDocRec {
+                page_id: (i + 100) as u64,
+                title: arena.intern(&dname).unwrap(),
+                entity_idx: i as u32,
+                sent_start: s_start,
+                sent_len: 2,
+                cat_mask: 1,
+            });
+        }
+    }
+
+    // 20,000 WordNet synsets (root animal/artifact + hyponyms + persons + foods)
+    let mut wn_synsets = Vec::with_capacity(20_000);
+    let mut wn_lemmas = Vec::with_capacity(20_000);
+    let mut wn_hypers = Vec::with_capacity(20_000);
+    let root_words = ["animal", "instrument", "curator", "apple"];
+    let root_ss = [SS_NOUN_PERSON, SS_NOUN_ARTIFACT, SS_NOUN_PERSON, SS_NOUN_FOOD];
+    for (idx, (&w, &ss)) in root_words.iter().zip(root_ss.iter()).enumerate() {
+        let ls = wn_lemmas.len() as u32;
+        wn_lemmas.push(WnLemmaRec {
+            lemma: arena.intern(w).unwrap(),
+            synset_idx: idx as u32,
+            sense_rank: 1,
+            sense_freq_pct: 95,
+            starts_vowel_sound: 0,
+            lemma_sense_count: 1,
+        });
+        wn_synsets.push(WnSynsetRec {
+            synset_offset: (1000 + idx) as u32,
+            pos: WN_POS_NOUN,
+            supersense: ss,
+            flags: WN_FLAG_CONCRETE | WN_FLAG_MONOSEMOUS_DOMINANT,
+            hyper_len: 0,
+            lemma_start: ls,
+            lemma_len: 1,
+            hyper_start: 0,
+            antonym_synset_idx: u32::MAX,
+        });
+    }
+    let person_terms = ["technician", "engineer", "curator", "chemist", "pilot"];
+    let art_terms = ["compass", "lantern", "camera", "sensor", "microscope"];
+    for idx in 4..20_000usize {
+        let is_pers = idx % 2 == 0;
+        let term = if is_pers {
+            person_terms[idx % person_terms.len()]
+        } else {
+            art_terms[idx % art_terms.len()]
+        };
+        let parent_idx = if is_pers { 2 } else { 1 };
+        let ls = wn_lemmas.len() as u32;
+        wn_lemmas.push(WnLemmaRec {
+            lemma: arena.intern(term).unwrap(),
+            synset_idx: idx as u32,
+            sense_rank: 1,
+            sense_freq_pct: 95,
+            starts_vowel_sound: 0,
+            lemma_sense_count: 1,
+        });
+        let hs = wn_hypers.len() as u32;
+        wn_hypers.push(WnHyperEdge {
+            parent_synset_idx: parent_idx,
+            rel_kind: 0,
+        });
+        wn_synsets.push(WnSynsetRec {
+            synset_offset: (20_000 + idx) as u32,
+            pos: WN_POS_NOUN,
+            supersense: if is_pers { SS_NOUN_PERSON } else { SS_NOUN_ARTIFACT },
+            flags: WN_FLAG_CONCRETE | WN_FLAG_MONOSEMOUS_DOMINANT,
+            hyper_len: 1,
+            lemma_start: ls,
+            lemma_len: 1,
+            hyper_start: hs,
+            antonym_synset_idx: u32::MAX,
+        });
+    }
+
+    // 10,000 Kaikki entries (clean action verbs + distinct nouns with non-leaking glosses)
+    let mut kaikki_entries = Vec::with_capacity(10_000);
+    let mut kaikki_senses = Vec::with_capacity(10_000);
+    let k_nouns = [
+        ("compass", "Magnetic navigation device indicating geographic north."),
+        ("quartz", "Hard crystalline mineral used in precision clocks."),
+        ("astrolabe", "Ancient astronomical handheld brass inclinometer."),
+        ("barometer", "Scientific instrument measuring ambient atmospheric pressure."),
+        ("lantern", "Portable protective glass housing for an illumination flame."),
+    ];
+    let k_verbs = ["inspect", "assemble", "calibrate", "archive", "steer"];
+    for i in 0..10_000usize {
+        let ss = kaikki_senses.len() as u32;
+        if i % 5 == 0 {
+            let v = k_verbs[i % k_verbs.len()];
+            let gloss = arena.intern("Perform a careful deliberate physical operation on an object.").unwrap();
+            kaikki_senses.push(KaikkiSenseRec {
+                gloss,
+                tags_mask: 0,
+                wn_synset_idx: u32::MAX,
+            });
+            kaikki_entries.push(KaikkiEntryRec {
+                word: arena.intern(v).unwrap(),
+                sense_start: ss,
+                sense_len: 1,
+                morph_flags: KAIKKI_ACTION_TRANSITIVE,
+                pos: WN_POS_VERB,
+                is_en_only: 1,
+                _pad: [0; 2],
+            });
+        } else {
+            let (w, g) = k_nouns[i % k_nouns.len()];
+            kaikki_senses.push(KaikkiSenseRec {
+                gloss: arena.intern(g).unwrap(),
+                tags_mask: 0,
+                wn_synset_idx: u32::MAX,
+            });
+            kaikki_entries.push(KaikkiEntryRec {
+                word: arena.intern(w).unwrap(),
+                sense_start: ss,
+                sense_len: 1,
+                morph_flags: 0,
+                pos: WN_POS_NOUN,
+                is_en_only: 1,
+                _pad: [0; 2],
+            });
+        }
+    }
+
+    // 10,000 ConceptNet edges
+    let mut cn_edges = Vec::with_capacity(10_000);
+    for i in 0..10_000usize {
+        let is_pos = i % 2 == 0;
+        cn_edges.push(CnEdgeRec {
+            subj: arena.intern(if is_pos { "violin" } else { "hammer" }).unwrap(),
+            obj: arena.intern(if is_pos { "music" } else { "swimming" }).unwrap(),
+            subj_wn_synset: u32::MAX,
+            obj_wn_synset: u32::MAX,
+            rel: if is_pos { CN_REL_USED_FOR } else { CN_REL_NOT_USED_FOR },
+            flags: 0,
+            weight_q100: 300,
+            edge_id_hash: i as u32,
+        });
+    }
+
+    let pdata = PackWriteData {
+        flags: FLAG_WIKIDATA | FLAG_WIKIPEDIA_LEADS | FLAG_WORDNET | FLAG_KAIKKI | FLAG_CONCEPTNET,
+        entities: &entities,
+        aliases: &aliases,
+        claims: &claims,
+        prop_meta: &prop_meta,
+        wiki_docs: &docs,
+        wiki_sents: &sents,
+        wn_synsets: &wn_synsets,
+        wn_lemmas: &wn_lemmas,
+        wn_hypers: &wn_hypers,
+        kaikki_entries: &kaikki_entries,
+        kaikki_senses: &kaikki_senses,
+        cn_edges: &cn_edges,
+        arena: arena.bytes(),
+    };
+    write_pack_atomic(&out, &pdata).unwrap();
+
+    let pack = KnowledgePack::open(&out).unwrap();
+    assert_eq!(pack.entities().len(), 50_000);
+    assert_eq!(pack.wn_synsets().len(), 20_000);
+
+    let t0 = std::time::Instant::now();
+    let cfg = GenerateConfig {
+        seed: 9999,
+        shard_id: 0,
+        domain: Domain::Mixed,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        ..GenerateConfig::default()
+    };
+    let samples = generate_batch_with_pack(&cfg, 1_000, Some(&pack)).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(samples.len() >= 990);
+    assert!(samples.iter().all(|s| s.verified));
+
+    let mut seen_pillars = [false; 4];
+    for s in &samples {
+        seen_pillars[s.pillar as usize] = true;
+    }
+    assert!(seen_pillars.iter().all(|&x| x), "expected all 4 pillars at 50k scale");
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "50k pack 1000-sample O(1) generation took unexpectedly long: {elapsed:?}"
+    );
+
+    let _ = fs::remove_file(&out);
+}
+
+#[test]
+fn test_hard_tiers_zero_self_rejects_and_pretrain_human_prose() {
+    use lexq_core::{DifficultyTier, SplitMix64};
+    use lexq_gen::PackGenIndex;
+    use lexq_gen::p1::generate_p1_sample;
+    use lexq_gen::p2::generate_p2_sample;
+
+    let (pack_path, pack) = build_m3_pack("pretrain_prose");
+    let index = PackGenIndex::build(&pack);
+    let mut scratch = VerifyScratch::new();
+
+    // 1. Every Tier 1..=5 sample for drt_entity_state, drt_unsolvable_trap, constraint_numbered_list, syntax_isomorphism
+    //    must pass verify_with_steps with prm_score == 1.0 (zero self-rejects!)
+    let tiers = [
+        DifficultyTier::Tier1,
+        DifficultyTier::Tier2,
+        DifficultyTier::Tier3,
+        DifficultyTier::Tier4,
+        DifficultyTier::Tier5,
+    ];
+    for (ti, &tier) in tiers.iter().enumerate() {
+        for rep in 0..8u64 {
+            let mut rng = SplitMix64::from_coords(777, ti as u32, rep, 0);
+            for fam in [
+                FamilyId::DrtEntityState,
+                FamilyId::DrtUnsolvableTrap,
+                FamilyId::ConstraintNumberedList,
+            ] {
+                let s = generate_p1_sample(rep, fam, tier, GenMode::Rlvr, Some(&pack), Some(&index), &mut rng);
+                let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+                let vr = verify_with_steps(
+                    s.response.as_bytes(),
+                    if step_refs.len() >= 2 { Some(&step_refs) } else { None },
+                    &s.verifier_spec,
+                    &mut scratch,
+                );
+                assert!(vr.outcome_ok && vr.format_ok, "{fam:?} {tier:?} failed: {vr:?}");
+                if step_refs.len() >= 2 {
+                    assert!(
+                        (vr.prm_score - 1.0).abs() < 1e-9,
+                        "{fam:?} {tier:?} PRM self-reject: {vr:?} steps={:?}",
+                        s.steps
+                    );
+                }
+            }
+
+            let syn = generate_p2_sample(
+                rep,
+                FamilyId::SyntaxIsomorphism,
+                tier,
+                GenMode::Rlvr,
+                &pack,
+                &index,
+                &mut rng,
+            )
+            .unwrap();
+            let step_refs: Vec<&str> = syn.steps.iter().map(String::as_str).collect();
+            let vr = verify_with_steps(syn.response.as_bytes(), Some(&step_refs), &syn.verifier_spec, &mut scratch);
+            assert!(
+                vr.outcome_ok && vr.format_ok && (vr.prm_score - 1.0).abs() < 1e-9,
+                "SyntaxIsomorphism {tier:?} failed: {vr:?} steps={:?}",
+                syn.steps
+            );
+        }
+    }
+
+    // 2. Pretrain world_clean_summary emits real `# <Title>\n<Wiki lead>` (never "Step 1: verify")
+    //    and constraint_multi_rule emits real Wiki excerpts (never CFG slop "before inspection closes")
+    let mut w_pre = [0u32; FamilyId::COUNT];
+    w_pre[FamilyId::WorldCleanSummary.index()] = 500;
+    w_pre[FamilyId::ConstraintMultiRule.index()] = 500;
+    let pre_cfg = GenerateConfig {
+        seed: 555,
+        domain: Domain::Mixed,
+        mode: GenMode::Pretrain,
+        curriculum: CurriculumProfile::Hard,
+        family_weights: w_pre,
+        ..GenerateConfig::default()
+    };
+    let pre_samples = generate_batch_with_pack(&pre_cfg, 80, Some(&pack)).unwrap();
+    let mut saw_wiki_lead = 0usize;
+    let mut saw_multi_prose = 0usize;
+    for s in &pre_samples {
+        if s.family == FamilyId::WorldCleanSummary {
+            saw_wiki_lead += 1;
+            assert!(s.response.starts_with("# "), "expected markdown wiki lead, got: {}", s.response);
+            assert!(!s.response.contains("Step 1: verify"));
+        } else if s.family == FamilyId::ConstraintMultiRule {
+            saw_multi_prose += 1;
+            assert!(!s.response.contains("before inspection closes"), "CFG slop leaked in pretrain: {}", s.response);
+        }
+    }
+    assert!(saw_wiki_lead >= 15 && saw_multi_prose >= 15);
+
+    // 3. rag_claim_verify NotMentioned uses natural phrasing
+    let mut w_rag = [0u32; FamilyId::COUNT];
+    w_rag[FamilyId::RagClaimVerify.index()] = 100;
+    let rag_cfg = GenerateConfig {
+        seed: 556,
+        domain: Domain::Rag,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        family_weights: w_rag,
+        ..GenerateConfig::default()
+    };
+    let rag_samples = generate_batch_with_pack(&rag_cfg, 80, Some(&pack)).unwrap();
+    for s in &rag_samples {
+        assert!(!s.prompt.contains("has date of birth"));
+        assert!(!s.prompt.contains("has place of birth"));
+    }
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}

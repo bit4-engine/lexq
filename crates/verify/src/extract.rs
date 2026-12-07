@@ -1,0 +1,295 @@
+use crate::spec::LexqErrorKind;
+
+const EXPLICIT_ANCHORS: &[&str] = &[
+    "final answer:",
+    "final verdict:",
+    "answer:",
+    "result:",
+    "verdict:",
+];
+
+/// Negation-safe RLVR answer extractor (§4.4).
+/// - Priority 1: Bottom-up explicit anchor line (`Final answer:`, `Answer:`, `Result:`, `Final verdict:`, `Verdict:`)
+///   or outermost `{...}` JSON object when `expect_json_or_kv == true`.
+/// - Priority 2: Negation-safe tail clause fallback:
+///   - `"not Paris, it is Lyon"` -> `"Lyon"`
+///   - `"Therefore, it is Lyon, not Paris."` -> `"Lyon"`
+///   - `"Therefore, the answer is not Paris."` -> `Err(ExactMismatch)`
+///   - `"Paris or Lyon"` -> `Err(ExactMismatch)`
+pub fn extract_rlvr_answer(
+    response: &str,
+    expect_json_or_kv: bool,
+) -> Result<String, LexqErrorKind> {
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Err(LexqErrorKind::ParseFailure);
+    }
+
+    // Priority 1a: For JSON/KV specs, try outermost JSON object first if present.
+    if expect_json_or_kv
+        && let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+            && start < end {
+                let candidate = trimmed[start..=end].trim();
+                if !trimmed.contains("```") || start == 0 {
+                    return Ok(candidate.to_owned());
+                }
+            }
+
+    // Priority 1b: Bottom-up explicit final anchor scan.
+    for line in trimmed.lines().rev() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        for anchor in EXPLICIT_ANCHORS {
+            if let Some(pos) = lower.find(anchor) {
+                // Require word/start boundary before anchor
+                let ok_left = pos == 0 || !l.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                if ok_left {
+                    let after = l[pos + anchor.len()..].trim();
+                    if !after.is_empty() {
+                        return clean_extracted_clause(after);
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 2: Negation-safe tail clause fallback on last non-empty line(s).
+    let tail_source = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(trimmed);
+
+    clean_extracted_clause(tail_source)
+}
+
+pub fn clean_extracted_clause(raw: &str) -> Result<String, LexqErrorKind> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return Err(LexqErrorKind::ParseFailure);
+    }
+
+    // 1. Slice after the last discourse pivot (case-insensitive)
+    for pivot in [
+        "therefore,",
+        "thus,",
+        "hence,",
+        "so,",
+        "based on the passage,",
+        "based on the constraints,",
+        "based on verified records,",
+        "from earliest to latest,",
+    ] {
+        if let Some(pos) = rfind_ascii_ci_bounded(s, pivot) {
+            let after = s[pos + pivot.len()..].trim();
+            if !after.is_empty() {
+                s = after;
+                break;
+            }
+        }
+    }
+
+    // 2. Discard any leading negated segment prior to a contrastive pivot
+    for cpivot in [
+        ", it is ",
+        "; it is ",
+        ", rather, ",
+        "; rather, ",
+        ", rather ",
+        "; rather ",
+        ", instead ",
+        "; instead ",
+        ", but it is ",
+        ", but ",
+    ] {
+        if let Some(pos) = rfind_ascii_ci(s, cpivot) {
+            let after = s[pos + cpivot.len()..].trim();
+            if !after.is_empty() {
+                s = after;
+                break;
+            }
+        }
+    }
+
+    // 3. Strip trailing negated clauses (", not ...", "; not ...", " rather than ...", " instead of ...")
+    for neg_tail in [", not ", "; not ", " rather than ", " instead of ", ", not\t"] {
+        if let Some(pos) = find_ascii_ci(s, neg_tail) {
+            s = s[..pos].trim();
+        }
+    }
+
+    // Strip outer sentence period / quotes cleanly before natural-prose pattern checks
+    s = s.trim();
+    if s.ends_with('.') && !ends_with_acronym_period(s) {
+        s = s[..s.len() - 1].trim_end();
+    }
+    s = strip_outer_quotes(s);
+
+    // 4a. Guard against purely negated clauses BEFORE declarative copula extraction
+    let pre_check = s.to_ascii_lowercase();
+    if is_pure_negated_clause(&pre_check) {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+
+    // 4b. Strip leading filler copula and declarative natural-prose wrappers (skip raw JSON objects)
+    if !s.starts_with('{') {
+        let s_lower = s.to_ascii_lowercase();
+        let mut stripped_prefix = false;
+        for prefix in [
+            "the final answer is ",
+            "the answer is ",
+            "the result is ",
+            "it is ",
+        ] {
+            if s_lower.starts_with(prefix) {
+                s = s[prefix.len()..].trim();
+                stripped_prefix = true;
+                break;
+            }
+        }
+
+        if !stripped_prefix {
+            if s.ends_with(')')
+                && let Some(l_par) = s.rfind('(')
+                && l_par < s.len() - 1
+            {
+                let inner = s[l_par + 1..s.len() - 1].trim();
+                if inner.contains('=') {
+                    s = inner;
+                }
+            } else if let Some(pos) =
+                find_ascii_ci(s, " has the greater ").or_else(|| find_ascii_ci(s, " has the larger "))
+            {
+                let lhs = s[..pos].trim();
+                if !lhs.is_empty() {
+                    s = lhs;
+                }
+            } else if let Some(pos) = find_ascii_ci(s, " has ") {
+                let rhs = s[pos + " has ".len()..].trim();
+                if rhs.contains('=') {
+                    s = rhs;
+                }
+            } else if let Some(pos) = rfind_ascii_ci(s, " is ") {
+                let rhs = s[pos + " is ".len()..].trim();
+                if !rhs.is_empty() {
+                    s = rhs;
+                }
+            }
+        }
+    }
+
+    s = s.trim();
+    if s.ends_with('.') && !ends_with_acronym_period(s) {
+        s = s[..s.len() - 1].trim_end();
+    }
+    s = strip_outer_quotes(s);
+
+    // 5. Reject purely negated tails lacking an affirmative candidate
+    let check_lower = s.to_ascii_lowercase();
+    if is_pure_negated_clause(&check_lower) {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+
+    // 6. Reject ambiguous multi-candidate disjunctions ("Paris or Lyon")
+    if contains_disjunction_or(&check_lower) {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+
+    if s.is_empty() {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+    Ok(s.to_owned())
+}
+
+fn is_pure_negated_clause(lower: &str) -> bool {
+    lower.starts_with("not ")
+        || lower.starts_with("neither ")
+        || lower.starts_with("definitely not ")
+        || lower.starts_with("certainly not ")
+        || lower.starts_with("never ")
+        || lower == "not"
+        || lower.contains(" is not ")
+        || lower.contains(" are not ")
+        || lower.contains(" was not ")
+        || lower.contains(" were not ")
+}
+
+fn contains_disjunction_or(lower: &str) -> bool {
+    // Allow "or" only inside structured JSON/lists? `extract_rlvr_answer` is for label/entity/int/list;
+    // reject standalone " or " / " / " unless clearly part of a longer prose phrase? Wait:
+    // Spec explicitly cites `"Paris or Lyon"` -> Err(ExactMismatch) and `"True or False"` -> ExactMismatch.
+    lower.contains(" or ")
+}
+
+fn strip_outer_quotes(mut s: &str) -> &str {
+    loop {
+        let prev = s;
+        s = s.trim();
+        if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+            || (s.starts_with('“') && s.ends_with('”') && s.len() >= 6)
+        {
+            if s.starts_with('“') {
+                s = &s[3..s.len() - 3];
+            } else {
+                s = &s[1..s.len() - 1];
+            }
+        }
+        if s == prev {
+            return s;
+        }
+    }
+}
+
+fn ends_with_acronym_period(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 4 && b[b.len() - 1] == b'.' && b[b.len() - 3] == b'.' && b[b.len() - 2].is_ascii_alphabetic()
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    for i in 0..=h.len() - n.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn rfind_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    for i in (0..=h.len() - n.len()).rev() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn rfind_ascii_ci_bounded(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    for i in (0..=h.len() - n.len()).rev() {
+        if (i == 0 || !h[i - 1].is_ascii_alphanumeric())
+            && h[i..i + n.len()].eq_ignore_ascii_case(n)
+        {
+            return Some(i);
+        }
+    }
+    None
+}

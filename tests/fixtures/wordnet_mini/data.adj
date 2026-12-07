@@ -1,0 +1,2 @@
+00201000 00 a 01 hot 0 001 ! 00202000 a 0000 | having high temperature
+00202000 00 a 001 cold 0 001 ! 00201000 a 0000 | having low temperature

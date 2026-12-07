@@ -1,0 +1,21 @@
+00001000 05 n 01 mammal 0 001 @ 00020000 n 0000 | warm-blooded vertebrate animal
+00002000 05 n 01 dog 0 001 @ 00001000 n 0000 | domesticated canine
+00003000 05 n 01 poodle 0 001 @ 00002000 n 0000 | curly-coated dog breed
+00004000 05 n 01 falcon 0 001 @ 00019000 n 0000 | swift bird of prey
+00005000 06 n 01 instrument 0 000 | tool or device for music or science
+00006000 06 n 01 violin 0 001 @ 00005000 n 0000 | bowed four-string wooden instrument
+00007000 06 n 01 compass 0 001 @ 00005000 n 0000 | magnetic navigation device
+00008000 06 n 01 lantern 0 001 @ 00021000 n 0000 | portable lamp with protective case
+00009000 18 n 01 technician 0 000 | skilled specialist maintaining equipment
+00010000 18 n 01 botanist 0 000 | scientist studying plants
+00011000 18 n 01 watchmaker 0 000 | artisan building clocks
+00012000 13 n 01 apricot 0 000 | sweet orange stone fruit
+00013000 13 n 01 bread 0 000 | baked staple food made from flour
+00014000 20 n 01 cedar 0 001 @ 00017000 n 0000 | tall aromatic conifer tree
+00015000 27 n 01 quartz 0 000 | hard crystalline silica mineral
+00016000 12 n 01 sorrow 0 000 | deep emotional distress
+00017000 20 n 01 tree 0 001 @ 00018000 n 0000 | woody perennial plant with single trunk
+00018000 20 n 01 plant 0 000 | living multicellular photosynthetic organism
+00019000 05 n 01 bird 0 001 @ 00020000 n 0000 | warm-blooded feathered vertebrate
+00020000 05 n 01 animal 0 000 | multicellular living organism
+00021000 06 n 01 lamp 0 000 | portable lighting device

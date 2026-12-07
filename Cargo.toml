@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/ingest",
+    "crates/verify",
+    "crates/gen",
+    "crates/cli",
+    "crates/py",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.dependencies]
+memmap2 = "0.9"
+bytemuck = { version = "1.21", features = ["derive"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+rayon = "1.10"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

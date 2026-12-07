@@ -1,0 +1,18 @@
+[package]
+name = "lexq-gen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lexq-core = { path = "../core" }
+lexq-verify = { path = "../verify" }
+rayon.workspace = true
+zstd.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+lexq-ingest = { path = "../ingest" }

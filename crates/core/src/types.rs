@@ -1,0 +1,576 @@
+use core::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Pillar {
+    Logic = 0,
+    Ling = 1,
+    World = 2,
+    Rag = 3,
+}
+
+impl Pillar {
+    pub const ALL: [Pillar; 4] = [Pillar::Logic, Pillar::Ling, Pillar::World, Pillar::Rag];
+
+    #[inline]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Pillar::Logic => "P1",
+            Pillar::Ling => "P2",
+            Pillar::World => "P3",
+            Pillar::Rag => "P4",
+        }
+    }
+
+    #[inline]
+    pub const fn domain(self) -> Domain {
+        match self {
+            Pillar::Logic => Domain::Logic,
+            Pillar::Ling => Domain::Ling,
+            Pillar::World => Domain::World,
+            Pillar::Rag => Domain::Rag,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Domain {
+    Mixed,
+    Logic,
+    Ling,
+    World,
+    Rag,
+}
+
+impl Domain {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Domain::Mixed => "mixed",
+            Domain::Logic => "logic",
+            Domain::Ling => "ling",
+            Domain::World => "world",
+            Domain::Rag => "rag",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mixed" | "all" => Some(Domain::Mixed),
+            "logic" | "p1" => Some(Domain::Logic),
+            "ling" | "linguistic" | "p2" => Some(Domain::Ling),
+            "world" | "p3" => Some(Domain::World),
+            "rag" | "p4" => Some(Domain::Rag),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FamilyId {
+    // Pillar 1 (M1)
+    DrtTransitiveOrder = 0,
+    DrtEntityState = 1,
+    DrtScheduleGrid = 2,
+    DrtUnsolvableTrap = 3,
+    ConstraintNumberedList = 4,
+    ConstraintStrictJson = 5,
+    ConstraintMultiRule = 6,
+    // Pillar 2 (M3)
+    NatlogMonotonicity = 7,
+    SyntaxIsomorphism = 8,
+    LexSenseContrast = 9,
+    CommonsenseConflict = 10,
+    // Pillar 3 (M2)
+    WorldCleanSummary = 11,
+    WorldTemporalMath = 12,
+    WorldTwoHopGraph = 13,
+    WorldQuantCompare = 14,
+    // Pillar 4 (M2)
+    RagClaimVerify = 15,
+    RagExtractiveQa = 16,
+    RagTwoDocConflict = 17,
+}
+
+impl FamilyId {
+    pub const COUNT: usize = 18;
+
+    pub const ALL: [FamilyId; 18] = [
+        FamilyId::DrtTransitiveOrder,
+        FamilyId::DrtEntityState,
+        FamilyId::DrtScheduleGrid,
+        FamilyId::DrtUnsolvableTrap,
+        FamilyId::ConstraintNumberedList,
+        FamilyId::ConstraintStrictJson,
+        FamilyId::ConstraintMultiRule,
+        FamilyId::NatlogMonotonicity,
+        FamilyId::SyntaxIsomorphism,
+        FamilyId::LexSenseContrast,
+        FamilyId::CommonsenseConflict,
+        FamilyId::WorldCleanSummary,
+        FamilyId::WorldTemporalMath,
+        FamilyId::WorldTwoHopGraph,
+        FamilyId::WorldQuantCompare,
+        FamilyId::RagClaimVerify,
+        FamilyId::RagExtractiveQa,
+        FamilyId::RagTwoDocConflict,
+    ];
+
+    pub const P1_FAMILIES: [FamilyId; 7] = [
+        FamilyId::DrtTransitiveOrder,
+        FamilyId::DrtEntityState,
+        FamilyId::DrtScheduleGrid,
+        FamilyId::DrtUnsolvableTrap,
+        FamilyId::ConstraintNumberedList,
+        FamilyId::ConstraintStrictJson,
+        FamilyId::ConstraintMultiRule,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FamilyId::DrtTransitiveOrder => "drt_transitive_order",
+            FamilyId::DrtEntityState => "drt_entity_state",
+            FamilyId::DrtScheduleGrid => "drt_schedule_grid",
+            FamilyId::DrtUnsolvableTrap => "drt_unsolvable_trap",
+            FamilyId::ConstraintNumberedList => "constraint_numbered_list",
+            FamilyId::ConstraintStrictJson => "constraint_strict_json",
+            FamilyId::ConstraintMultiRule => "constraint_multi_rule",
+            FamilyId::NatlogMonotonicity => "natlog_monotonicity",
+            FamilyId::SyntaxIsomorphism => "syntax_isomorphism",
+            FamilyId::LexSenseContrast => "lex_sense_contrast",
+            FamilyId::CommonsenseConflict => "commonsense_conflict",
+            FamilyId::WorldCleanSummary => "world_clean_summary",
+            FamilyId::WorldTemporalMath => "world_temporal_math",
+            FamilyId::WorldTwoHopGraph => "world_two_hop_graph",
+            FamilyId::WorldQuantCompare => "world_quant_compare",
+            FamilyId::RagClaimVerify => "rag_claim_verify",
+            FamilyId::RagExtractiveQa => "rag_extractive_qa",
+            FamilyId::RagTwoDocConflict => "rag_two_doc_conflict",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "drt_transitive_order" => Some(FamilyId::DrtTransitiveOrder),
+            "drt_entity_state" => Some(FamilyId::DrtEntityState),
+            "drt_schedule_grid" => Some(FamilyId::DrtScheduleGrid),
+            "drt_unsolvable_trap" => Some(FamilyId::DrtUnsolvableTrap),
+            "constraint_numbered_list" => Some(FamilyId::ConstraintNumberedList),
+            "constraint_strict_json" => Some(FamilyId::ConstraintStrictJson),
+            "constraint_multi_rule" => Some(FamilyId::ConstraintMultiRule),
+            "natlog_monotonicity" => Some(FamilyId::NatlogMonotonicity),
+            "syntax_isomorphism" => Some(FamilyId::SyntaxIsomorphism),
+            "lex_sense_contrast" => Some(FamilyId::LexSenseContrast),
+            "commonsense_conflict" => Some(FamilyId::CommonsenseConflict),
+            "world_clean_summary" => Some(FamilyId::WorldCleanSummary),
+            "world_temporal_math" => Some(FamilyId::WorldTemporalMath),
+            "world_two_hop_graph" => Some(FamilyId::WorldTwoHopGraph),
+            "world_quant_compare" => Some(FamilyId::WorldQuantCompare),
+            "rag_claim_verify" => Some(FamilyId::RagClaimVerify),
+            "rag_extractive_qa" => Some(FamilyId::RagExtractiveQa),
+            "rag_two_doc_conflict" => Some(FamilyId::RagTwoDocConflict),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn pillar(self) -> Pillar {
+        match self {
+            FamilyId::DrtTransitiveOrder
+            | FamilyId::DrtEntityState
+            | FamilyId::DrtScheduleGrid
+            | FamilyId::DrtUnsolvableTrap
+            | FamilyId::ConstraintNumberedList
+            | FamilyId::ConstraintStrictJson
+            | FamilyId::ConstraintMultiRule => Pillar::Logic,
+            FamilyId::NatlogMonotonicity
+            | FamilyId::SyntaxIsomorphism
+            | FamilyId::LexSenseContrast
+            | FamilyId::CommonsenseConflict => Pillar::Ling,
+            FamilyId::WorldCleanSummary
+            | FamilyId::WorldTemporalMath
+            | FamilyId::WorldTwoHopGraph
+            | FamilyId::WorldQuantCompare => Pillar::World,
+            FamilyId::RagClaimVerify
+            | FamilyId::RagExtractiveQa
+            | FamilyId::RagTwoDocConflict => Pillar::Rag,
+        }
+    }
+
+    #[inline]
+    pub const fn domain(self) -> Domain {
+        self.pillar().domain()
+    }
+
+    #[inline]
+    pub const fn required_milestone(self) -> u8 {
+        match self.pillar() {
+            Pillar::Logic => 1,
+            Pillar::World | Pillar::Rag => 2,
+            Pillar::Ling => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum DifficultyTier {
+    Tier1 = 1,
+    Tier2 = 2,
+    Tier3 = 3,
+    Tier4 = 4,
+    Tier5 = 5,
+}
+
+impl DifficultyTier {
+    pub const ALL: [DifficultyTier; 5] = [
+        DifficultyTier::Tier1,
+        DifficultyTier::Tier2,
+        DifficultyTier::Tier3,
+        DifficultyTier::Tier4,
+        DifficultyTier::Tier5,
+    ];
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn manifest_key(self) -> &'static str {
+        match self {
+            DifficultyTier::Tier1 => "tier_1",
+            DifficultyTier::Tier2 => "tier_2",
+            DifficultyTier::Tier3 => "tier_3",
+            DifficultyTier::Tier4 => "tier_4",
+            DifficultyTier::Tier5 => "tier_5",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CurriculumProfile {
+    Pretrain,
+    Balanced,
+    Hard,
+}
+
+impl CurriculumProfile {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CurriculumProfile::Pretrain => "pretrain",
+            CurriculumProfile::Balanced => "balanced",
+            CurriculumProfile::Hard => "hard",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pretrain" => Some(CurriculumProfile::Pretrain),
+            "balanced" => Some(CurriculumProfile::Balanced),
+            "hard" => Some(CurriculumProfile::Hard),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn sample_tier(self, roll_0_to_99: u64) -> DifficultyTier {
+        let r = roll_0_to_99 % 100;
+        match self {
+            CurriculumProfile::Pretrain => {
+                if r < 30 {
+                    DifficultyTier::Tier1
+                } else if r < 65 {
+                    DifficultyTier::Tier2
+                } else if r < 85 {
+                    DifficultyTier::Tier3
+                } else if r < 95 {
+                    DifficultyTier::Tier4
+                } else {
+                    DifficultyTier::Tier5
+                }
+            }
+            CurriculumProfile::Balanced => {
+                if r < 15 {
+                    DifficultyTier::Tier1
+                } else if r < 45 {
+                    DifficultyTier::Tier2
+                } else if r < 75 {
+                    DifficultyTier::Tier3
+                } else if r < 90 {
+                    DifficultyTier::Tier4
+                } else {
+                    DifficultyTier::Tier5
+                }
+            }
+            CurriculumProfile::Hard => {
+                if r < 5 {
+                    DifficultyTier::Tier1
+                } else if r < 20 {
+                    DifficultyTier::Tier2
+                } else if r < 50 {
+                    DifficultyTier::Tier3
+                } else if r < 80 {
+                    DifficultyTier::Tier4
+                } else {
+                    DifficultyTier::Tier5
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputFormat {
+    Textbook,
+    ChatMl,
+    Jsonl,
+}
+
+impl OutputFormat {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OutputFormat::Textbook => "textbook",
+            OutputFormat::ChatMl => "chatml",
+            OutputFormat::Jsonl => "jsonl",
+        }
+    }
+
+    #[inline]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Textbook => "txt",
+            OutputFormat::ChatMl => "chatml",
+            OutputFormat::Jsonl => "jsonl",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "textbook" | "txt" => Some(OutputFormat::Textbook),
+            "chatml" => Some(OutputFormat::ChatMl),
+            "jsonl" => Some(OutputFormat::Jsonl),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnswerStyle {
+    Natural,
+    Labeled,
+    StrictStructured,
+}
+
+impl AnswerStyle {
+    pub const ALL: [AnswerStyle; 3] = [
+        AnswerStyle::Natural,
+        AnswerStyle::Labeled,
+        AnswerStyle::StrictStructured,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AnswerStyle::Natural => "natural",
+            AnswerStyle::Labeled => "labeled",
+            AnswerStyle::StrictStructured => "strict_structured",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TraceStyle {
+    DenseStep,
+    VerifyAndCite,
+    ContradictionSearch,
+    BridgeTrace,
+}
+
+impl TraceStyle {
+    pub const ALL: [TraceStyle; 4] = [
+        TraceStyle::DenseStep,
+        TraceStyle::VerifyAndCite,
+        TraceStyle::ContradictionSearch,
+        TraceStyle::BridgeTrace,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TraceStyle::DenseStep => "dense_step",
+            TraceStyle::VerifyAndCite => "verify_and_cite",
+            TraceStyle::ContradictionSearch => "contradiction_search",
+            TraceStyle::BridgeTrace => "bridge_trace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenMode {
+    Pretrain,
+    Sft,
+    Rlvr,
+}
+
+impl GenMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GenMode::Pretrain => "pretrain",
+            GenMode::Sft => "sft",
+            GenMode::Rlvr => "rlvr",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pretrain" => Some(GenMode::Pretrain),
+            "sft" => Some(GenMode::Sft),
+            "rlvr" => Some(GenMode::Rlvr),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compression {
+    Zstd,
+    None,
+}
+
+impl Compression {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Compression::Zstd => "zstd",
+            Compression::None => "none",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zstd" | "zst" => Some(Compression::Zstd),
+            "none" | "raw" => Some(Compression::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackError {
+    Io(String),
+    TooSmall,
+    BadMagic,
+    UnsupportedVersion,
+    UnsupportedEndianness,
+    ChecksumMismatch,
+    Overflow,
+    OutOfBounds,
+    DuplicateSection,
+    MissingSection,
+    OverlappingSections,
+    AlignmentMismatch,
+    InvalidUtf8,
+    InvalidCsrRange,
+    InvalidForeignIndex,
+    UnsupportedInMilestone(u8),
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PackError::Io(msg) => write!(f, "pack I/O error: {msg}"),
+            PackError::TooSmall => write!(f, "pack file smaller than 128-byte header"),
+            PackError::BadMagic => write!(f, "bad pack magic (expected LEXQ)"),
+            PackError::UnsupportedVersion => write!(f, "unsupported pack format version"),
+            PackError::UnsupportedEndianness => write!(f, "unsupported pack endianness"),
+            PackError::ChecksumMismatch => write!(f, "pack payload xxh3_64 checksum mismatch"),
+            PackError::Overflow => write!(f, "arithmetic overflow validating pack offsets"),
+            PackError::OutOfBounds => write!(f, "pack section or string offset out of bounds"),
+            PackError::DuplicateSection => write!(f, "duplicate section kind in pack header"),
+            PackError::MissingSection => write!(f, "missing required section in pack"),
+            PackError::OverlappingSections => write!(f, "overlapping sections in pack"),
+            PackError::AlignmentMismatch => write!(f, "pack section alignment mismatch"),
+            PackError::InvalidUtf8 => write!(f, "invalid UTF-8 inside StringArena"),
+            PackError::InvalidCsrRange => write!(f, "invalid CSR range in pack"),
+            PackError::InvalidForeignIndex => write!(f, "invalid foreign index in pack"),
+            PackError::UnsupportedInMilestone(m) => {
+                write!(f, "UnsupportedInMilestone: requires milestone {m}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PackError {}
+
+impl From<std::io::Error> for PackError {
+    fn from(err: std::io::Error) -> Self {
+        PackError::Io(err.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateError {
+    ZeroYearForbidden,
+    OutOfRangeYear,
+    InvalidMonth,
+    InvalidDay,
+    InsufficientPrecision,
+}
+
+impl fmt::Display for DateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DateError::ZeroYearForbidden => write!(f, "historical year 0 is forbidden"),
+            DateError::OutOfRangeYear => write!(f, "date year out of supported range"),
+            DateError::InvalidMonth => write!(f, "invalid month (must be 1..=12)"),
+            DateError::InvalidDay => write!(f, "invalid day for month/year"),
+            DateError::InsufficientPrecision => write!(f, "insufficient date precision"),
+        }
+    }
+}
+
+impl std::error::Error for DateError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitError {
+    UnknownUnit,
+    DimensionMismatch,
+    InvalidNumber,
+    DivisionByZero,
+    Overflow,
+    AffineScaleUnsupported,
+}
+
+impl fmt::Display for UnitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnitError::UnknownUnit => write!(f, "unknown unit symbol"),
+            UnitError::DimensionMismatch => write!(f, "unit dimension mismatch"),
+            UnitError::InvalidNumber => write!(f, "invalid numeric quantity"),
+            UnitError::DivisionByZero => write!(f, "division by zero in unit arithmetic"),
+            UnitError::Overflow => write!(f, "rational arithmetic overflow"),
+            UnitError::AffineScaleUnsupported => {
+                write!(f, "affine temperature scale unsupported in compound operation")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UnitError {}
