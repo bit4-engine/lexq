@@ -8,31 +8,39 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rayon::prelude::*;
 
 use lexq_core::{
-    Compression, CurriculumProfile, Domain, GenMode, KnowledgePack, OutputFormat, PackError,
+    Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
+    OutputFormat, PackError, prompt_fingerprint,
 };
 use lexq_gen::miner::mine_hard_examples_with_pack;
 use lexq_gen::{
-    FilterConfig, GenerateConfig, MineConfig, filter_dataset, generate_batch_with_pack,
-    generate_stream_with_pack,
+    DrillConfig, FilterConfig, GenerateConfig, MineConfig, PackGenIndex, filter_dataset,
+    generate_batch_with_pack, generate_drill_with_index, generate_stream_with_pack,
 };
 use lexq_verify::{
-    LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward, parse_json_bytes,
-    score_lexq_steps, verify_bytes, verify_with_steps, write_json_str,
+    JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward, diagnose_and_coach,
+    parse_json_bytes, score_lexq_steps, verify_bytes, verify_with_steps, write_json_str,
 };
 
-static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<KnowledgePack>>>> = OnceLock::new();
+type CachedPackEntry = (Arc<KnowledgePack>, Arc<PackGenIndex>);
+static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPackEntry>>> = OnceLock::new();
 
-fn get_cached_pack(path: &PathBuf) -> Result<Arc<KnowledgePack>, PackError> {
+fn get_cached_pack_and_index(path: &PathBuf) -> Result<CachedPackEntry, PackError> {
     let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(p) = guard.get(path) {
-            return Ok(Arc::clone(p));
-        }
-    let loaded = Arc::new(KnowledgePack::open(path)?);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.clone(), Arc::clone(&loaded));
+        && let Some(entry) = guard.get(path)
+    {
+        return Ok((Arc::clone(&entry.0), Arc::clone(&entry.1)));
     }
-    Ok(loaded)
+    let loaded = Arc::new(KnowledgePack::open(path)?);
+    let idx = Arc::new(PackGenIndex::build(&loaded));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.clone(), (Arc::clone(&loaded), Arc::clone(&idx)));
+    }
+    Ok((loaded, idx))
+}
+
+fn get_cached_pack(path: &PathBuf) -> Result<Arc<KnowledgePack>, PackError> {
+    get_cached_pack_and_index(path).map(|(p, _)| p)
 }
 
 fn alloc_c_str(s: String) -> *mut c_char {
@@ -161,6 +169,33 @@ pub unsafe extern "C" fn lexq_verify_batch_jsonl(items_jsonl: *const c_char) -> 
     })
 }
 
+fn parse_steps_input(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(JsonVal::Array(arr)) = parse_json_bytes(trimmed.as_bytes())
+    {
+        return arr
+            .into_iter()
+            .filter_map(|v| match v {
+                JsonVal::Str(s) => {
+                    let t = s.trim().to_owned();
+                    (!t.is_empty()).then_some(t)
+                }
+                _ => None,
+            })
+            .collect();
+    }
+    trimmed
+        .split("||")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// # Safety
 /// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
 #[allow(unsafe_code)]
@@ -184,12 +219,9 @@ pub unsafe extern "C" fn lexq_score_prm_json(
             Err(e) => return err_json(&e),
         };
 
-        let steps: Vec<&str> = joined
-            .split("||")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        score_lexq_steps(&steps, spec.as_ref()).to_json_string()
+        let owned_steps = parse_steps_input(joined);
+        let step_refs: Vec<&str> = owned_steps.iter().map(String::as_str).collect();
+        score_lexq_steps(&step_refs, spec.as_ref()).to_json_string()
     })
 }
 
@@ -225,14 +257,16 @@ pub unsafe extern "C" fn lexq_compute_grpo_reward_json(
             Ok(s) => s,
             Err(e) => return err_json(e),
         };
-        let mut scratch = VerifyScratch::new();
-        let verify = verify_bytes(resp.as_bytes(), &spec, &mut scratch);
+        let owned_steps = parse_steps_input(joined);
+        let steps: Vec<&str> = owned_steps.iter().map(String::as_str).collect();
 
-        let steps: Vec<&str> = joined
-            .split("||")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut scratch = VerifyScratch::new();
+        let verify = verify_with_steps(
+            resp.as_bytes(),
+            (!steps.is_empty()).then_some(steps.as_slice()),
+            &spec,
+            &mut scratch,
+        );
 
         let (reward, effective_prm, first_err, err_kind) = if !verify.format_ok {
             (0.0, 0.0, verify.first_error_step, verify.error_kind)
@@ -587,6 +621,171 @@ pub unsafe extern "C" fn lexq_pack_info_json(pack_path: *const c_char) -> *mut c
             Err(e) => pack_err_json(e),
         }
     })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_diagnose_and_coach_json(
+    response: *const c_char,
+    steps_json_or_joined: *const c_char,
+    spec_json: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(resp) = (match unsafe { opt_c_str(response) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("response pointer is NULL");
+        };
+        let Some(sj) = (match unsafe { opt_c_str(spec_json) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("spec_json pointer is NULL");
+        };
+        let steps_raw = match unsafe { opt_c_str(steps_json_or_joined) } {
+            Ok(Some(s)) => s.trim(),
+            Ok(None) => "",
+            Err(e) => return err_json(&e),
+        };
+
+        let spec = match VerifierSpec::from_json_bytes(sj.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => return err_json(e),
+        };
+
+        let owned_steps: Vec<String> = if steps_raw.starts_with('[') {
+            match parse_json_bytes(steps_raw.as_bytes()) {
+                Ok(JsonVal::Array(arr)) => arr
+                    .into_iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            steps_raw
+                .split("||")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let step_refs: Vec<&str> = owned_steps.iter().map(String::as_str).collect();
+        let hint = diagnose_and_coach(
+            resp,
+            if step_refs.is_empty() {
+                None
+            } else {
+                Some(&step_refs)
+            },
+            &spec,
+        );
+        hint.to_json_string()
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_drill_jsonl(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    family: *const c_char,
+    tier: u8,
+    mode: *const c_char,
+    exclude_fps_csv: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(fam_s) = (match unsafe { opt_c_str(family) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("family pointer is NULL or empty");
+        };
+        let Some(fam) = FamilyId::parse(fam_s) else {
+            return err_json("invalid family");
+        };
+        let Some(t) = DifficultyTier::from_u8(tier) else {
+            return err_json("invalid difficulty tier (expected 1..=5)");
+        };
+        let mode_str = match unsafe { opt_c_str(mode) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "rlvr",
+            Err(e) => return err_json(&e),
+        };
+        let Some(m) = GenMode::parse(mode_str) else {
+            return err_json("invalid mode");
+        };
+        let ex_csv = match unsafe { opt_c_str(exclude_fps_csv) } {
+            Ok(Some(s)) => s,
+            Ok(None) => "",
+            Err(e) => return err_json(&e),
+        };
+        let exclude_prompt_fps: Vec<u64> = ex_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+
+        let ppath = match unsafe { opt_c_str(pack_path) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+
+        let cached = match &ppath {
+            Some(p) => match get_cached_pack_and_index(p) {
+                Ok(entry) => Some(entry),
+                Err(e) => return pack_err_json(e),
+            },
+            None => None,
+        };
+
+        let cfg = DrillConfig {
+            family: fam,
+            tier: t,
+            count,
+            seed,
+            shard_id,
+            mode: m,
+            exclude_prompt_fps,
+            pack_path: ppath,
+        };
+        let p_ref = cached.as_ref().map(|e| e.0.as_ref());
+        let i_ref = cached.as_ref().map(|e| e.1.as_ref());
+
+        match generate_drill_with_index(&cfg, p_ref, i_ref) {
+            Ok(samples) => {
+                let mut out = String::with_capacity(samples.len() * 512);
+                for (i, s) in samples.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    s.write_jsonl(&mut out);
+                }
+                out
+            }
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass a valid NUL-terminated C string (or NULL).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_prompt_fingerprint(prompt: *const c_char) -> u64 {
+    match unsafe { opt_c_str(prompt) } {
+        Ok(Some(s)) => prompt_fingerprint(s),
+        _ => 0,
+    }
 }
 
 /// # Safety

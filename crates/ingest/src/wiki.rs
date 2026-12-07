@@ -43,13 +43,15 @@ pub fn clean_wiki_lead(raw: &str) -> Option<String> {
         }
     }
 
-    // Truncate cleanly at a sentence boundary if > 1800 chars
+    // Truncate cleanly at a UTF-8 char and sentence boundary if > 1800 bytes
     let bounded = if cleaned.len() > 1800 {
-        let slice = &cleaned[..1800];
-        {
-            let dot_pos = slice.rfind(". ")?;
-            slice[..=dot_pos].trim().to_owned()
+        let mut cut = 1800.min(cleaned.len());
+        while cut > 0 && !cleaned.is_char_boundary(cut) {
+            cut -= 1;
         }
+        let slice = &cleaned[..cut];
+        let dot_pos = slice.rfind(". ")?;
+        slice[..=dot_pos].trim().to_owned()
     } else {
         cleaned
     };
@@ -123,21 +125,46 @@ fn strip_ref_tags(input: &str) -> String {
 fn unwrap_wikilinks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
-    while i < input.len() {
-        if input[i..].starts_with("[[")
-            && let Some(end_rel) = input[i + 2..].find("]]") {
-                let inner = &input[i + 2..i + 2 + end_rel];
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"[[") {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            let mut close_pos: Option<usize> = None;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'[' && bytes[j + 1] == b'[' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b']' && bytes[j + 1] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = Some(j);
+                        break;
+                    }
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end_abs) = close_pos {
+                let inner = &input[i + 2..end_abs];
                 let inner_low = inner.to_ascii_lowercase();
                 if !inner_low.starts_with("file:")
                     && !inner_low.starts_with("image:")
                     && !inner_low.starts_with("category:")
                 {
-                    let display = inner.rsplit('|').next().unwrap_or(inner);
+                    let cleaned_inner = if inner.contains("[[") {
+                        unwrap_wikilinks(inner)
+                    } else {
+                        inner.to_owned()
+                    };
+                    let display = cleaned_inner.rsplit('|').next().unwrap_or(&cleaned_inner);
                     out.push_str(display);
                 }
-                i += 2 + end_rel + 2;
+                i = end_abs + 2;
                 continue;
             }
+        }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();

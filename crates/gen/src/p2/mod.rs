@@ -44,7 +44,7 @@ pub fn generate_p2_sample(
 /// Normalizes an English word to a stem root and detects shared `>= 4` char prefixes (§4.3).
 pub fn normalize_stem(word: &str) -> String {
     let mut s = word
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_matches(|c: char| !c.is_alphanumeric())
         .to_ascii_lowercase();
     for suffix in ["tion", "ment", "ing", "ies", "es", "ed", "er", "ly", "s"] {
         if s.len() > suffix.len() + 3 && s.ends_with(suffix) {
@@ -55,20 +55,32 @@ pub fn normalize_stem(word: &str) -> String {
     s
 }
 
+fn prefix_n_chars(s: &str, n: usize) -> Option<&str> {
+    let mut iter = s.char_indices();
+    for _ in 0..n {
+        iter.next()?;
+    }
+    match iter.next() {
+        Some((byte_idx, _)) => Some(&s[..byte_idx]),
+        None => Some(s),
+    }
+}
+
 pub fn shares_stem(candidate: &str, text: &str) -> bool {
     let c_stem = normalize_stem(candidate);
-    if c_stem.len() < 4 {
+    let Some(c_prefix) = prefix_n_chars(&c_stem, 4) else {
         return text.to_ascii_lowercase().split_whitespace().any(|w| {
-            w.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == candidate.to_ascii_lowercase()
+            w.trim_matches(|c: char| !c.is_alphanumeric()) == candidate.to_ascii_lowercase()
         });
-    }
-    let c_prefix = &c_stem[..4];
-    for tok in text.split(|c: char| !c.is_ascii_alphabetic()) {
+    };
+    for tok in text.split(|c: char| !c.is_alphabetic()) {
         if tok.is_empty() {
             continue;
         }
         let t_stem = normalize_stem(tok);
-        if t_stem.len() >= 4 && (t_stem == c_stem || t_stem.starts_with(c_prefix) && c_stem.starts_with(&t_stem[..4])) {
+        if prefix_n_chars(&t_stem, 4).is_some_and(|t_prefix| {
+            t_stem == c_stem || (t_stem.starts_with(c_prefix) && c_stem.starts_with(t_prefix))
+        }) {
             return true;
         }
     }

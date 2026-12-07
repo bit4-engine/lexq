@@ -94,6 +94,28 @@ _LIB.lexq_filter_dataset_json.restype = ctypes.c_void_p
 _LIB.lexq_pack_info_json.argtypes = [ctypes.c_char_p]
 _LIB.lexq_pack_info_json.restype = ctypes.c_void_p
 
+_LIB.lexq_diagnose_and_coach_json.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_diagnose_and_coach_json.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_drill_jsonl.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_uint8,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_drill_jsonl.restype = ctypes.c_void_p
+
+_LIB.lexq_prompt_fingerprint.argtypes = [ctypes.c_char_p]
+_LIB.lexq_prompt_fingerprint.restype = ctypes.c_uint64
+
 _LIB.lexq_free_str.argtypes = [ctypes.c_void_p]
 _LIB.lexq_free_str.restype = None
 
@@ -132,7 +154,7 @@ def verify_batch(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def score_prm(
     steps: list[str], spec: dict[str, Any] | str | None = None
 ) -> dict[str, Any]:
-    joined = " || ".join(steps).encode("utf-8")
+    joined = json.dumps(steps, separators=(",", ":")).encode("utf-8")
     spec_b = _spec_to_bytes(spec) if spec is not None else None
     ptr = _LIB.lexq_score_prm_json(joined, spec_b)
     return json.loads(_take_str(ptr))
@@ -143,7 +165,7 @@ def compute_grpo_reward(
     spec: dict[str, Any] | str,
     steps: list[str] | None = None,
 ) -> dict[str, Any]:
-    joined = " || ".join(steps).encode("utf-8") if steps else None
+    joined = json.dumps(steps, separators=(",", ":")).encode("utf-8") if steps else None
     ptr = _LIB.lexq_compute_grpo_reward_json(
         response.encode("utf-8"), _spec_to_bytes(spec), joined
     )
@@ -263,13 +285,58 @@ def pack_info(pack_path: str) -> dict[str, Any]:
     return json.loads(_take_str(ptr))
 
 
+def prompt_fingerprint(prompt: str) -> int:
+    return int(_LIB.lexq_prompt_fingerprint(prompt.encode("utf-8")))
+
+
+def diagnose_and_coach(
+    response: str,
+    spec: dict[str, Any] | str,
+    steps: list[str] | None = None,
+) -> dict[str, Any]:
+    steps_b = json.dumps(steps, separators=(",", ":")).encode("utf-8") if steps else None
+    ptr = _LIB.lexq_diagnose_and_coach_json(
+        response.encode("utf-8"),
+        steps_b,
+        _spec_to_bytes(spec),
+    )
+    return json.loads(_take_str(ptr))
+
+
+def generate_drill(
+    family: str,
+    tier: int = 3,
+    count: int = 6,
+    seed: int = 42,
+    shard_id: int = 0,
+    mode: str = "rlvr",
+    exclude_fps: list[int] | set[int] | None = None,
+    pack_path: str | None = None,
+) -> list[dict[str, Any]]:
+    ex_csv = ",".join(str(x) for x in exclude_fps) if exclude_fps else ""
+    ptr = _LIB.lexq_generate_drill_jsonl(
+        seed,
+        shard_id,
+        count,
+        family.encode("utf-8"),
+        int(tier),
+        mode.encode("utf-8"),
+        ex_csv.encode("utf-8"),
+        _opt_bytes(pack_path),
+    )
+    return _parse_jsonl_or_error(_take_str(ptr))
+
+
 __all__ = [
     "compute_grpo_reward",
+    "diagnose_and_coach",
     "filter_dataset",
+    "generate_drill",
     "generate_samples",
     "generate_stream",
     "mine_hard_examples",
     "pack_info",
+    "prompt_fingerprint",
     "score_prm",
     "verify_batch",
     "verify_response",

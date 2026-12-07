@@ -7,11 +7,15 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["native"]
+native = ["dep:rayon", "dep:zstd"]
+
 [dependencies]
 lexq-core = { path = "../core" }
 lexq-verify = { path = "../verify" }
-rayon.workspace = true
-zstd.workspace = true
+rayon = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 xxhash-rust.workspace = true
 
 [dev-dependencies]

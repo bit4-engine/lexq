@@ -246,6 +246,18 @@ impl DifficultyTier {
     }
 
     #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Tier1),
+            2 => Some(Self::Tier2),
+            3 => Some(Self::Tier3),
+            4 => Some(Self::Tier4),
+            5 => Some(Self::Tier5),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub const fn manifest_key(self) -> &'static str {
         match self {
             DifficultyTier::Tier1 => "tier_1",

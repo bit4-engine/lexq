@@ -1,0 +1,18 @@
+[package]
+name = "lexq-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Client-side WebAssembly synthetic generator, RLVR verifier, and zero-leak Diagnostic Tutor runtime for Bit4."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "=0.2.130"
+lexq-core = { path = "../core" }
+lexq-verify = { path = "../verify" }
+lexq-gen = { path = "../gen", default-features = false }
+
+[lints.rust]
+unsafe_code = "allow"

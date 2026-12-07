@@ -287,3 +287,31 @@ fn test_wikidata_topk_and_strict_enwiki_filter() {
     let _ = fs::remove_file(&out);
     let _ = fs::remove_file(out.with_file_name("pack_stats.json"));
 }
+
+#[test]
+fn test_wiki_lead_utf8_multibyte_boundary_zero_panic() {
+    // Place multi-byte '×' (U+00D7, 2 bytes) and '—' (U+2014, 3 bytes) right across byte 1800
+    for pad in 1796..=1803 {
+        let mut s = "A simple declarative English sentence. ".repeat(48);
+        if s.len() > pad {
+            s.truncate(pad);
+        } else {
+            while s.len() < pad {
+                s.push('a');
+            }
+        }
+        s.push('×');
+        s.push_str(" Extra sentence reaching past 1800 bytes — end.");
+        let _ = lexq_ingest::wiki::clean_wiki_lead(&s);
+    }
+
+    // BUG A7: Nested [[File:... [[inner]] ...]] must strip completely without dangling ']]'
+    let nested = concat!(
+        "[[File:Eiffel_Tower.jpg|thumb|View of [[Paris]] seen from the [[Seine]] in 1889]] ",
+        "The Eiffel Tower is a wrought-iron lattice tower located on the Champ de Mars in Paris, France. ",
+        "Constructed between 1887 and 1889, it served as the entrance centerpiece of the 1889 World Fair and remains an iconic cultural monument visited by millions each year."
+    );
+    let cleaned = lexq_ingest::wiki::clean_wiki_lead(nested).unwrap();
+    assert!(!cleaned.contains("]]"), "dangling brackets left: {cleaned}");
+    assert!(!cleaned.contains("View of"), "caption leaked: {cleaned}");
+}

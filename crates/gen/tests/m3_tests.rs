@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -6,10 +7,13 @@ use lexq_core::pack::schema::{
     WN_FLAG_MONOSEMOUS_DOMINANT,
 };
 use lexq_core::{
-    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat, Pillar,
-    has_forbidden_tag, is_valid_en_text,
+    Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
+    OutputFormat, Pillar, has_forbidden_tag, is_valid_en_text, prompt_fingerprint,
 };
-use lexq_gen::miner::{MineConfig, mine_hard_examples_with_pack};
+use lexq_gen::index::PackGenIndex;
+use lexq_gen::miner::{
+    DrillConfig, MineConfig, generate_drill_with_index, mine_hard_examples_with_pack,
+};
 use lexq_gen::p2::shares_stem;
 use lexq_gen::{GenerateConfig, generate_batch_with_pack, generate_stream_with_pack};
 use lexq_ingest::{IngestConfig, run_ingest};
@@ -765,4 +769,88 @@ fn test_hard_tiers_zero_self_rejects_and_pretrain_human_prose() {
 
     let _ = fs::remove_file(&pack_path);
     let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_generate_drill_exact_family_tier_and_dedup() {
+    let (pack_path, pack) = build_m3_pack("drill_test");
+    let index = PackGenIndex::build(&pack);
+    let mut scratch = VerifyScratch::new();
+
+    let targets = [
+        (FamilyId::DrtEntityState, DifficultyTier::Tier4, 6usize),
+        (FamilyId::SyntaxIsomorphism, DifficultyTier::Tier3, 6usize),
+        (FamilyId::WorldQuantCompare, DifficultyTier::Tier3, 6usize),
+        (FamilyId::RagClaimVerify, DifficultyTier::Tier2, 6usize),
+        (FamilyId::RagExtractiveQa, DifficultyTier::Tier2, 4usize),
+    ];
+
+    for (idx, (family, tier, count)) in targets.iter().enumerate() {
+        let first_batch = generate_drill_with_index(
+            &DrillConfig {
+                family: *family,
+                tier: *tier,
+                count: *count,
+                seed: 700 + idx as u64,
+                shard_id: 0,
+                mode: GenMode::Rlvr,
+                exclude_prompt_fps: Vec::new(),
+                pack_path: None,
+            },
+            Some(&pack),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(first_batch.len(), *count, "family {family:?} should emit {count} drills");
+
+        let mut seen_fps = HashSet::new();
+        for s in &first_batch {
+            assert_eq!(s.family, *family);
+            assert_eq!(s.difficulty_tier, *tier);
+            let fp = prompt_fingerprint(&s.prompt);
+            assert!(seen_fps.insert(fp), "duplicate prompt in drill batch 1 for {family:?}");
+            let vr = verify_with_steps(s.response.as_bytes(), None, &s.verifier_spec, &mut scratch);
+            assert!(vr.outcome_ok && vr.format_ok, "drill sample failed verifier: {vr:?}");
+        }
+
+        let excluded: Vec<u64> = seen_fps.iter().copied().collect();
+        let second_batch = generate_drill_with_index(
+            &DrillConfig {
+                family: *family,
+                tier: *tier,
+                count: *count,
+                seed: 700 + idx as u64,
+                shard_id: 0,
+                mode: GenMode::Rlvr,
+                exclude_prompt_fps: excluded,
+                pack_path: None,
+            },
+            Some(&pack),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(second_batch.len(), *count, "family {family:?} should emit {count} unique batch-2 drills");
+        for s in &second_batch {
+            assert_eq!(s.family, *family);
+            assert_eq!(s.difficulty_tier, *tier);
+            let fp = prompt_fingerprint(&s.prompt);
+            assert!(
+                seen_fps.insert(fp),
+                "drill batch 2 collided with excluded prompt fps for {family:?}"
+            );
+            let vr = verify_with_steps(s.response.as_bytes(), None, &s.verifier_spec, &mut scratch);
+            assert!(vr.outcome_ok && vr.format_ok);
+        }
+    }
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_shares_stem_utf8_char_boundary_safe() {
+    use lexq_gen::p2::shares_stem;
+
+    assert!(shares_stem("cafés", "The cafés opened early."));
+    assert!(!shares_stem("fiancés", "The résumé was reviewed."));
 }

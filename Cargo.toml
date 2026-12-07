@@ -7,6 +7,7 @@ members = [
     "crates/gen",
     "crates/cli",
     "crates/py",
+    "crates/wasm",
 ]
 
 [workspace.package]
@@ -28,3 +29,9 @@ zstd = "0.13"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+panic = "abort"
+strip = false

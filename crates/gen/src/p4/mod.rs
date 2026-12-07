@@ -270,7 +270,11 @@ fn minimal_span_from_sentence(sent: &str, passage_len: usize) -> Option<String> 
     if max_allowed < 24 {
         return None;
     }
-    let prefix = &sent[..max_allowed.min(sent.len())];
+    let mut cut = max_allowed.min(sent.len());
+    while cut > 0 && !sent.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = &sent[..cut];
     if let Some(comma) = prefix.rfind(',')
         && comma >= 24 {
             return Some(prefix[..comma].trim().to_owned());
@@ -712,7 +716,13 @@ fn gen_rag_extractive_qa(
         let passage = reconstruct_passage(&sents);
         let ent_name = pack.str_at(ent.label);
 
-        for c in pack.entity_claims(ent) {
+        let claims = pack.entity_claims(ent);
+        if claims.is_empty() {
+            continue;
+        }
+        let c_start = rng.gen_range_usize(claims.len());
+        for c_off in 0..claims.len() {
+            let c = &claims[(c_start + c_off) % claims.len()];
             let Some((val_s, aliases)) = format_claim_value(pack, c) else {
                 continue;
             };
@@ -948,4 +958,19 @@ fn gen_rag_two_doc_conflict(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minimal_span_from_sentence;
+
+    #[test]
+    fn test_minimal_span_utf8_multibyte_boundary_zero_panic() {
+        for pad in 216..=224 {
+            let mut s = "x".repeat(pad);
+            s.push('×');
+            s.push_str(" additional suffix words after boundary.");
+            let _ = minimal_span_from_sentence(&s, 600);
+        }
+    }
 }

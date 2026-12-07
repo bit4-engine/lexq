@@ -25,17 +25,43 @@ pub fn extract_rlvr_answer(
         return Err(LexqErrorKind::ParseFailure);
     }
 
-    // Priority 1a: For JSON/KV specs, try outermost JSON object first if present.
+    // Priority 1a: For JSON/KV specs, try single valid JSON object first if present.
     if expect_json_or_kv
         && let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
             && start < end {
                 let candidate = trimmed[start..=end].trim();
-                if !trimmed.contains("```") || start == 0 {
+                if (!trimmed.contains("```") || start == 0)
+                    && crate::json::parse_json_bytes(candidate.as_bytes()).is_ok()
+                {
                     return Ok(candidate.to_owned());
                 }
             }
 
-    // Priority 1b: Bottom-up explicit final anchor scan.
+    // Priority 1b: Reject conflicting multiple "Final answer:" / "Final verdict:" anchor lines.
+    let mut seen_final_norm: Option<String> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        let lower = l.to_ascii_lowercase();
+        for strong_anchor in ["final answer:", "final verdict:"] {
+            if let Some(pos) = lower.find(strong_anchor)
+                && (pos == 0 || !l.as_bytes()[pos - 1].is_ascii_alphanumeric())
+            {
+                let after = l[pos + strong_anchor.len()..].trim();
+                if !after.is_empty() {
+                    let norm = clean_extracted_clause(after)?.to_ascii_lowercase();
+                    if let Some(ref prev) = seen_final_norm {
+                        if prev != &norm {
+                            return Err(LexqErrorKind::FormatViolation);
+                        }
+                    } else {
+                        seen_final_norm = Some(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom-up explicit final anchor scan.
     for line in trimmed.lines().rev() {
         let l = line.trim();
         if l.is_empty() {
@@ -219,10 +245,7 @@ fn is_pure_negated_clause(lower: &str) -> bool {
 }
 
 fn contains_disjunction_or(lower: &str) -> bool {
-    // Allow "or" only inside structured JSON/lists? `extract_rlvr_answer` is for label/entity/int/list;
-    // reject standalone " or " / " / " unless clearly part of a longer prose phrase? Wait:
-    // Spec explicitly cites `"Paris or Lyon"` -> Err(ExactMismatch) and `"True or False"` -> ExactMismatch.
-    lower.contains(" or ")
+    lower.contains(" or ") || lower.contains(" / ")
 }
 
 fn strip_outer_quotes(mut s: &str) -> &str {

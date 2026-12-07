@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
-use lexq_core::pack::schema::{FLAG_CONCEPTNET, FLAG_KAIKKI, FLAG_WORDNET};
 use lexq_core::{
     Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
     PackError, Pillar, SplitMix64,
@@ -14,6 +13,7 @@ use lexq_core::{
 use lexq_verify::{VerifyScratch, verify_with_steps};
 
 use crate::index::PackGenIndex;
+pub use crate::index::pack_has_m3;
 use crate::p1::generate_p1_sample;
 use crate::p2::generate_p2_sample;
 use crate::p3::generate_p3_sample;
@@ -99,11 +99,6 @@ impl Default for GenerateConfig {
             family_weights: [0u32; FamilyId::COUNT],
         }
     }
-}
-
-#[inline]
-pub fn pack_has_m3(pack: &KnowledgePack) -> bool {
-    (pack.header().flags & (FLAG_WORDNET | FLAG_KAIKKI | FLAG_CONCEPTNET)) != 0
 }
 
 pub fn default_weights_for_domain(

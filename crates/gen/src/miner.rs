@@ -1,13 +1,27 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use lexq_core::{CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, PackError};
+use lexq_core::{
+    DifficultyTier, FamilyId, GenMode, KnowledgePack, PackError, Pillar, SplitMix64,
+    prompt_fingerprint,
+};
+#[cfg(feature = "native")]
+use lexq_core::{CurriculumProfile, Domain};
+use lexq_verify::{VerifyScratch, verify_with_steps};
 
+use crate::index::{PackGenIndex, pack_has_m3};
+use crate::p1::generate_p1_sample;
+use crate::p2::generate_p2_sample;
+use crate::p3::generate_p3_sample;
+use crate::p4::generate_p4_sample;
 use crate::sample::SyntheticSample;
+#[cfg(feature = "native")]
 use crate::stream::{
     GenerateConfig, P2_FAMILIES, P3_FAMILIES, P4_FAMILIES, default_weights_for_domain,
-    generate_batch_with_pack, pack_has_m3,
+    generate_batch_with_pack,
 };
 
+#[cfg(feature = "native")]
 #[derive(Debug, Clone)]
 pub struct MineConfig {
     pub seed: u64,
@@ -18,6 +32,7 @@ pub struct MineConfig {
     pub pack_path: Option<PathBuf>,
 }
 
+#[cfg(feature = "native")]
 pub fn mine_hard_examples(cfg: &MineConfig) -> Result<Vec<SyntheticSample>, PackError> {
     let loaded = match &cfg.pack_path {
         Some(p) => Some(KnowledgePack::open(p)?),
@@ -26,6 +41,7 @@ pub fn mine_hard_examples(cfg: &MineConfig) -> Result<Vec<SyntheticSample>, Pack
     mine_hard_examples_with_pack(cfg, loaded.as_ref())
 }
 
+#[cfg(feature = "native")]
 pub fn mine_hard_examples_with_pack(
     cfg: &MineConfig,
     pack: Option<&KnowledgePack>,
@@ -125,4 +141,121 @@ pub fn mine_hard_examples_with_pack(
     };
 
     generate_batch_with_pack(&gcfg, cfg.count, pack)
+}
+
+#[derive(Debug, Clone)]
+pub struct DrillConfig {
+    pub family: FamilyId,
+    pub tier: DifficultyTier,
+    pub count: usize,
+    pub seed: u64,
+    pub shard_id: u32,
+    pub mode: GenMode,
+    pub exclude_prompt_fps: Vec<u64>,
+    pub pack_path: Option<PathBuf>,
+}
+
+#[cfg(feature = "native")]
+pub fn generate_drill(cfg: &DrillConfig) -> Result<Vec<SyntheticSample>, PackError> {
+    let loaded = match &cfg.pack_path {
+        Some(p) => Some(KnowledgePack::open(p)?),
+        None => None,
+    };
+    generate_drill_with_pack(cfg, loaded.as_ref())
+}
+
+pub fn generate_drill_with_pack(
+    cfg: &DrillConfig,
+    pack: Option<&KnowledgePack>,
+) -> Result<Vec<SyntheticSample>, PackError> {
+    let idx = pack.map(PackGenIndex::build);
+    generate_drill_with_index(cfg, pack, idx.as_ref())
+}
+
+/// Fast `O(1)` same-family / same-tier Mastery Exam drill generator using pre-built `PackGenIndex`.
+/// Produces up to `cfg.count` distinct verified samples excluding `cfg.exclude_prompt_fps`.
+pub fn generate_drill_with_index(
+    cfg: &DrillConfig,
+    pack: Option<&KnowledgePack>,
+    index: Option<&PackGenIndex>,
+) -> Result<Vec<SyntheticSample>, PackError> {
+    let req = cfg.family.required_milestone();
+    if req >= 2 && pack.is_none() {
+        return Err(PackError::MissingSection);
+    }
+    if req >= 3 && !pack.is_some_and(pack_has_m3) {
+        return Err(PackError::UnsupportedInMilestone(3));
+    }
+
+    let target = cfg.count;
+    let mut out = Vec::with_capacity(target);
+    if target == 0 {
+        return Ok(out);
+    }
+
+    let mut seen_fps: HashSet<u64> = cfg.exclude_prompt_fps.iter().copied().collect();
+    let max_attempts = (target.saturating_mul(20)).max(80) as u64;
+    let mut scratch = VerifyScratch::new();
+
+    for attempt in 0..max_attempts {
+        if out.len() >= target {
+            break;
+        }
+        let mut rng = SplitMix64::from_coords(
+            cfg.seed,
+            cfg.shard_id,
+            attempt,
+            cfg.tier.as_u8() as u32,
+        );
+        let slot_id = (out.len() as u64) ^ (attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+        let maybe_sample = match cfg.family.pillar() {
+            Pillar::Logic => Some(generate_p1_sample(
+                slot_id,
+                cfg.family,
+                cfg.tier,
+                cfg.mode,
+                pack,
+                index,
+                &mut rng,
+            )),
+            Pillar::Ling => pack.zip(index).and_then(|(p, idx)| {
+                generate_p2_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
+            }),
+            Pillar::World => pack.zip(index).and_then(|(p, idx)| {
+                generate_p3_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
+            }),
+            Pillar::Rag => pack.zip(index).and_then(|(p, idx)| {
+                generate_p4_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
+            }),
+        };
+
+        let Some(mut sample) = maybe_sample else {
+            continue;
+        };
+        let step_refs: Vec<&str> = sample.steps.iter().map(String::as_str).collect();
+        let vr = verify_with_steps(
+            sample.response.as_bytes(),
+            if step_refs.len() >= 2 {
+                Some(&step_refs)
+            } else {
+                None
+            },
+            &sample.verifier_spec,
+            &mut scratch,
+        );
+        if vr.outcome_ok
+            && vr.format_ok
+            && (step_refs.len() < 2 || vr.prm_score >= 1.0 - 1e-9)
+        {
+            let fp = prompt_fingerprint(&sample.prompt);
+            if seen_fps.insert(fp) {
+                sample.verified = true;
+                sample.id = out.len() as u64;
+                out.push(sample);
+            }
+        }
+    }
+
+    Ok(out)
 }

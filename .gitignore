@@ -6,3 +6,6 @@
 pack_stats.json
 /data/
 .env
+web/node_modules/
+web/dist/
+web/.astro/

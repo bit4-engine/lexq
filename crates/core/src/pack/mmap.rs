@@ -1,8 +1,11 @@
 use core::fmt::Write as _;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-use bytemuck::{Pod, try_cast_slice};
+use bytemuck::{Pod, cast_slice_mut, try_cast_slice};
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -28,8 +31,29 @@ impl SectionRange {
 }
 
 #[derive(Debug)]
+enum PackBacking {
+    #[cfg(not(target_arch = "wasm32"))]
+    Mmap(Mmap),
+    Owned {
+        words: Vec<u64>,
+        len: usize,
+    },
+}
+
+impl PackBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Mmap(m) => m.as_ref(),
+            Self::Owned { words, len } => &bytemuck::cast_slice::<u64, u8>(words)[..*len],
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct KnowledgePack {
-    mmap: Mmap,
+    backing: PackBacking,
     header: PackHeader,
     arena: SectionRange,
     entities: SectionRange,
@@ -47,14 +71,27 @@ pub struct KnowledgePack {
 }
 
 impl KnowledgePack {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PackError> {
         let file = File::open(path)?;
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_mmap(mmap)
+        Self::from_backing(PackBacking::Mmap(mmap))
     }
 
-    fn from_mmap(mmap: Mmap) -> Result<Self, PackError> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PackError> {
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        if !bytes.is_empty() {
+            cast_slice_mut::<u64, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+        }
+        Self::from_backing(PackBacking::Owned {
+            words,
+            len: bytes.len(),
+        })
+    }
+
+    fn from_backing(backing: PackBacking) -> Result<Self, PackError> {
+        let mmap = backing.as_bytes();
         let file_len = mmap.len() as u64;
         if file_len < 128 {
             return Err(PackError::TooSmall);
@@ -195,18 +232,18 @@ impl KnowledgePack {
 
         // Validate slice casts and upfront UTF-8 + CSR ranges + foreign indices
         let arena_bytes = &mmap[arena.start..arena.end];
-        let ent_slice: &[EntityRec] = cast_range(&mmap, entities)?;
-        let alias_slice: &[AliasRec] = cast_range(&mmap, aliases)?;
-        let claim_slice: &[ClaimRec] = cast_range(&mmap, claims)?;
-        let prop_slice: &[PropertyMetaRec] = cast_range(&mmap, prop_meta)?;
-        let wdoc_slice: &[WikiDocRec] = cast_range(&mmap, wiki_docs)?;
-        let wsent_slice: &[WikiSentRec] = cast_range(&mmap, wiki_sents)?;
-        let wns_slice: &[WnSynsetRec] = cast_range(&mmap, wn_synsets)?;
-        let wnl_slice: &[WnLemmaRec] = cast_range(&mmap, wn_lemmas)?;
-        let wnh_slice: &[WnHyperEdge] = cast_range(&mmap, wn_hypers)?;
-        let ke_slice: &[KaikkiEntryRec] = cast_range(&mmap, kaikki_entries)?;
-        let ks_slice: &[KaikkiSenseRec] = cast_range(&mmap, kaikki_senses)?;
-        let cn_slice: &[CnEdgeRec] = cast_range(&mmap, cn_edges)?;
+        let ent_slice: &[EntityRec] = cast_range(mmap, entities)?;
+        let alias_slice: &[AliasRec] = cast_range(mmap, aliases)?;
+        let claim_slice: &[ClaimRec] = cast_range(mmap, claims)?;
+        let prop_slice: &[PropertyMetaRec] = cast_range(mmap, prop_meta)?;
+        let wdoc_slice: &[WikiDocRec] = cast_range(mmap, wiki_docs)?;
+        let wsent_slice: &[WikiSentRec] = cast_range(mmap, wiki_sents)?;
+        let wns_slice: &[WnSynsetRec] = cast_range(mmap, wn_synsets)?;
+        let wnl_slice: &[WnLemmaRec] = cast_range(mmap, wn_lemmas)?;
+        let wnh_slice: &[WnHyperEdge] = cast_range(mmap, wn_hypers)?;
+        let ke_slice: &[KaikkiEntryRec] = cast_range(mmap, kaikki_entries)?;
+        let ks_slice: &[KaikkiSenseRec] = cast_range(mmap, kaikki_senses)?;
+        let cn_slice: &[CnEdgeRec] = cast_range(mmap, cn_edges)?;
 
         for e in ent_slice {
             validate_packed_str(arena_bytes, e.label)?;
@@ -284,7 +321,7 @@ impl KnowledgePack {
         }
 
         Ok(Self {
-            mmap,
+            backing,
             header,
             arena,
             entities,
@@ -314,38 +351,38 @@ impl KnowledgePack {
         }
         let off = ps.offset() as usize;
         let len = ps.len();
-        let bytes = &self.mmap[self.arena.start + off..self.arena.start + off + len];
+        let bytes = &self.backing.as_bytes()[self.arena.start + off..self.arena.start + off + len];
         core::str::from_utf8(bytes).unwrap_or("")
     }
 
     #[inline]
     pub fn entities(&self) -> &[EntityRec] {
-        slice_unchecked(&self.mmap, self.entities)
+        slice_unchecked(self.backing.as_bytes(), self.entities)
     }
 
     #[inline]
     pub fn aliases(&self) -> &[AliasRec] {
-        slice_unchecked(&self.mmap, self.aliases)
+        slice_unchecked(self.backing.as_bytes(), self.aliases)
     }
 
     #[inline]
     pub fn claims(&self) -> &[ClaimRec] {
-        slice_unchecked(&self.mmap, self.claims)
+        slice_unchecked(self.backing.as_bytes(), self.claims)
     }
 
     #[inline]
     pub fn property_metas(&self) -> &[PropertyMetaRec] {
-        slice_unchecked(&self.mmap, self.prop_meta)
+        slice_unchecked(self.backing.as_bytes(), self.prop_meta)
     }
 
     #[inline]
     pub fn wiki_docs(&self) -> &[WikiDocRec] {
-        slice_unchecked(&self.mmap, self.wiki_docs)
+        slice_unchecked(self.backing.as_bytes(), self.wiki_docs)
     }
 
     #[inline]
     pub fn wiki_sents(&self) -> &[WikiSentRec] {
-        slice_unchecked(&self.mmap, self.wiki_sents)
+        slice_unchecked(self.backing.as_bytes(), self.wiki_sents)
     }
 
     #[inline]
@@ -371,32 +408,32 @@ impl KnowledgePack {
 
     #[inline]
     pub fn wn_synsets(&self) -> &[WnSynsetRec] {
-        slice_unchecked(&self.mmap, self.wn_synsets)
+        slice_unchecked(self.backing.as_bytes(), self.wn_synsets)
     }
 
     #[inline]
     pub fn wn_lemmas(&self) -> &[WnLemmaRec] {
-        slice_unchecked(&self.mmap, self.wn_lemmas)
+        slice_unchecked(self.backing.as_bytes(), self.wn_lemmas)
     }
 
     #[inline]
     pub fn wn_hypers(&self) -> &[WnHyperEdge] {
-        slice_unchecked(&self.mmap, self.wn_hypers)
+        slice_unchecked(self.backing.as_bytes(), self.wn_hypers)
     }
 
     #[inline]
     pub fn kaikki_entries(&self) -> &[KaikkiEntryRec] {
-        slice_unchecked(&self.mmap, self.kaikki_entries)
+        slice_unchecked(self.backing.as_bytes(), self.kaikki_entries)
     }
 
     #[inline]
     pub fn kaikki_senses(&self) -> &[KaikkiSenseRec] {
-        slice_unchecked(&self.mmap, self.kaikki_senses)
+        slice_unchecked(self.backing.as_bytes(), self.kaikki_senses)
     }
 
     #[inline]
     pub fn cn_edges(&self) -> &[CnEdgeRec] {
-        slice_unchecked(&self.mmap, self.cn_edges)
+        slice_unchecked(self.backing.as_bytes(), self.cn_edges)
     }
 
     #[inline]

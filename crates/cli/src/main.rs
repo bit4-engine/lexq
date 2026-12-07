@@ -17,8 +17,8 @@ use lexq_gen::{
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
-    VerifierSpec, VerifyScratch, parse_json_bytes, score_lexq_steps, verify_bytes,
-    verify_with_steps,
+    VerifierSpec, VerifyScratch, diagnose_and_coach, parse_json_bytes, score_lexq_steps,
+    verify_bytes, verify_with_steps,
 };
 
 fn main() -> ExitCode {
@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         "pack-info" => cmd_pack_info(&args[1..]),
         "filter" => cmd_filter(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "coach" => cmd_coach(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage();
@@ -56,7 +57,8 @@ fn print_usage() {
            ingest    Compile Wikidata + EN Wikipedia Leads into lexq_pack.bin\n  \
            pack-info Inspect lexq_pack.bin header, xxh3_64 checksum, and section counts\n  \
            filter    Layer-B verify/filter external JSONL or JSONL.zst datasets\n  \
-           audit     Audit generated JSONL or JSONL.zst shard integrity, dedup, and verification"
+           audit     Audit generated JSONL or JSONL.zst shard integrity, dedup, and verification\n  \
+           coach     Run zero-leak Diagnostic Tutor on a response + VerifierSpec"
     );
 }
 
@@ -682,5 +684,70 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             }
         }
         Err(e) => pack_err_exit(e),
+    }
+}
+
+fn cmd_coach(args: &[String]) -> ExitCode {
+    let mut response: Option<String> = None;
+    let mut spec_json: Option<String> = None;
+    let mut steps_raw: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--response" => {
+                response = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--spec" => {
+                spec_json = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--steps" => {
+                steps_raw = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown flag for coach: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let (Some(resp), Some(sj)) = (response, spec_json) else {
+        eprintln!("coach requires --response <text> and --spec <json>");
+        return ExitCode::from(2);
+    };
+    let spec = match VerifierSpec::from_json_bytes(sj.as_bytes()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("invalid --spec JSON: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let step_vec: Vec<&str> = steps_raw
+        .as_deref()
+        .map(|s| {
+            s.split("||")
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hint = diagnose_and_coach(
+        &resp,
+        if step_vec.is_empty() {
+            None
+        } else {
+            Some(&step_vec)
+        },
+        &spec,
+    );
+    println!("{}", hint.to_json_string());
+    if hint.needs_coaching {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
     }
 }

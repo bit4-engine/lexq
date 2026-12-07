@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <style>
+    .l-primary { fill: #111114; }
+    .l-secondary { fill: #71717A; }
+    @media (prefers-color-scheme: dark) {
+      .l-primary { fill: #F4F4F5; }
+      .l-secondary { fill: #94A3B8; }
+    }
+  </style>
+  <path class="l-primary" d="M 10 10 H 22 V 42 H 38 V 54 H 10 Z" />
+  <path class="l-secondary" d="M 30 10 H 54 V 38 L 58 42 L 50 50 L 46 46 H 30 V 34 H 42 V 22 H 30 Z" />
+</svg>

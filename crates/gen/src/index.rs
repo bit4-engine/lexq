@@ -4,10 +4,10 @@ use lexq_core::KnowledgePack;
 use lexq_core::pack::schema::{
     CN_REL_ANTONYM, CN_REL_AT_LOCATION, CN_REL_CAPABLE_OF, CN_REL_DISTINCT_FROM,
     CN_REL_MADE_OF, CN_REL_NOT_CAPABLE_OF, CN_REL_NOT_HAS_PROPERTY, CN_REL_NOT_USED_FOR,
-    CN_REL_USED_FOR, COARSE_TYPE_MASK, ClaimRec, KAIKKI_ACTION_TRANSITIVE, SS_NOUN_ARTIFACT,
-    SS_NOUN_FEELING, SS_NOUN_FOOD, SS_NOUN_PERSON, SS_NOUN_SUBSTANCE, SUBTYPE_MASK,
-    VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX, VAL_KIND_QTY, WN_POS_ADJ, WN_POS_ADV, WN_POS_NOUN,
-    WN_POS_VERB,
+    CN_REL_USED_FOR, COARSE_TYPE_MASK, ClaimRec, FLAG_CONCEPTNET, FLAG_KAIKKI, FLAG_WORDNET,
+    KAIKKI_ACTION_TRANSITIVE, SS_NOUN_ARTIFACT, SS_NOUN_FEELING, SS_NOUN_FOOD, SS_NOUN_PERSON,
+    SS_NOUN_SUBSTANCE, SUBTYPE_MASK, VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX, VAL_KIND_QTY,
+    WN_POS_ADJ, WN_POS_ADV, WN_POS_NOUN, WN_POS_VERB,
 };
 use lexq_core::units::{DimVec, to_si_rational, unit_by_id};
 
@@ -62,6 +62,11 @@ pub struct PackGenIndex {
     pub siblings_by_type: HashMap<(u32, u32), Vec<u32>>,
     pub docs_with_entity: Vec<u32>,
     pub wiki_lead_docs: Vec<u32>,
+}
+
+#[inline]
+pub fn pack_has_m3(pack: &KnowledgePack) -> bool {
+    (pack.header().flags & (FLAG_WORDNET | FLAG_KAIKKI | FLAG_CONCEPTNET)) != 0
 }
 
 #[inline]

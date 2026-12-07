@@ -1,0 +1,26 @@
+{
+  "name": "lexq-web",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro",
+    "build:wasm": "cargo build --manifest-path ../Cargo.toml -p lexq-wasm --target wasm32-unknown-unknown --profile wasm-release && wasm-bindgen ../target/wasm32-unknown-unknown/wasm-release/lexq_wasm.wasm --target web --out-dir src/wasm --remove-name-section --remove-producers-section && ((command -v wasm-opt >/dev/null && wasm-opt -Oz src/wasm/lexq_wasm_bg.wasm -o src/wasm/lexq_wasm_bg.wasm) || true)"
+  },
+  "dependencies": {
+    "@astrojs/react": "^4.4.2",
+    "@tailwindcss/vite": "^4.1.18",
+    "astro": "^5.16.0",
+    "lucide-react": "^0.562.0",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3",
+    "tailwindcss": "^4.1.18"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3"
+  }
+}

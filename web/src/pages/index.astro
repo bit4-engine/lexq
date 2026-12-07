@@ -1,0 +1,507 @@
+---
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import Layout from '../layouts/Layout.astro';
+import { Workbench } from '../components/Workbench';
+import { QuickstartTabs } from '../components/QuickstartTabs';
+import { ThemeToggle } from '../components/ThemeToggle';
+
+const wasmBytes = readFileSync(resolve(process.cwd(), 'src/wasm/lexq_wasm_bg.wasm'));
+const wasmGzKib = (gzipSync(wasmBytes).length / 1024).toFixed(1);
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+const crates = [
+  { name: 'lexq-core', path: 'crates/core', unsafeMode: 'forbid (open mmap)', role: 'Zero-copy KnowledgePack CSR reader, from_bytes() WASM loader, 4 pillars / 18 families, Hinnant BCE calendar, SI rational units, SplitMix64, EN allowlist' },
+  { name: 'lexq-ingest', path: 'crates/ingest', unsafeMode: 'forbid', role: 'Streaming compiler ingesting Wikidata, Wikipedia leads, WordNet 3.1, Kaikki, and ConceptNet into a single xxh3_64-checksummed pack' },
+  { name: 'lexq-verify', path: 'crates/verify', unsafeMode: 'forbid', role: 'Anti-reward-hacking VerifierSpec engine (11 specs), 3-axis PRM, and zero-answer-leak Diagnostic Tutor (<=35w) + TutorRewardConfig' },
+  { name: 'lexq-gen', path: 'crates/gen', unsafeMode: 'forbid', role: 'O(1) PackGenIndex + 18-family RLVR/Pretrain generators, Rayon sharded streaming, hard-example miner, and deduped Mastery Drill generator' },
+  { name: 'lexq-wasm', path: 'crates/wasm', unsafeMode: 'allow (FFI)', role: `wasm-bindgen browser sandbox with embedded demo KnowledgePack (${wasmGzKib} KiB gzipped)` },
+  { name: 'lexq-py', path: 'crates/py', unsafeMode: 'allow (FFI)', role: 'C-ABI + Python ctypes wrapper & stateful MasteryExamSession ("Etüt Sınavı") + Context Distillation loop' },
+  { name: 'lexq-cli', path: 'crates/cli', unsafeMode: 'forbid', role: 'Unified CLI for ingest, gen, verify, prm, bench, filter, audit, pack-info, and coach subcommands' },
+];
+
+const pillarCards = [
+  {
+    code: 'P1',
+    title: 'Logic & Constraint DRT',
+    badge: '7 Families · Built-in',
+    families: [
+      { id: 'drt_transitive_order', desc: 'Strict CSP linear ordering' },
+      { id: 'drt_entity_state', desc: 'Swap / rotate state tracking' },
+      { id: 'drt_schedule_grid', desc: '2D relational assignment grid' },
+      { id: 'drt_unsolvable_trap', desc: 'Underdetermined & cycle detection' },
+      { id: 'constraint_numbered_list', desc: 'Ordered slot + lexical guards' },
+      { id: 'constraint_strict_json', desc: 'Raw JSON schema + enum bounds' },
+      { id: 'constraint_multi_rule', desc: 'Word/sentence/acrostic bundles' },
+    ],
+  },
+  {
+    code: 'P2',
+    title: 'Linguistics & Pragmatics',
+    badge: '4 Families · WordNet / Kaikki',
+    families: [
+      { id: 'natlog_monotonicity', desc: 'Upward / downward entailment' },
+      { id: 'syntax_isomorphism', desc: 'Active / passive role equivalence' },
+      { id: 'lex_sense_contrast', desc: 'Antonym & sense disambiguation' },
+      { id: 'commonsense_conflict', desc: 'ConceptNet negation & affordance' },
+    ],
+  },
+  {
+    code: 'P3',
+    title: 'World Facts & SI Units',
+    badge: '4 Families · Wikidata / Wiki',
+    families: [
+      { id: 'world_clean_summary', desc: 'Grounded encyclopedic synthesis' },
+      { id: 'world_temporal_math', desc: 'Hinnant BCE/CE calendar arithmetic' },
+      { id: 'world_two_hop_graph', desc: 'Exact 2-hop Wikidata traversal' },
+      { id: 'world_quant_compare', desc: 'Rational SI unit normalization' },
+    ],
+  },
+  {
+    code: 'P4',
+    title: 'Grounded RAG & NLI',
+    badge: '3 Families · Anti-Leak',
+    families: [
+      { id: 'rag_claim_verify', desc: 'Supported / Refuted / Span cite' },
+      { id: 'rag_extractive_qa', desc: 'Verbatim QA & strict abstention' },
+      { id: 'rag_two_doc_conflict', desc: 'Cross-source conflict extraction' },
+    ],
+  },
+];
+
+const bibtex = `@software{bit4_lexq_2026,
+  title   = {lexq: Zero-LLM Synthetic Data Factory, Microsecond RLVR/PRM Verification, and Etut Sinavi Diagnostic Tutor},
+  author  = {{Bit4 Engine Contributors}},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/bit4-engine/lexq}
+}`;
+---
+
+<Layout title="lexq — Zero-LLM Synthetic Data Factory, RLVR Verifier & Etüt Tutor WASM">
+  <!-- Top Academic Masthead -->
+  <header class="sticky top-0 z-30 border-b border-[var(--border-hair)] bg-[var(--paper)]/90 backdrop-blur-md">
+    <div class="mx-auto flex max-w-6xl items-center justify-between px-4 sm:px-6 py-3">
+      <div class="flex items-center gap-3">
+        <a href="#" class="inline-flex items-center gap-2 font-serif-display text-xl font-semibold tracking-tight text-[var(--ink)]">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" class="w-6 h-6 shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M 10 10 H 22 V 42 H 38 V 54 H 10 Z" />
+            <path fill="currentColor" fill-opacity="0.45" d="M 30 10 H 54 V 38 L 58 42 L 50 50 L 46 46 H 30 V 34 H 42 V 22 H 30 Z" />
+          </svg>
+          lexq
+        </a>
+        <span class="rounded border border-[var(--border-hair)] bg-[var(--surface)] px-2 py-0.5 font-mono-code text-[11px] text-[var(--ink-muted)]">
+          v0.1.0
+        </span>
+      </div>
+
+      <nav class="hidden md:flex items-center gap-6 text-sm text-[var(--ink-muted)]">
+        <a href="#abstract" class="hover:text-[var(--ink)] transition-colors">Abstract</a>
+        <a href="#workbench" class="hover:text-[var(--ink)] transition-colors font-medium text-[var(--cobalt)]">Live Workbench</a>
+        <a href={`${base}/studio`} class="hover:text-[var(--ink)] transition-colors font-semibold text-[var(--emerald)]">Studio</a>
+        <a href="#architecture" class="hover:text-[var(--ink)] transition-colors">Architecture</a>
+        <a href="#verification" class="hover:text-[var(--ink)] transition-colors">Tutor &amp; RLVR</a>
+        <a href="#quickstart" class="hover:text-[var(--ink)] transition-colors">Quickstart</a>
+      </nav>
+
+      <div class="flex items-center gap-2">
+        <ThemeToggle client:load />
+        <a
+          href="https://github.com/bit4-engine/lexq"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-hair)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] transition-colors"
+        >
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" />
+          </svg>
+          bit4-engine/lexq
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="mx-auto max-w-6xl px-4 sm:px-6 py-10 sm:py-14 space-y-16">
+    <!-- Hero & Abstract -->
+    <section id="abstract" class="space-y-8">
+      <div class="space-y-4 max-w-4xl">
+        <div class="flex flex-wrap items-center gap-2 text-xs font-mono-code text-[var(--ink-muted)]">
+          <span class="rounded bg-[var(--surface-muted)] px-2.5 py-1 border border-[var(--border-hair)]">
+            Technical Report &amp; Live WASM Artifact
+          </span>
+          <span>·</span>
+          <span>Bit4 Engine</span>
+          <span>·</span>
+          <span>7-Crate Rust Workspace</span>
+        </div>
+
+        <h1 class="font-serif-display text-3xl sm:text-5xl font-medium tracking-tight leading-[1.12] text-[var(--ink)]">
+          <span class="italic">lexq</span>: Zero-LLM Synthetic Data Factory, RLVR/PRM Verification, and <span class="italic">Etüt</span> Diagnostic Tutoring
+        </h1>
+
+        <p class="text-base sm:text-lg leading-relaxed text-[var(--ink-muted)] max-w-3xl">
+          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> models, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, 100%-verified English reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>—and trains models to recover from mistakes without tutor dependency via an <strong class="font-medium text-[var(--ink)]">Etüt Sınavı</strong> (Remediation + Mastery Drill + Context Distillation) loop compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
+        </p>
+
+        <div class="flex flex-wrap items-center gap-3 pt-1">
+          <a
+            href={`${base}/studio`}
+            class="inline-flex items-center gap-2 rounded-lg bg-[var(--cobalt)] px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:opacity-90 transition-opacity"
+          >
+            Open lexq Studio (Etüt Exam · Corpus · Audit) &rarr;
+          </a>
+          <a
+            href="#workbench"
+            class="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] px-4 py-2.5 text-sm font-medium text-[var(--ink)] hover:border-[var(--ink)] transition-colors"
+          >
+            Inline WASM Workbench
+          </a>
+        </div>
+      </div>
+
+      <!-- Spec Strip -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4">
+          <div class="text-[11px] uppercase tracking-wider font-semibold text-[var(--ink-muted)]">
+            WASM Footprint
+          </div>
+          <div class="mt-1 font-serif-display text-2xl font-medium text-[var(--ink)]">
+            {wasmGzKib} KiB <span class="text-sm font-mono-code text-[var(--ink-muted)]">gz</span>
+          </div>
+          <div class="mt-1 text-xs text-[var(--ink-muted)]">
+            Includes embedded KnowledgePack + 18 generators
+          </div>
+        </div>
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4">
+          <div class="text-[11px] uppercase tracking-wider font-semibold text-[var(--ink-muted)]">
+            Coverage Matrix
+          </div>
+          <div class="mt-1 font-serif-display text-2xl font-medium text-[var(--ink)]">
+            4 Pillars · 18
+          </div>
+          <div class="mt-1 text-xs text-[var(--ink-muted)]">
+            Logic, Linguistic, World Facts, Grounded RAG
+          </div>
+        </div>
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4">
+          <div class="text-[11px] uppercase tracking-wider font-semibold text-[var(--ink-muted)]">
+            Zero-Leak Tutor
+          </div>
+          <div class="mt-1 font-serif-display text-2xl font-medium text-[var(--ink)]">
+            &le;35w · 0% Leak
+          </div>
+          <div class="mt-1 text-xs text-[var(--ink-muted)]">
+            Detects <code class="font-mono-code">first_error_step</code> &amp; scrubs answers
+          </div>
+        </div>
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4">
+          <div class="text-[11px] uppercase tracking-wider font-semibold text-[var(--ink-muted)]">
+            Anti-Dependency
+          </div>
+          <div class="mt-1 font-serif-display text-2xl font-medium text-[var(--ink)]">
+            +1.00 &gt; &le;0.85
+          </div>
+          <div class="mt-1 text-xs text-[var(--ink-muted)]">
+            Clean 1st-try strictly dominates tutor path
+          </div>
+        </div>
+      </div>
+
+      <!-- Abstract Box -->
+      <div class="rounded-lg border-l-4 border-l-[var(--cobalt)] border border-[var(--border-hair)] bg-[var(--surface)] p-5 sm:p-6">
+        <div class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)] mb-2">
+          Abstract
+        </div>
+        <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--ink)]">
+          Training ultra-compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires verified, hallucination-free English data across logic, linguistics, factual arithmetic, and grounded retrieval—without <code class="font-mono-code text-xs">&lt;think&gt;</code> tokens or <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> formatting bloat. <code class="font-mono-code text-xs">lexq</code> compiles five structured knowledge sources (Wikidata, Wikipedia Leads, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack and generates verified tasks backwards in <code class="font-mono-code text-xs">O(1)</code> time. Beyond raw RLVR scoring, <code class="font-mono-code text-xs">lexq</code> introduces an interactive <em>Diagnostic Tutor + Mastery Exam ("Etüt Sınavı")</em> curriculum: when a rollout fails (−0.25), a deterministic zero-leak coach pinpoints the mistake, awards recovery upon fix (+0.75), challenges the model on <em>K=6 tutor-free same-family/same-tier drills</em> (+0.05 pass / −0.10 fail), and saves only clean Context-Distilled traces for downstream updates.
+        </p>
+      </div>
+    </section>
+
+    <!-- 4-Pillar x 18-Family Coverage Matrix -->
+    <section id="coverage" class="space-y-4">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+            Taxonomy Coverage
+          </span>
+          <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+            4 Pillars &times; 18 Verified Task Families
+          </h2>
+        </div>
+        <p class="text-xs sm:text-sm text-[var(--ink-muted)]">
+          Click any family below to generate a live verified sample in the WASM Workbench.
+        </p>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        {pillarCards.map((p) => (
+          <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 space-y-3 flex flex-col">
+            <div class="flex items-center justify-between gap-2 border-b border-[var(--border-hair)] pb-2.5">
+              <div>
+                <div class="font-mono-code text-xs font-semibold text-[var(--cobalt)]">{p.code}</div>
+                <h3 class="text-sm font-semibold text-[var(--ink)]">{p.title}</h3>
+              </div>
+              <span class="rounded bg-[var(--surface-muted)] px-2 py-0.5 font-mono-code text-[10px] text-[var(--ink-muted)]">
+                {p.badge}
+              </span>
+            </div>
+
+            <div class="space-y-1.5 flex-1">
+              {p.families.map((fam) => (
+                <button
+                  type="button"
+                  data-lexq-family={fam.id}
+                  class="w-full text-left rounded-md border border-[var(--border-hair)] bg-[var(--paper)] px-2.5 py-2 hover:border-[var(--cobalt)] transition-colors cursor-pointer group"
+                >
+                  <div class="font-mono-code text-[11px] font-medium text-[var(--ink)] group-hover:text-[var(--cobalt)]">
+                    {fam.id}
+                  </div>
+                  <div class="text-[11px] text-[var(--ink-muted)]">{fam.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+
+    <!-- Live Interactive WASM Workbench -->
+    <section id="workbench" class="space-y-4">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+            Interactive Artifact
+          </span>
+          <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+            Live Browser WASM Workbench
+          </h2>
+        </div>
+        <p class="text-xs sm:text-sm text-[var(--ink-muted)] max-w-xl">
+          Every synthetic trace, RLVR verification, and Diagnostic Tutor check below executes locally in <code class="font-mono-code text-xs">lexq_wasm_bg.wasm</code> with zero server round-trips.
+        </p>
+      </div>
+
+      <Workbench client:load wasmGzKib={wasmGzKib} />
+    </section>
+
+    <!-- Architecture & Etut Sinavi Flow -->
+    <section id="architecture" class="space-y-8">
+      <div>
+        <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+          System Design
+        </span>
+        <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+          7-Crate Architecture &amp; Etüt Sınavı Curriculum Loop
+        </h2>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- SVG 1: 4-Layer Architecture Stack -->
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-[var(--ink)]">Acyclic Workspace Stack</h3>
+            <span class="text-xs font-mono-code text-[var(--ink-muted)]">Zero-Copy &amp; WASM Safe</span>
+          </div>
+          <svg viewBox="0 0 560 320" class="w-full h-auto" role="img" aria-label="lexq Rust architecture layers">
+            <rect x="10" y="10" width="540" height="62" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
+            <text x="26" y="34" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">Layer 4 · Runtimes &amp; Interfaces</text>
+            <text x="26" y="53" font-family="JetBrains Mono, monospace" font-size="11" fill="var(--ink-muted)">lexq-wasm (Browser Studio) · lexq-py (MasteryExamSession) · lexq-cli</text>
+
+            <rect x="10" y="86" width="540" height="62" rx="6" fill="var(--cobalt)" fill-opacity="0.12" stroke="var(--cobalt)" stroke-opacity="0.45" />
+            <text x="26" y="110" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--cobalt)">Layer 3 · O(1) Generator, Miner &amp; Drill Engine</text>
+            <text x="26" y="129" font-family="JetBrains Mono, monospace" font-size="11" fill="var(--ink)">lexq-gen (PackGenIndex, 4 Pillars × 18 Families, Rayon, generate_drill)</text>
+
+            <rect x="10" y="162" width="540" height="62" rx="6" fill="var(--emerald)" fill-opacity="0.12" stroke="var(--emerald)" stroke-opacity="0.45" />
+            <text x="26" y="186" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--emerald)">Layer 2 · Verification, 3-Axis PRM &amp; Zero-Leak Coach</text>
+            <text x="26" y="205" font-family="JetBrains Mono, monospace" font-size="11" fill="var(--ink)">lexq-verify (11 VerifierSpecs, score_lexq_steps, diagnose_and_coach)</text>
+
+            <rect x="10" y="238" width="540" height="68" rx="6" fill="var(--ink)" fill-opacity="0.08" stroke="var(--border-hair)" />
+            <text x="26" y="264" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">Layer 1 · Compact Binary Knowledge &amp; Ingestion</text>
+            <text x="26" y="283" font-family="JetBrains Mono, monospace" font-size="11" fill="var(--ink-muted)">lexq-core (Mmap + from_bytes CSR, Hinnant BCE, SI Units) &lt;- lexq-ingest</text>
+          </svg>
+        </div>
+
+        <!-- SVG 2: Etut Sinavi State Machine -->
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-[var(--ink)]">Etüt Sınavı (Mastery Exam) Reward Flow</h3>
+            <span class="text-xs font-mono-code text-[var(--ink-muted)]">+1.00 &gt; &le;+0.85</span>
+          </div>
+          <svg viewBox="0 0 560 320" class="w-full h-auto" role="img" aria-label="Etut Sinavi remediation and mastery drill loop diagram">
+            <rect x="20" y="20" width="150" height="44" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
+            <text x="95" y="40" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">Turn 1: Baseline</text>
+            <text x="95" y="55" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink-muted)">No tutor hint</text>
+
+            <line x1="170" y1="34" x2="364" y2="34" stroke="var(--emerald)" stroke-width="1.5" />
+            <polygon points="364,30 372,34 364,38" fill="var(--emerald)" />
+            <text x="268" y="27" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--emerald)">Pass -&gt; +1.00 (Clean)</text>
+
+            <rect x="372" y="16" width="168" height="48" rx="6" fill="var(--emerald)" fill-opacity="0.12" stroke="var(--emerald)" stroke-opacity="0.55" />
+            <text x="456" y="38" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--emerald)">PASSED_CLEAN</text>
+            <text x="456" y="53" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">Save clean_first_try</text>
+
+            <line x1="95" y1="64" x2="95" y2="108" stroke="var(--crimson)" stroke-width="1.5" />
+            <polygon points="91,108 95,116 99,108" fill="var(--crimson)" />
+            <text x="150" y="94" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--crimson)">Fail (-0.25)</text>
+
+            <rect x="20" y="116" width="215" height="54" rx="6" fill="var(--amber)" fill-opacity="0.12" stroke="var(--amber)" stroke-opacity="0.55" />
+            <text x="127" y="138" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--amber)">diagnose_and_coach</text>
+            <text x="127" y="155" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">&lt;=35 words · answer_leaked=false</text>
+
+            <line x1="235" y1="143" x2="364" y2="143" stroke="var(--cobalt)" stroke-width="1.5" />
+            <polygon points="364,139 372,143 364,147" fill="var(--cobalt)" />
+            <text x="300" y="135" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--cobalt)">Fix (+0.75)</text>
+
+            <rect x="372" y="116" width="168" height="54" rx="6" fill="var(--cobalt)" fill-opacity="0.12" stroke="var(--cobalt)" stroke-opacity="0.55" />
+            <text x="456" y="138" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--cobalt)">Context Distill</text>
+            <text x="456" y="155" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">Drop Turn-1 fail &amp; hint</text>
+
+            <line x1="456" y1="170" x2="456" y2="210" stroke="var(--cobalt)" stroke-width="1.5" />
+            <polygon points="452,210 456,218 460,210" fill="var(--cobalt)" />
+
+            <rect x="290" y="218" width="250" height="72" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
+            <text x="415" y="241" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">K=6 Tutor-Free Mastery Drills</text>
+            <text x="415" y="259" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--emerald)">Same (family, tier) · +0.05 pass / -0.10 fail</text>
+            <text x="415" y="276" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--cobalt)">Total Reward strictly &lt; 1.00 (&lt;= 0.85)</text>
+
+            <line x1="290" y1="254" x2="127" y2="254" stroke="var(--amber)" stroke-width="1.5" stroke-dasharray="4 3" />
+            <line x1="127" y1="254" x2="127" y2="178" stroke="var(--amber)" stroke-width="1.5" stroke-dasharray="4 3" />
+            <polygon points="123,178 127,170 131,178" fill="var(--amber)" />
+            <text x="208" y="246" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--amber)">Any fail? Round 2 Etüt</text>
+          </svg>
+        </div>
+      </div>
+
+      <!-- 7-Crate Table -->
+      <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] overflow-hidden">
+        <div class="px-4 py-3 border-b border-[var(--border-hair)] bg-[var(--surface-muted)] flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-[var(--ink)]">7-Crate Rust Workspace Inventory</h3>
+          <span class="text-xs font-mono-code text-[var(--ink-muted)]">Edition 2024 · Resolver v3</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs sm:text-sm">
+            <thead class="bg-[var(--paper)] text-[var(--ink-muted)] uppercase tracking-wider text-[11px] border-b border-[var(--border-hair)]">
+              <tr>
+                <th class="px-4 py-2.5">Crate</th>
+                <th class="px-4 py-2.5">Path</th>
+                <th class="px-4 py-2.5">unsafe</th>
+                <th class="px-4 py-2.5">Primary Responsibilities</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--border-hair)]">
+              {crates.map((c) => (
+                <tr class="hover:bg-[var(--paper)]/70">
+                  <td class="px-4 py-2.5 font-mono-code font-medium text-[var(--cobalt)] whitespace-nowrap">{c.name}</td>
+                  <td class="px-4 py-2.5 font-mono-code text-xs text-[var(--ink-muted)] whitespace-nowrap">{c.path}</td>
+                  <td class="px-4 py-2.5 font-mono-code text-xs whitespace-nowrap">{c.unsafeMode}</td>
+                  <td class="px-4 py-2.5 text-xs text-[var(--ink)]">{c.role}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tutor & RLVR Pillars -->
+    <section id="verification" class="space-y-6">
+      <div>
+        <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+          Training &amp; Pedagogical Signals
+        </span>
+        <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+          Anti-Reward-Hacking RLVR, Zero-Leak Tutor &amp; Context Distillation
+        </h2>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-5">
+        <article class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-2.5">
+          <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">
+            Anti-Reward-Hacking RLVR
+          </h3>
+          <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
+            Across all 11 deterministic <code class="font-mono-code text-xs">VerifierSpec</code> variants, <code class="font-mono-code text-xs">lexq-verify</code> rejects <code class="font-mono-code text-xs">&lt;think&gt;</code>, <code class="font-mono-code text-xs">\boxed&#123;&#125;</code>, non-English tokens, negation traps (<code class="font-mono-code text-xs">not Paris</code>), whole-passage NLI copies, and ungrounded parametric leaks at microsecond speed.
+          </p>
+        </article>
+
+        <article class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-2.5">
+          <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">
+            3-Axis PRM &amp; Zero-Leak Coach
+          </h3>
+          <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
+            <code class="font-mono-code text-xs">score_lexq_steps</code> pinpoints the exact <code class="font-mono-code text-xs">first_error_step</code> across 17 <code class="font-mono-code text-xs">LexqErrorKind</code> classes. <code class="font-mono-code text-xs">diagnose_and_coach</code> generates a &le;35-word corrective hint guarded by a sensitive-token scrubber guaranteeing <code class="font-mono-code text-xs">answer_leaked == false</code>.
+          </p>
+        </article>
+
+        <article class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-2.5">
+          <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">
+            Etüt Sınavı &amp; Context Distillation
+          </h3>
+          <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
+            Models cannot game the tutor: clean 1st-try answers score <code class="font-mono-code text-xs">+1.00</code>, while tutor recovery plus <code class="font-mono-code text-xs">K=6</code> same-tier drills stays strictly capped at <code class="font-mono-code text-xs">&le; +0.85</code>. Only distilled <code class="font-mono-code text-xs">(prompt, clean_answer)</code> pairs enter training buffers.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Quickstart -->
+    <section id="quickstart" class="space-y-4">
+      <div>
+        <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+          Integration
+        </span>
+        <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+          Quickstart Across WASM, Python RLVR/Tutor, Rust, and CLI
+        </h2>
+      </div>
+      <QuickstartTabs client:load />
+    </section>
+
+    <!-- Citation Footer -->
+    <section class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 sm:p-6 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">Citation (BibTeX)</h3>
+        <div class="flex gap-4 text-xs">
+          <a
+            href={`${base}/studio`}
+            class="text-[var(--cobalt)] hover:underline"
+          >
+            Interactive Etüt Studio
+          </a>
+          <a
+            href="https://github.com/bit4-engine/lexq"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-[var(--cobalt)] hover:underline"
+          >
+            github.com/bit4-engine/lexq
+          </a>
+        </div>
+      </div>
+      <pre class="overflow-x-auto rounded-md border border-[var(--border-hair)] bg-[var(--paper)] p-3.5 font-mono-code text-xs text-[var(--ink)]"><code>{bibtex}</code></pre>
+    </section>
+  </main>
+
+  <footer class="border-t border-[var(--border-hair)] bg-[var(--surface-muted)] py-6 text-center text-xs text-[var(--ink-muted)]">
+    <div class="mx-auto max-w-6xl px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2">
+      <span>lexq v0.1.0 · Bit4 Engine Synthetic Reasoning &amp; Diagnostic Tutor Runtime</span>
+      <span>100% Client-Side WebAssembly Execution · Zero Tracking · MIT / Apache-2.0</span>
+    </div>
+  </footer>
+
+  <script is:inline>
+    (() => {
+      document.querySelectorAll('[data-lexq-family]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const family = btn.getAttribute('data-lexq-family');
+          if (!family) return;
+          window.dispatchEvent(new CustomEvent('lexq:select-family', { detail: { family } }));
+          const wb = document.getElementById('workbench');
+          if (wb) wb.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      });
+    })();
+  </script>
+</Layout>

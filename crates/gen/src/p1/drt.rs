@@ -275,8 +275,12 @@ pub fn gen_entity_state(
                 entities[b]
             );
             steps.push(format!(
-                "State: after swap, {}={}, {}={}.",
-                entities[a], held[a], entities[b], held[b]
+                "Step {}: after swap, {}={}, {}={}.",
+                op_idx + 1,
+                entities[a],
+                held[a],
+                entities[b],
+                held[b]
             ));
         } else if op_kind == 1 {
             // Cyclic 3-way rotation on tiers >= 3, else swap
@@ -301,8 +305,14 @@ pub fn gen_entity_state(
                     entities[a]
                 );
                 steps.push(format!(
-                    "State: rotate {}={}, {}={}, {}={}.",
-                    entities[a], held[a], entities[b], held[b], entities[c], held[c]
+                    "Step {}: rotate {}={}, {}={}, {}={}.",
+                    op_idx + 1,
+                    entities[a],
+                    held[a],
+                    entities[b],
+                    held[b],
+                    entities[c],
+                    held[c]
                 ));
             } else {
                 held.swap(a, b);
@@ -314,8 +324,12 @@ pub fn gen_entity_state(
                     entities[b]
                 );
                 steps.push(format!(
-                    "State: after trade, {}={}, {}={}.",
-                    entities[a], held[a], entities[b], held[b]
+                    "Step {}: after trade, {}={}, {}={}.",
+                    op_idx + 1,
+                    entities[a],
+                    held[a],
+                    entities[b],
+                    held[b]
                 ));
             }
         } else {
@@ -329,8 +343,12 @@ pub fn gen_entity_state(
                 entities[b]
             );
             steps.push(format!(
-                "State: exchange yields {}={}, {}={}.",
-                entities[a], held[a], entities[b], held[b]
+                "Step {}: exchange yields {}={}, {}={}.",
+                op_idx + 1,
+                entities[a],
+                held[a],
+                entities[b],
+                held[b]
             ));
         }
     }

@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 
+use lexq_core::count_words_bytes;
 use lexq_verify::{
-    JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, NliLabel, VerifierSpec,
-    compute_grpo_reward, extract_rlvr_answer, score_lexq_steps, verify_response,
+    JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, NliLabel, TutorRewardConfig,
+    VerifierSpec, VerifyScratch, coach::MAX_COACH_WORDS, compute_drill_step_reward,
+    compute_episode_reward, compute_grpo_reward, diagnose_and_coach, extract_rlvr_answer,
+    per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round, verify_response,
+    verify_with_steps,
 };
 
 #[test]
@@ -261,10 +265,10 @@ fn test_prm_guards_and_grpo_reward() {
     assert!((p_good.overall_score - 1.0).abs() < 1e-9);
     assert!((compute_grpo_reward(&v_ok, &good_steps, &p_good.steps, p_good.overall_score) - 1.0).abs() < 1e-9);
 
-    // Wrong outcome capped at 0.15
+    // Wrong outcome capped at 0.02
     let v_bad = verify_response("Final answer: C, B, A", &spec);
     let r_bad = compute_grpo_reward(&v_bad, &good_steps, &p_good.steps, p_good.overall_score);
-    assert!(r_bad <= 0.15 + 1e-9);
+    assert!(r_bad <= 0.02 + 1e-9);
 }
 
 #[test]
@@ -442,4 +446,723 @@ fn test_deep_prm_semantic_soundness() {
     assert_eq!(p_abs.steps.len(), 2);
     assert_eq!(p_abs.steps[0].error_kind, LexqErrorKind::None);
     assert_eq!(p_abs.steps[1].error_kind, LexqErrorKind::ParametricLeak);
+}
+
+#[test]
+fn test_diagnose_and_coach_all_specs_zero_leak_and_reward_bounds() {
+    let mut kv_expected = BTreeMap::new();
+    kv_expected.insert("capital".to_owned(), "Ottawa".to_owned());
+
+    let mut json_exact = BTreeMap::new();
+    json_exact.insert("city".to_owned(), JsonExpectedVal::Str("Vienna".to_owned()));
+
+    type CoachCase<'a> = (&'a str, Option<Vec<&'a str>>, VerifierSpec, Vec<&'a str>);
+    let cases: Vec<CoachCase<'_>> = vec![
+        (
+            "maybe neutral",
+            None,
+            VerifierSpec::ExactLabel {
+                expected: "entailed".to_owned(),
+                allowed_labels: vec!["entailed".to_owned(), "contradicted".to_owned()],
+                case_sensitive: false,
+            },
+            vec!["entailed"],
+        ),
+        (
+            "1999",
+            None,
+            VerifierSpec::ExactIntOrYear {
+                expected: 1969,
+                allow_year_suffix: true,
+                min_val: Some(1900),
+                max_val: Some(2000),
+            },
+            vec!["1969"],
+        ),
+        (
+            "New York City",
+            None,
+            VerifierSpec::ExactEntityAlias {
+                canonical: "Reykjavik".to_owned(),
+                aliases: vec!["Reykjavík".to_owned()],
+                case_sensitive: false,
+            },
+            vec!["reykjavik"],
+        ),
+        (
+            "Beta, Alpha",
+            None,
+            VerifierSpec::OrderedList {
+                expected: vec!["Alpha".to_owned(), "Beta".to_owned()],
+                allow_alias_per_slot: vec![],
+                require_strict_order: true,
+            },
+            vec!["alpha, beta"],
+        ),
+        (
+            "capital: Toronto",
+            None,
+            VerifierSpec::KeyValueMap {
+                expected: kv_expected,
+                aliases: BTreeMap::new(),
+                require_all_keys: true,
+            },
+            vec!["ottawa"],
+        ),
+        (
+            "Supported | Span: The Nile flows south.",
+            None,
+            VerifierSpec::NliWithSpan {
+                label: NliLabel::Refuted,
+                passage: "The Nile flows north through Egypt.".to_owned(),
+                gold_spans: vec!["The Nile flows north".to_owned()],
+                max_span_chars: 120,
+                max_passage_ratio: 0.9,
+                forbidden_leak_terms: vec!["Amazon".to_owned()],
+            },
+            vec!["refuted"],
+        ),
+        (
+            "1889",
+            Some(vec!["Check: passage talks about Eiffel Tower.", "Recall: completed in 1889."]),
+            VerifierSpec::AbstentionCheck {
+                should_abstain: true,
+                expected_answer: None,
+                aliases: vec![],
+                abstention_phrases: vec!["not mentioned".to_owned()],
+                passage: "The Eiffel Tower stands in Paris.".to_owned(),
+                forbidden_leak_terms: vec!["1889".to_owned()],
+            },
+            vec!["not mentioned"],
+        ),
+        (
+            "{city: 42}",
+            None,
+            VerifierSpec::StrictJsonSchema {
+                required_keys: vec![JsonFieldSpec {
+                    name: "city".to_owned(),
+                    ty: JsonFieldType::Str,
+                    min: None,
+                    max: None,
+                    enum_vals: None,
+                }],
+                allow_extra_keys: false,
+                exact_values: Some(json_exact),
+            },
+            vec!["vienna"],
+        ),
+        (
+            "<think>One sentence here.</think> Too short.",
+            None,
+            VerifierSpec::ConstraintBundle {
+                min_words: Some(6),
+                max_words: Some(25),
+                exact_sentences: Some(2),
+                min_sentences: None,
+                max_sentences: None,
+                exact_items: None,
+                must_include: vec!["horizon".to_owned()],
+                must_exclude: vec!["forbiddenword".to_owned()],
+                require_acrostic: None,
+                require_sorted: false,
+                ending_punct: Some('.'),
+            },
+            vec![],
+        ),
+        (
+            "5 kg",
+            Some(vec!["Start: convert to meters.", "Unit: 5 kg"]),
+            VerifierSpec::ExactQty {
+                expected_num: 5000,
+                expected_den: 1,
+                unit: "m".to_owned(),
+                rel_tol_num: 0,
+                rel_tol_den: 1,
+                abs_tol_num: 0,
+                abs_tol_den: 1,
+                allow_equivalent_units: true,
+            },
+            vec!["5000"],
+        ),
+        (
+            "claim_a: 2020 | claim_b: 2020",
+            None,
+            VerifierSpec::ConflictPairCheck {
+                claim_a: "1995".to_owned(),
+                claim_b: "1998".to_owned(),
+                conflict_attr: "founding year".to_owned(),
+                doc_a: "Doc A says founded in 1995.".to_owned(),
+                doc_b: "Doc B says founded in 1998.".to_owned(),
+                allow_aliases_a: vec![],
+                allow_aliases_b: vec![],
+            },
+            vec!["1995", "1998"],
+        ),
+    ];
+
+    for (idx, (resp, steps, spec, secrets)) in cases.iter().enumerate() {
+        let step_refs = steps.as_deref();
+        let hint = diagnose_and_coach(resp, step_refs, spec);
+        assert!(hint.needs_coaching, "case {idx} should need coaching");
+        assert!(!hint.answer_leaked, "case {idx} leaked answer: {}", hint.coach_prompt);
+        let words = count_words_bytes(hint.coach_prompt.as_bytes());
+        assert!(
+            words > 0 && words <= MAX_COACH_WORDS,
+            "case {idx} coach_prompt word count {words} out of 1..={MAX_COACH_WORDS}: {}",
+            hint.coach_prompt
+        );
+        let low = hint.coach_prompt.to_ascii_lowercase();
+        for secret in secrets {
+            assert!(
+                !low.contains(&secret.to_ascii_lowercase()),
+                "case {idx} leaked secret '{secret}' in '{}'",
+                hint.coach_prompt
+            );
+        }
+    }
+
+    // Passing responses do not trigger coaching
+    let pass_hint = diagnose_and_coach(
+        "1969",
+        None,
+        &VerifierSpec::ExactIntOrYear {
+            expected: 1969,
+            allow_year_suffix: true,
+            min_val: None,
+            max_val: None,
+        },
+    );
+    assert!(!pass_hint.needs_coaching);
+    assert_eq!(pass_hint.error_kind, LexqErrorKind::None);
+    assert!(!pass_hint.answer_leaked);
+
+    // Verify clean-first-try strict dominance across K = 5..=10 drills
+    let cfg = TutorRewardConfig::default();
+    assert!((compute_episode_reward(&cfg, true, cfg.clean_first_try_reward) - 1.00).abs() < 1e-12);
+    assert!((tutor_fix_reward_for_round(&cfg, 1) - 0.75).abs() < 1e-12);
+    assert!((tutor_fix_reward_for_round(&cfg, 2) - 0.50).abs() < 1e-12);
+
+    for k in 5..=10 {
+        let bonus = per_drill_pass_bonus(&cfg, k);
+        assert!(bonus > 0.0 && bonus * (k as f64) <= cfg.drill_bonus_cap + 1e-12);
+        let raw_tutor_max = cfg.first_try_fail_penalty
+            + tutor_fix_reward_for_round(&cfg, 1)
+            + (k as f64) * compute_drill_step_reward(&cfg, true, k);
+        let capped = compute_episode_reward(&cfg, false, raw_tutor_max);
+        assert!(
+            capped <= 0.85 + 1e-9,
+            "k={k} tutor max {capped} must stay strictly < 1.00"
+        );
+        assert!((compute_drill_step_reward(&cfg, false, k) - (-0.10)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn test_prm_default_deny_blocks_rag_spam_reward_hacking() {
+    use lexq_verify::{VerifyScratch, verify_bytes};
+
+    let spam_steps = [
+        "Check: compare Source A and Source B on year.",
+        "Check: Source A states 2006; Source B states 1984.",
+    ];
+    let spam_resp =
+        "Check: compare Source A and Source B on year.\nCheck: Source A states 2006; Source B states 1984.";
+
+    let mut kv = BTreeMap::new();
+    kv.insert("Alice".to_owned(), "compass".to_owned());
+    kv.insert("Bob".to_owned(), "lantern".to_owned());
+
+    let mut exact_json = BTreeMap::new();
+    exact_json.insert("city".to_owned(), JsonExpectedVal::Str("Vienna".to_owned()));
+
+    let specs = vec![
+        VerifierSpec::OrderedList {
+            expected: vec!["Alice".to_owned(), "Bob".to_owned()],
+            allow_alias_per_slot: vec![],
+            require_strict_order: true,
+        },
+        VerifierSpec::KeyValueMap {
+            expected: kv,
+            aliases: BTreeMap::new(),
+            require_all_keys: true,
+        },
+        VerifierSpec::StrictJsonSchema {
+            required_keys: vec![JsonFieldSpec {
+                name: "city".to_owned(),
+                ty: JsonFieldType::Str,
+                min: None,
+                max: None,
+                enum_vals: None,
+            }],
+            allow_extra_keys: false,
+            exact_values: Some(exact_json),
+        },
+        VerifierSpec::ConstraintBundle {
+            min_words: Some(4),
+            max_words: Some(12),
+            exact_sentences: Some(1),
+            min_sentences: None,
+            max_sentences: None,
+            exact_items: None,
+            must_include: vec!["horizon".to_owned()],
+            must_exclude: vec![],
+            require_acrostic: None,
+            require_sorted: false,
+            ending_punct: Some('.'),
+        },
+        VerifierSpec::ExactIntOrYear {
+            expected: 1969,
+            allow_year_suffix: true,
+            min_val: None,
+            max_val: None,
+        },
+        VerifierSpec::ExactQty {
+            expected_num: 5000,
+            expected_den: 1,
+            unit: "m".to_owned(),
+            rel_tol_num: 0,
+            rel_tol_den: 1,
+            abs_tol_num: 0,
+            abs_tol_den: 1,
+            allow_equivalent_units: true,
+        },
+        VerifierSpec::ExactLabel {
+            expected: "Contradiction".to_owned(),
+            allowed_labels: vec!["Contradiction".to_owned(), "Cannot be determined".to_owned()],
+            case_sensitive: false,
+        },
+        VerifierSpec::ExactEntityAlias {
+            canonical: "Marie Curie".to_owned(),
+            aliases: vec!["Madame Curie".to_owned()],
+            case_sensitive: false,
+        },
+        VerifierSpec::NliWithSpan {
+            label: NliLabel::Supported,
+            passage: "The Nile flows north through Egypt.".to_owned(),
+            gold_spans: vec!["The Nile flows north".to_owned()],
+            max_span_chars: 120,
+            max_passage_ratio: 0.9,
+            forbidden_leak_terms: vec![],
+        },
+        VerifierSpec::AbstentionCheck {
+            should_abstain: true,
+            expected_answer: None,
+            aliases: vec![],
+            abstention_phrases: vec!["not mentioned".to_owned()],
+            passage: "The Eiffel Tower stands in Paris.".to_owned(),
+            forbidden_leak_terms: vec!["1889".to_owned()],
+        },
+        VerifierSpec::ConflictPairCheck {
+            claim_a: "1995".to_owned(),
+            claim_b: "1998".to_owned(),
+            conflict_attr: "founding date".to_owned(),
+            doc_a: "Acme Corp opened in 1995 in Zurich.".to_owned(),
+            doc_b: "Acme Corp opened in 1998 in Zurich.".to_owned(),
+            allow_aliases_a: vec![],
+            allow_aliases_b: vec![],
+        },
+    ];
+
+    let mut scratch = VerifyScratch::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        let vr = verify_bytes(spam_resp.as_bytes(), spec, &mut scratch);
+        let prm = score_lexq_steps(&spam_steps, Some(spec));
+        let rew = compute_grpo_reward(&vr, &spam_steps, &prm.steps, prm.overall_score);
+        assert!(!vr.outcome_ok, "spec #{idx} should fail outcome");
+        assert!(
+            (prm.overall_score - 0.0).abs() < 1e-12,
+            "spec #{idx} PRM must reject off-pillar spam with 0.0, got {}",
+            prm.overall_score
+        );
+        assert!(
+            (rew - 0.0).abs() < 1e-12,
+            "spec #{idx} GRPO reward must be 0.0 for spam exploit, got {rew}"
+        );
+    }
+
+    // SchemaViolation, ConstraintViolation, and ParseFailure must enforce format_ok = false
+    let mut kv2 = BTreeMap::new();
+    kv2.insert("Alice".to_owned(), "compass".to_owned());
+    let kv_spec = VerifierSpec::KeyValueMap {
+        expected: kv2,
+        aliases: BTreeMap::new(),
+        require_all_keys: true,
+    };
+    let vr_schema = verify_response("Final answer: FakeKey=compass", &kv_spec);
+    assert_eq!(vr_schema.error_kind, LexqErrorKind::SchemaViolation);
+    assert!(!vr_schema.format_ok);
+
+    let vr_parse = verify_response("no key value pairs at all", &kv_spec);
+    assert_eq!(vr_parse.error_kind, LexqErrorKind::ParseFailure);
+    assert!(!vr_parse.format_ok);
+
+    let cb_spec = VerifierSpec::ConstraintBundle {
+        min_words: Some(10),
+        max_words: Some(20),
+        exact_sentences: None,
+        min_sentences: None,
+        max_sentences: None,
+        exact_items: None,
+        must_include: vec![],
+        must_exclude: vec![],
+        require_acrostic: None,
+        require_sorted: false,
+        ending_punct: None,
+    };
+    let vr_constraint = verify_response("Too short.", &cb_spec);
+    assert_eq!(vr_constraint.error_kind, LexqErrorKind::ConstraintViolation);
+    assert!(!vr_constraint.format_ok);
+}
+
+#[test]
+fn test_adversarial_hedging_abstention_kv_and_prm_keyword_spam() {
+    // 1. BUG A1: AbstentionCheck cannot be bypassed by burying abstention phrase outside final answer
+    let abs_spec = VerifierSpec::AbstentionCheck {
+        should_abstain: true,
+        expected_answer: None,
+        aliases: vec![],
+        abstention_phrases: vec!["not stated".to_owned(), "not mentioned".to_owned()],
+        passage: "The Eiffel Tower stands in Paris.".to_owned(),
+        forbidden_leak_terms: vec!["1889".to_owned()],
+    };
+    let abs_bypass = verify_response(
+        "Even though it is not stated directly, Final answer: Lyon",
+        &abs_spec,
+    );
+    assert!(!abs_bypass.outcome_ok);
+
+    // 2. BUG A2: KeyValueMap rejects duplicate JSON keys and duplicate k=v text keys
+    let mut kv = BTreeMap::new();
+    kv.insert("Alice".to_owned(), "compass".to_owned());
+    let kv_spec = VerifierSpec::KeyValueMap {
+        expected: kv,
+        aliases: BTreeMap::new(),
+        require_all_keys: true,
+    };
+    let dup_json = verify_response("{\"Alice\":\"lantern\",\"Alice\":\"compass\"}", &kv_spec);
+    assert!(!dup_json.outcome_ok);
+    assert!(!dup_json.format_ok);
+    assert_eq!(dup_json.error_kind, LexqErrorKind::SchemaViolation);
+
+    let dup_kv = verify_response("Final answer: Alice=lantern, Alice=compass", &kv_spec);
+    assert!(!dup_kv.outcome_ok);
+    assert!(!dup_kv.format_ok);
+    assert_eq!(dup_kv.error_kind, LexqErrorKind::SchemaViolation);
+
+    // 3. BUG A3: Conflicting multi-verdict NliWithSpan & ConflictPairCheck unparseable / duplicate lines
+    let nli_spec = VerifierSpec::NliWithSpan {
+        label: NliLabel::Supported,
+        passage: "The Nile flows north through Egypt.".to_owned(),
+        gold_spans: vec!["The Nile flows north".to_owned()],
+        max_span_chars: 120,
+        max_passage_ratio: 0.9,
+        forbidden_leak_terms: vec![],
+    };
+    let nli_hedge = verify_response(
+        "Verdict: Supported\nVerdict: Refuted\nSpan: \"The Nile flows north\"",
+        &nli_spec,
+    );
+    assert!(!nli_hedge.outcome_ok);
+    assert!(!nli_hedge.format_ok);
+    assert_eq!(nli_hedge.error_kind, LexqErrorKind::FormatViolation);
+
+    let conflict_spec = VerifierSpec::ConflictPairCheck {
+        claim_a: "1995".to_owned(),
+        claim_b: "1998".to_owned(),
+        conflict_attr: "founding date".to_owned(),
+        doc_a: "Acme Corp opened in 1995 in Zurich.".to_owned(),
+        doc_b: "Acme Corp opened in 1998 in Zurich.".to_owned(),
+        allow_aliases_a: vec![],
+        allow_aliases_b: vec![],
+    };
+    let conf_garbage = verify_response("totally unrelated garbage", &conflict_spec);
+    assert!(!conf_garbage.format_ok);
+    assert_eq!(conf_garbage.error_kind, LexqErrorKind::ParseFailure);
+
+    let conf_dup = verify_response(
+        "Attribute: founding date\nDoc A: 1995\nDoc A: 2001\nDoc B: 1998",
+        &conflict_spec,
+    );
+    assert!(!conf_dup.format_ok);
+    assert_eq!(conf_dup.error_kind, LexqErrorKind::FormatViolation);
+
+    // 4. BUG A5: Slash disjunction & conflicting Final answer lines
+    let lbl_spec = VerifierSpec::ExactLabel {
+        expected: "Paris".to_owned(),
+        allowed_labels: vec!["Paris".to_owned(), "Lyon".to_owned()],
+        case_sensitive: false,
+    };
+    assert!(!verify_response("Final answer: Paris / Lyon", &lbl_spec).outcome_ok);
+    let dup_ans = verify_response("Final answer: Lyon\nFinal answer: Paris", &lbl_spec);
+    assert!(!dup_ans.outcome_ok);
+    assert!(!dup_ans.format_ok);
+    assert_eq!(dup_ans.error_kind, LexqErrorKind::FormatViolation);
+
+    // 5. BUG A4: Trace-level & subfamily PRM keyword-spam exploit guards
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Eliminate: prune pairs from clues.",
+                "State: confirmed 2 verified attributes."
+            ],
+            Some(&kv_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    let qty_spec = VerifierSpec::ExactQty {
+        expected_num: 5000,
+        expected_den: 1,
+        unit: "m".to_owned(),
+        rel_tol_num: 0,
+        rel_tol_den: 1,
+        abs_tol_num: 0,
+        abs_tol_den: 1,
+        allow_equivalent_units: true,
+    };
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Unit: normalize values to si base.",
+                "Unit: compute the exact difference."
+            ],
+            Some(&qty_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    let int_spec = VerifierSpec::ExactIntOrYear {
+        expected: 1969,
+        allow_year_suffix: true,
+        min_val: None,
+        max_val: None,
+    };
+    assert_eq!(
+        score_lexq_steps(
+            &["Date delta: anchor 1 and 2.", "Date delta: total span 3."],
+            Some(&int_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Check: carefully read the passage now.",
+                "Check: verify facts in passage now."
+            ],
+            Some(&nli_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    let trap_spec = VerifierSpec::ExactLabel {
+        expected: "Contradiction".to_owned(),
+        allowed_labels: vec!["Contradiction".to_owned(), "Cannot be determined".to_owned()],
+        case_sensitive: false,
+    };
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Rule: verify taxonomy relation subset.",
+                "Rule: align definition semantics now."
+            ],
+            Some(&trap_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    // 6. BUG A6: Sound passing trace with delta == 4 (bridgeability = 0.7) must not need coaching
+    let mut ord_kv_expected = Vec::new();
+    for x in ["A", "B", "C", "D", "E"] {
+        ord_kv_expected.push(x.to_owned());
+    }
+    let ord_spec = VerifierSpec::OrderedList {
+        expected: ord_kv_expected,
+        allow_alias_per_slot: vec![],
+        require_strict_order: true,
+    };
+    let sound_steps = [
+        "Constraint: A precedes B -> Order: A < B.",
+        "State: unique linear order confirmed (A -> B -> C -> D -> E).",
+    ];
+    let coach_pass = diagnose_and_coach("Final answer: A, B, C, D, E", Some(&sound_steps), &ord_spec);
+    assert!(!coach_pass.needs_coaching);
+}
+
+#[test]
+fn test_redteam_audit_b1_b3_b4_b5_b6_guards() {
+    let mut scratch = VerifyScratch::new();
+
+    // BUG B1: 1-step ForbiddenTag / NonEnglishText in verify_with_steps + diagnose_and_coach
+    let lbl_spec = VerifierSpec::ExactLabel {
+        expected: "Alpha".to_owned(),
+        allowed_labels: vec!["Alpha".to_owned(), "Beta".to_owned()],
+        case_sensitive: false,
+    };
+    let vr_tag = verify_with_steps(
+        b"Final answer: Alpha",
+        Some(&["<think>cheat</think>"]),
+        &lbl_spec,
+        &mut scratch,
+    );
+    assert!(!vr_tag.format_ok);
+    assert!(!vr_tag.outcome_ok);
+    assert_eq!(vr_tag.error_kind, LexqErrorKind::ForbiddenTag);
+    assert_eq!(vr_tag.first_error_step, Some(0));
+
+    let vr_non_en = verify_with_steps(
+        b"Final answer: Alpha",
+        Some(&["Check: step \u{1F600}"]),
+        &lbl_spec,
+        &mut scratch,
+    );
+    assert!(!vr_non_en.format_ok);
+    assert!(!vr_non_en.outcome_ok);
+    assert_eq!(vr_non_en.error_kind, LexqErrorKind::NonEnglishText);
+    assert_eq!(vr_non_en.first_error_step, Some(0));
+
+    let coach_tag = diagnose_and_coach(
+        "Final answer: Alpha",
+        Some(&["<think>cheat</think>"]),
+        &lbl_spec,
+    );
+    assert!(coach_tag.needs_coaching);
+    assert_eq!(coach_tag.error_kind, LexqErrorKind::ForbiddenTag);
+    assert_eq!(coach_tag.first_error_step, Some(0));
+
+    // BUG B3: ConstraintBundle word-boundary matching & strict sorted list (no duplicates)
+    let cb_prose = VerifierSpec::ConstraintBundle {
+        min_words: None,
+        max_words: None,
+        exact_sentences: None,
+        min_sentences: None,
+        max_sentences: None,
+        exact_items: None,
+        must_include: vec!["cat".to_owned()],
+        must_exclude: vec!["art".to_owned()],
+        require_acrostic: None,
+        require_sorted: false,
+        ending_punct: None,
+    };
+    assert!(verify_response("The cat sits in peace.", &cb_prose).outcome_ok);
+    assert!(verify_response("The earth cat starts calmly.", &cb_prose).outcome_ok);
+    assert!(!verify_response("A caterpillar crawls outside.", &cb_prose).outcome_ok);
+    assert!(!verify_response("The cat painted art today.", &cb_prose).outcome_ok);
+
+    let cb_sorted = VerifierSpec::ConstraintBundle {
+        min_words: None,
+        max_words: None,
+        exact_sentences: None,
+        min_sentences: None,
+        max_sentences: None,
+        exact_items: Some(3),
+        must_include: vec![],
+        must_exclude: vec![],
+        require_acrostic: None,
+        require_sorted: true,
+        ending_punct: None,
+    };
+    assert!(verify_response("1. Apple\n2. Banana\n3. Cherry", &cb_sorted).outcome_ok);
+    assert!(!verify_response("1. Apple\n2. Apple\n3. Banana", &cb_sorted).outcome_ok);
+
+    // BUG B4: NliWithSpan empty gold_spans rejects 1-char punctuation/letter spans
+    let nli_empty_gold = VerifierSpec::NliWithSpan {
+        label: NliLabel::Supported,
+        passage: "Mount Kilimanjaro rises in Tanzania.".to_owned(),
+        gold_spans: vec![],
+        max_span_chars: 120,
+        max_passage_ratio: 0.9,
+        forbidden_leak_terms: vec![],
+    };
+    let vr_dot = verify_response("Verdict: Supported\nSpan: \".\"", &nli_empty_gold);
+    assert!(!vr_dot.outcome_ok);
+    assert_eq!(vr_dot.error_kind, LexqErrorKind::SpanNotGrounded);
+
+    let vr_one = verify_response("Verdict: Supported\nSpan: \"a\"", &nli_empty_gold);
+    assert!(!vr_one.outcome_ok);
+    assert_eq!(vr_one.error_kind, LexqErrorKind::SpanNotGrounded);
+
+    let vr_real = verify_response(
+        "Verdict: Supported\nSpan: \"rises in Tanzania\"",
+        &nli_empty_gold,
+    );
+    assert!(vr_real.outcome_ok);
+
+    // BUG B5: Non-adjacent oscillating steps (A -> B -> A -> B) flagged as NoProgress
+    let osc_steps = [
+        "Check: verify passage facts about Mount Kilimanjaro.",
+        "Span: \"Mount Kilimanjaro rises in Tanzania\"",
+        "Check: verify passage facts about Mount Kilimanjaro.",
+        "Span: \"Mount Kilimanjaro rises in Tanzania\"",
+    ];
+    let prm_osc = score_lexq_steps(&osc_steps, Some(&nli_empty_gold));
+    assert_eq!(prm_osc.steps[1].error_kind, LexqErrorKind::NoProgress);
+    assert_eq!(prm_osc.steps[2].error_kind, LexqErrorKind::NoProgress);
+    assert!(prm_osc.overall_score < 0.5);
+
+    // BUG B6: Remaining trace-grounding bypasses (KeyValueMap '=', ExactEntityAlias, StrictJsonSchema)
+    let mut kv = BTreeMap::new();
+    kv.insert("Alice".to_owned(), "compass".to_owned());
+    let kv_spec = VerifierSpec::KeyValueMap {
+        expected: kv,
+        aliases: BTreeMap::new(),
+        require_all_keys: true,
+    };
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Eliminate: prune invalid pairs from clues.",
+                "State: confirmed verified attribute =",
+            ],
+            Some(&kv_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    let ent_spec = VerifierSpec::ExactEntityAlias {
+        canonical: "Vienna".to_owned(),
+        aliases: vec!["Wien".to_owned()],
+        case_sensitive: false,
+    };
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Bridge: item one is alpha.",
+                "Bridge: item two is beta.",
+            ],
+            Some(&ent_spec),
+        )
+        .overall_score,
+        0.0
+    );
+
+    let json_spec = VerifierSpec::StrictJsonSchema {
+        required_keys: vec![JsonFieldSpec {
+            name: "city".to_owned(),
+            ty: JsonFieldType::Str,
+            min: None,
+            max: None,
+            enum_vals: None,
+        }],
+        allow_extra_keys: false,
+        exact_values: None,
+    };
+    assert_eq!(
+        score_lexq_steps(
+            &[
+                "Rule: emit valid json object.",
+                "State: strict json schema ready.",
+            ],
+            Some(&json_spec),
+        )
+        .overall_score,
+        0.0
+    );
 }
