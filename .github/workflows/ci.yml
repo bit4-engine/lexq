@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo test (--workspace)
+        run: cargo test --workspace
+
+      - name: Build release C-ABI and CLI
+        run: cargo build --release -p lexq-py -p lexq-cli
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python C-ABI & Tutor smoke test
+        run: |
+          PYTHONPATH=crates/py/python python3 - <<'PY'
+          import lexq
+          from lexq.tutor import MasteryExamSession, TutorRewardConfig
+
+          samples = lexq.generate_samples(
+              count=12, domain="logic", curriculum="easy", tiers=[1, 2], mode="rlvr"
+          )
+          assert len(samples) == 12
+          for s in samples:
+              rw = lexq.compute_grpo_reward(s["response"], s["verifier_spec"], s["steps"])
+              assert rw["outcome_ok"] is True and rw["reward"] >= 0.95, rw
+
+          sess = MasteryExamSession(samples[0], seed=2026)
+          t1 = sess.submit_initial("WRONG_ANSWER")
+          assert t1.status == "NEEDS_TUTOR"
+          assert t1.coach_hint["answer_leaked"] is False
+          t2 = sess.submit_tutor_retry(samples[0]["response"], samples[0]["steps"])
+          assert len(t2.drill_questions) == 6
+          for idx, q in enumerate(t2.drill_questions):
+              sess.submit_drill_answer(idx, q["response"], q["steps"])
+          assert sess.status == "PASSED_MASTERY"
+          assert abs(sess.episode_reward - 0.80) < 1e-9
+          assert TutorRewardConfig(drill_count=10).per_drill_fail() == -0.07
+          print("CI PYTHON SMOKE OK")
+          PY
+
+      - name: CLI eval-set and eval-score self-check
+        run: |
+          ./target/release/lexq-cli eval-set --domain logic --per-family 5 --out /tmp/eval.jsonl
+          python3 -c '
+          import json
+          with open("/tmp/eval.jsonl") as f, open("/tmp/preds.jsonl", "w") as out:
+              for line in f:
+                  r = json.loads(line)
+                  out.write(json.dumps({"id": r["id"], "response": r["gold_response"], "steps": r["gold_steps"]}) + "\n")
+          '
+          ./target/release/lexq-cli eval-score --eval-set /tmp/eval.jsonl --preds /tmp/preds.jsonl | tee /tmp/score.json
+          python3 -c '
+          import json
+          rep = json.load(open("/tmp/score.json"))
+          assert rep["pass_rate"] == 1.0 and rep["mean_grpo_reward"] >= 0.99, rep
+          '
+
+  wasm-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve wasm-bindgen version
+        run: |
+          WASM_BINDGEN_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          echo "WASM_BINDGEN_VER=$WASM_BINDGEN_VER" >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ env.WASM_BINDGEN_VER }}
+
+      - name: Build lexq-wasm
+        run: |
+          cargo build -p lexq-wasm --target wasm32-unknown-unknown --profile wasm-release
+          wasm-bindgen target/wasm32-unknown-unknown/wasm-release/lexq_wasm.wasm \
+            --target web \
+            --out-dir web/src/wasm \
+            --remove-name-section \
+            --remove-producers-section
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Astro static site
+        working-directory: web
+        run: |
+          npm ci
+          npm run build

@@ -25,6 +25,7 @@ fn format_final_ordered(
     answer_style: AnswerStyle,
     items: &[&str],
     skin: &DomainSkin,
+    arrow_format: bool,
     rng: &mut SplitMix64,
 ) -> (String, String) {
     let joined = items.join(", ");
@@ -37,7 +38,14 @@ fn format_final_ordered(
             };
             (lead, joined)
         }
-        AnswerStyle::Labeled => (format!("Final answer: {joined}"), joined),
+        AnswerStyle::Labeled => {
+            if arrow_format {
+                let arrow = items.join(" -> ");
+                (format!("Final answer: {arrow}"), joined)
+            } else {
+                (format!("Final answer: {joined}"), joined)
+            }
+        }
         AnswerStyle::StrictStructured => {
             let mut arr = String::from("[");
             for (i, item) in items.iter().enumerate() {
@@ -111,14 +119,41 @@ pub fn gen_transitive_order(
     rng.shuffle(&mut presented_clues);
 
     let mut prompt = String::with_capacity(384);
-    let _ = write!(
-        prompt,
-        "Context ({}): {} {} ({}) are ordered sequentially from position 1 to {n}.\nClues:\n",
-        skin.id,
-        n,
-        skin.entity_plural,
-        entities.join(", ")
-    );
+    let open_tmpl = match rng.gen_range_usize(5) {
+        0 => format!(
+            "Context ({}): {} {} ({}) are ordered sequentially from position 1 to {n}.\nClues:\n",
+            skin.id,
+            n,
+            skin.entity_plural,
+            entities.join(", ")
+        ),
+        1 => format!(
+            "Dispatch Sequence ({}): Rank the {n} {} ({}) strictly from earliest (1) to latest ({n}).\nConstraints:\n",
+            skin.id,
+            skin.entity_plural,
+            entities.join(", ")
+        ),
+        2 => format!(
+            "Chronology Audit ({}): Determine the unique 1..{n} ordering among {n} {} ({}).\nGiven:\n",
+            skin.id,
+            skin.entity_plural,
+            entities.join(", ")
+        ),
+        3 => format!(
+            "Timeline Reconstruction ({}): {n} {} [{}] were logged one at a time without ties.\nEvidence:\n",
+            skin.id,
+            skin.entity_plural,
+            entities.join(", ")
+        ),
+        _ => format!(
+            "Operational Briefing ({}): Order {} {} ({}) from position 1 through {n}.\nConditions:\n",
+            skin.id,
+            n,
+            skin.entity_plural,
+            entities.join(", ")
+        ),
+    };
+    prompt.push_str(&open_tmpl);
     for (i, clue) in presented_clues.iter().enumerate() {
         let line = match *clue {
             OrderClue::Before(a, b) => {
@@ -129,16 +164,31 @@ pub fn gen_transitive_order(
                 }
             }
             OrderClue::ImmediatelyBefore(a, b) => {
-                format!(
-                    "- {} was {} immediately before {}.",
-                    entities[a], skin.order_verb, entities[b]
-                )
+                if rng.gen_bool() {
+                    format!(
+                        "- {} was {} immediately before {}.",
+                        entities[a], skin.order_verb, entities[b]
+                    )
+                } else {
+                    format!(
+                        "- {} followed directly after {} with zero items in between.",
+                        entities[b], entities[a]
+                    )
+                }
             }
             OrderClue::AtPos(e, p) => {
-                format!("- {} was at position {}.", entities[e], p + 1)
+                if rng.gen_bool() {
+                    format!("- {} was at position {}.", entities[e], p + 1)
+                } else {
+                    format!("- {} occupied slot #{} in the sequence.", entities[e], p + 1)
+                }
             }
             OrderClue::NotAtPos(e, p) => {
-                format!("- {} was not at position {}.", entities[e], p + 1)
+                if rng.gen_bool() {
+                    format!("- {} was not at position {}.", entities[e], p + 1)
+                } else {
+                    format!("- {} did not occupy slot #{}.", entities[e], p + 1)
+                }
             }
         };
         let _ = writeln!(prompt, "{}. {}", i + 1, &line[2..]);
@@ -156,10 +206,13 @@ pub fn gen_transitive_order(
         distractor_note = format!("Constraint: ignore non-ordering {} note on {e0}.", skin.role_noun);
     }
 
+    let use_arrow = answer_style == AnswerStyle::Labeled && rng.gen_bool();
     let ordered_names: Vec<&str> = perm.iter().map(|&e| entities[e]).collect();
     if mode == GenMode::Rlvr {
         if answer_style == AnswerStyle::StrictStructured {
             prompt.push_str("Determine the unique order from first to last. End with a final line: Final answer: [\"<first>\", ...]");
+        } else if use_arrow {
+            prompt.push_str("Determine the unique order from first to last. End with a final line: Final answer: <first -> second -> ...>");
         } else {
             prompt.push_str("Determine the unique order from first to last. End with a final line: Final answer: <comma-separated names>");
         }
@@ -187,7 +240,7 @@ pub fn gen_transitive_order(
         ordered_names.join(" -> ")
     ));
 
-    let (tail, final_ans) = format_final_ordered(answer_style, &ordered_names, skin, rng);
+    let (tail, final_ans) = format_final_ordered(answer_style, &ordered_names, skin, use_arrow, rng);
     let mut response = steps.join("\n");
     response.push('\n');
     response.push_str(&tail);
@@ -249,7 +302,14 @@ pub fn gen_entity_state(
     // Each entity initially holds one distinct object
     let mut held: Vec<&str> = objects.clone();
     let mut prompt = String::with_capacity(512);
-    let _ = writeln!(prompt, "State Tracking ({}): Initial {} assignments:", skin.id, skin.item_noun);
+    let header_line = match rng.gen_range_usize(5) {
+        0 => format!("State Tracking ({}): Initial {} assignments:", skin.id, skin.item_noun),
+        1 => format!("Inventory Log ({}): Starting {} held by each {}:", skin.id, skin.item_noun, skin.entity_noun),
+        2 => format!("Shift Ledger ({}): Baseline {} allocations:", skin.id, skin.item_noun),
+        3 => format!("Handover Trace ({}): Initial {} distribution:", skin.id, skin.item_noun),
+        _ => format!("Asset Audit ({}): Track {} ownership across all transfers:", skin.id, skin.item_noun),
+    };
+    let _ = writeln!(prompt, "{header_line}");
     for (i, (&e, &o)) in entities.iter().zip(held.iter()).enumerate() {
         let _ = writeln!(prompt, "- {e} holds {o}");
         let _ = i;
@@ -359,6 +419,7 @@ pub fn gen_entity_state(
     }
 
     let summary_kv: Vec<String> = expected_map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let summary_colon: Vec<String> = expected_map.iter().map(|(k, v)| format!("{k}: {v}")).collect();
     steps.push(format!("State: final assignments {}", summary_kv.join(", ")));
 
     let mut json_obj = String::from("{");
@@ -372,9 +433,12 @@ pub fn gen_entity_state(
     }
     json_obj.push('}');
 
+    let use_colon_kv = answer_style == AnswerStyle::Labeled && rng.gen_bool();
     if mode == GenMode::Rlvr {
         if answer_style == AnswerStyle::StrictStructured {
             prompt.push_str("Report the final item held by each entity. Output a final JSON object mapping each entity to its item.");
+        } else if use_colon_kv {
+            prompt.push_str("Report the final item held by each entity. End with a final line: Final answer: <Entity1: item1; Entity2: item2; ...>");
         } else {
             prompt.push_str("Report the final item held by each entity. End with a final line: Final answer: <Entity1=item1, Entity2=item2, ...>");
         }
@@ -391,10 +455,19 @@ pub fn gen_entity_state(
             ),
             summary_kv.join(", "),
         ),
-        AnswerStyle::Labeled => (
-            format!("Final answer: {}", summary_kv.join(", ")),
-            summary_kv.join(", "),
-        ),
+        AnswerStyle::Labeled => {
+            if use_colon_kv {
+                (
+                    format!("Final answer: {}", summary_colon.join("; ")),
+                    summary_kv.join(", "),
+                )
+            } else {
+                (
+                    format!("Final answer: {}", summary_kv.join(", ")),
+                    summary_kv.join(", "),
+                )
+            }
+        }
         AnswerStyle::StrictStructured => (format!("Final answer: {json_obj}"), json_obj.clone()),
     };
 
@@ -516,17 +589,29 @@ pub fn gen_schedule_grid(
     }
 
     let mut prompt = String::with_capacity(512);
-    let _ = writeln!(
-        prompt,
-        "Schedule Grid ({}): Assign each {} ({}) to a unique {} ({}, in the listed order) and {} ({}).",
-        skin.id,
-        skin.entity_noun,
-        entities.join(", "),
-        skin.slot_noun,
-        slots.join(", "),
-        skin.role_noun,
-        roles.join(", ")
-    );
+    let grid_open = match rng.gen_range_usize(5) {
+        0 => format!(
+            "Schedule Grid ({}): Assign each {} ({}) to a unique {} ({}, in the listed order) and {} ({}).",
+            skin.id, skin.entity_noun, entities.join(", "), skin.slot_noun, slots.join(", "), skin.role_noun, roles.join(", ")
+        ),
+        1 => format!(
+            "Allocation Matrix ({}): Pair each {} [{}] with exactly one {} [{}, ordered] and one {} [{}].",
+            skin.id, skin.entity_noun, entities.join(", "), skin.slot_noun, slots.join(", "), skin.role_noun, roles.join(", ")
+        ),
+        2 => format!(
+            "Dispatch Roster ({}): Match {n} {} ({}) one-to-one with {} ({}, ordered) and {} ({}).",
+            skin.id, skin.entity_plural, entities.join(", "), skin.slot_noun, slots.join(", "), skin.role_noun, roles.join(", ")
+        ),
+        3 => format!(
+            "Assignment Puzzle ({}): Determine the unique mapping from {} ({}) to {} ({}, listed earliest-to-latest) and {} ({}).",
+            skin.id, skin.entity_plural, entities.join(", "), skin.slot_noun, slots.join(", "), skin.role_noun, roles.join(", ")
+        ),
+        _ => format!(
+            "2D Constraint Grid ({}): Resolve the distinct {} ({}) for every {} ({}) and {} ({}).",
+            skin.id, skin.slot_noun, slots.join(", "), skin.entity_noun, entities.join(", "), skin.role_noun, roles.join(", ")
+        ),
+    };
+    let _ = writeln!(prompt, "{grid_open}");
     prompt.push_str("Clues:\n");
     for (idx, clue) in clues.iter().enumerate() {
         let txt = match *clue {
@@ -730,14 +815,29 @@ pub fn gen_unsolvable_trap(
 
     rng.shuffle(&mut clues);
     let mut prompt = String::with_capacity(384);
-    let _ = writeln!(
-        prompt,
-        "Consistency Check ({}): {} {} ({}) are evaluated for a strict 1..{n} sequence.\nClues:",
-        skin.id,
-        n,
-        skin.entity_plural,
-        entities.join(", ")
-    );
+    let trap_open = match rng.gen_range_usize(5) {
+        0 => format!(
+            "Consistency Check ({}): {} {} ({}) are evaluated for a strict 1..{n} sequence.\nClues:",
+            skin.id, n, skin.entity_plural, entities.join(", ")
+        ),
+        1 => format!(
+            "Feasibility Audit ({}): Inspect whether {n} {} ({}) permit a unique 1..{n} ordering.\nRules:",
+            skin.id, skin.entity_plural, entities.join(", ")
+        ),
+        2 => format!(
+            "Satisfiability Review ({}): Verify the proposed 1..{n} sequence over {} ({}).\nConditions:",
+            skin.id, skin.entity_plural, entities.join(", ")
+        ),
+        3 => format!(
+            "Schedule Validation ({}): Check if {n} {} ({}) admit zero solutions or multiple valid sequences.\nGiven:",
+            skin.id, skin.entity_plural, entities.join(", ")
+        ),
+        _ => format!(
+            "Sequence Sanity Check ({}): Test the ordering constraints across {n} {} [{}].\nClues:",
+            skin.id, skin.entity_plural, entities.join(", ")
+        ),
+    };
+    let _ = writeln!(prompt, "{trap_open}");
     for (i, clue) in clues.iter().enumerate() {
         let s = match *clue {
             OrderClue::Before(a, b) => format!("{} {} {}.", entities[a], skin.before_phrase, entities[b]),

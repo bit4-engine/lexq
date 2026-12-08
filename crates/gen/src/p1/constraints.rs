@@ -90,6 +90,32 @@ const LEXICAL_ITEMS: &[(&str, &str)] = &[
     ("Zebra", "Zebra finch hops lightly"),
     ("Zenith", "Zenith star shines overhead"),
     ("Zircon", "Zircon gem sparkles blue"),
+    ("Alder", "Alder creek flows swiftly downhill"),
+    ("Basalt", "Basalt column stands beside trail"),
+    ("Clover", "Clover field blooms every spring"),
+    ("Derrick", "Derrick crane lifts timber beams"),
+    ("Ember", "Ember hearth warms cold cabin"),
+    ("Fennel", "Fennel seed scents warm bread"),
+    ("Gale", "Gale sweeps across outer harbor"),
+    ("Helix", "Helix staircase climbs brick tower"),
+    ("Iron", "Iron hinge swings heavy gate"),
+    ("Jade", "Jade clasp fastens travel cloak"),
+    ("Kayak", "Kayak glides past rocky headland"),
+    ("Larch", "Larch needle turns bright gold"),
+    ("Maple", "Maple sap fills copper bucket"),
+    ("Nettle", "Nettle leaf borders stone path"),
+    ("Ochre", "Ochre ridge catches sunset glow"),
+    ("Plover", "Plover nests along sandy dune"),
+    ("Quince", "Quince jam fills glass jar"),
+    ("Rowan", "Rowan berry feeds winter birds"),
+    ("Slate", "Slate roof sheds heavy rain"),
+    ("Tarn", "Tarn reflects distant granite peak"),
+    ("Upland", "Upland breeze cools dry meadow"),
+    ("Vireo", "Vireo calls from tall cedar"),
+    ("Wedge", "Wedge holds oak plank steady"),
+    ("Xeric", "Xeric shrub survives desert frost"),
+    ("Yucca", "Yucca bloom towers above sand"),
+    ("Zephyr", "Zephyr ripples calm morning bay"),
 ];
 
 const ACROSTIC_WORDS: &[&str] = &[
@@ -220,9 +246,16 @@ pub fn gen_numbered_list(
         format!("Each item must have {min_w} to {max_w} words.")
     };
     let mut prompt = String::with_capacity(256);
+    let list_intro = match rng.gen_range_usize(5) {
+        0 => format!("Output an exact numbered list of {n_items} items (`1.` through `{n_items}.`) with no intro or outro text."),
+        1 => format!("Produce strictly {n_items} numbered lines (`1.` to `{n_items}.`) with zero preamble or trailing commentary."),
+        2 => format!("Format a clean {n_items}-entry numbered inventory (`1.`..`{n_items}.`) and emit nothing outside the list."),
+        3 => format!("Write exactly {n_items} items numbered `1.` through `{n_items}.`; omit any explanation before or after."),
+        _ => format!("Return a bare {n_items}-line numbered checklist (`1.` through `{n_items}.`) obeying every constraint below."),
+    };
     let _ = write!(
         prompt,
-        "Output an exact numbered list of {n_items} items (`1.` through `{n_items}.`) with no intro or outro text.\nRules:\n- {word_rule}\n- Include the word \"{inc_candidate}\" in at least one item.\n- Do NOT use the word \"{banned_word}\"."
+        "{list_intro}\nRules:\n- {word_rule}\n- Include the word \"{inc_candidate}\" in at least one item.\n- Do NOT use the word \"{banned_word}\"."
     );
     if require_sorted {
         prompt.push_str("\n- Items must be in alphabetical order.");
@@ -288,23 +321,32 @@ pub fn gen_strict_json(
     let code_a = (rng.gen_range_u64(40) + 10) as i64;
     let code_b = (rng.gen_range_u64(40) + 51) as i64;
 
+    let (k_flag, k_name, k_num, k_tag, k_arr_s, k_arr_i) = match rng.gen_range_usize(6) {
+        0 => ("active", "entity", "priority", "role", "items", "codes"),
+        1 => ("enabled", "unit", "level", "zone", "sensors", "ports"),
+        2 => ("cleared", "subject", "rank", "sector", "assets", "pins"),
+        3 => ("verified", "label", "score", "group", "tags", "ids"),
+        4 => ("ready", "asset", "tier", "track", "tools", "slots"),
+        _ => ("valid", "node", "grade", "class", "keys", "nums"),
+    };
+
     let mut required_keys = vec![
         JsonFieldSpec {
-            name: "active".to_owned(),
+            name: k_flag.to_owned(),
             ty: JsonFieldType::Bool,
             min: None,
             max: None,
             enum_vals: None,
         },
         JsonFieldSpec {
-            name: "entity".to_owned(),
+            name: k_name.to_owned(),
             ty: JsonFieldType::Str,
             min: None,
             max: None,
             enum_vals: None,
         },
         JsonFieldSpec {
-            name: "priority".to_owned(),
+            name: k_num.to_owned(),
             ty: JsonFieldType::Int,
             min: Some(1),
             max: Some(10),
@@ -313,43 +355,43 @@ pub fn gen_strict_json(
     ];
 
     let mut exact_map = BTreeMap::new();
-    exact_map.insert("active".to_owned(), JsonExpectedVal::Bool(active));
-    exact_map.insert("entity".to_owned(), JsonExpectedVal::Str(entity.to_owned()));
-    exact_map.insert("priority".to_owned(), JsonExpectedVal::Int(priority));
+    exact_map.insert(k_flag.to_owned(), JsonExpectedVal::Bool(active));
+    exact_map.insert(k_name.to_owned(), JsonExpectedVal::Str(entity.to_owned()));
+    exact_map.insert(k_num.to_owned(), JsonExpectedVal::Int(priority));
 
     if tier >= DifficultyTier::Tier2 {
         required_keys.push(JsonFieldSpec {
-            name: "role".to_owned(),
+            name: k_tag.to_owned(),
             ty: JsonFieldType::Str,
             min: None,
             max: None,
             enum_vals: Some(vec![role.to_owned(), slot.to_owned()]),
         });
-        exact_map.insert("role".to_owned(), JsonExpectedVal::Str(role.to_owned()));
+        exact_map.insert(k_tag.to_owned(), JsonExpectedVal::Str(role.to_owned()));
     }
     if tier >= DifficultyTier::Tier3 {
         required_keys.push(JsonFieldSpec {
-            name: "items".to_owned(),
+            name: k_arr_s.to_owned(),
             ty: JsonFieldType::ArrayStr,
             min: Some(2),
             max: Some(2),
             enum_vals: None,
         });
         exact_map.insert(
-            "items".to_owned(),
+            k_arr_s.to_owned(),
             JsonExpectedVal::ArrayStr(vec![obj1.to_owned(), obj2.to_owned()]),
         );
     }
     if tier >= DifficultyTier::Tier4 {
         required_keys.push(JsonFieldSpec {
-            name: "codes".to_owned(),
+            name: k_arr_i.to_owned(),
             ty: JsonFieldType::ArrayInt,
             min: Some(2),
             max: Some(2),
             enum_vals: None,
         });
         exact_map.insert(
-            "codes".to_owned(),
+            k_arr_i.to_owned(),
             JsonExpectedVal::ArrayInt(vec![code_a, code_b]),
         );
     }
@@ -395,18 +437,37 @@ pub fn gen_strict_json(
     }
     json_out.push('}');
 
-    let mut prompt = format!(
-        "Generate a strict JSON object (no markdown fences, no extra text) for {} record `{entity}` with active={active}, priority={priority} (range 1..10)",
-        skin.id
-    );
+    let json_lead = match rng.gen_range_usize(5) {
+        0 => format!(
+            "Generate a strict JSON object (no markdown fences, no extra text) for {} `{entity}` with {k_flag}={active}, {k_num}={priority} (range 1..10)",
+            skin.id
+        ),
+        1 => format!(
+            "Emit a bare JSON payload (no code blocks, no prose) representing {} record `{entity}`: {k_flag}={active}, {k_num}={priority} (1..10)",
+            skin.id
+        ),
+        2 => format!(
+            "Serialize a compact telemetry JSON object (only raw `{{...}}`) for {} `{entity}` where {k_flag}={active}, {k_num}={priority} (1..10)",
+            skin.id
+        ),
+        3 => format!(
+            "Produce a machine-readable JSON config for {} `{entity}` with {k_flag}={active}, {k_num}={priority} (1..10)",
+            skin.id
+        ),
+        _ => format!(
+            "Output a single schema-locked JSON record (zero markdown backticks) for {} `{entity}` with {k_flag}={active}, {k_num}={priority} (1..10)",
+            skin.id
+        ),
+    };
+    let mut prompt = json_lead;
     if tier >= DifficultyTier::Tier2 {
-        let _ = write!(prompt, ", role=\"{role}\"");
+        let _ = write!(prompt, ", {k_tag}=\"{role}\"");
     }
     if tier >= DifficultyTier::Tier3 {
-        let _ = write!(prompt, ", items=[\"{obj1}\", \"{obj2}\"]");
+        let _ = write!(prompt, ", {k_arr_s}=[\"{obj1}\", \"{obj2}\"]");
     }
     if tier >= DifficultyTier::Tier4 {
-        let _ = write!(prompt, ", codes=[{code_a}, {code_b}]");
+        let _ = write!(prompt, ", {k_arr_i}=[{code_a}, {code_b}]");
     }
     prompt.push_str(". Keys must be sorted alphabetically with no extra keys.");
 
@@ -569,16 +630,33 @@ pub fn gen_multi_rule(
         '.'
     };
 
-    let s1 = format!("The {adj1} {} {ent1} {verb1} the {obj} {tp1}.", skin.entity_noun);
-    let s2 = format!(
-        "Station {slot} assigns {role} crew to support {ent2} {tp2}."
-    );
-    let s3 = format!(
-        "Every {adj2} team {verb2} the {role} log before inspection closes."
-    );
-    let s4 = format!(
-        "Final records confirm {ent1} and {ent2} remain fully synchronized."
-    );
+    let para_variant = rng.gen_range_usize(4);
+    let [s1, s2, s3, s4] = match para_variant {
+        0 => [
+            format!("The {adj1} {} {ent1} {verb1} the {obj} {tp1}.", skin.entity_noun),
+            format!("Station {slot} assigns {role} crew to support {ent2} {tp2}."),
+            format!("Every {adj2} team {verb2} the {role} log before inspection closes."),
+            format!("Final records confirm {ent1} and {ent2} remain fully synchronized."),
+        ],
+        1 => [
+            format!("Operations at {slot} cleared {} {ent1} after testing the {obj}.", skin.entity_noun),
+            format!("Meanwhile {ent2} {verb1} the {adj1} {role} checklist {tp1}."),
+            format!("Supervisors report that {slot} stays steady under {adj2} load."),
+            format!("The log confirms both {ent1} and {ent2} passed audit {tp2}."),
+        ],
+        2 => [
+            format!("During shift handover, {ent1} transfers the {obj} through {slot} {tp1}."),
+            format!("Each {adj1} technician {verb2} the {role} sensor beside {ent2}."),
+            format!("No faults appear while the {adj2} unit holds pressure {tp2}."),
+            format!("Dispatch closes {slot} once {ent1} signs off."),
+        ],
+        _ => [
+            format!("Field archive entries show {} {ent1} arriving at {slot} {tp1}.", skin.entity_noun),
+            format!("Inspectors paired {role} equipment with {adj1} {ent2} {tp2}."),
+            format!("Routine calibration {verb1} the {obj} along a {adj2} corridor."),
+            format!("Updated ledgers list {ent1} alongside {slot} without error."),
+        ],
+    };
 
     let all_sents = [s1, s2, s3, s4];
     let mut text = String::with_capacity(256);
@@ -610,8 +688,15 @@ pub fn gen_multi_rule(
     let must_include = vec![ent1.to_owned(), slot.to_owned()];
     let must_exclude = vec![banned.to_owned()];
 
+    let header = match rng.gen_range_usize(5) {
+        0 => "Write a clean English paragraph satisfying ALL rules:",
+        1 => "Draft a concise operational note obeying every constraint below:",
+        2 => "Compose a compliant prose brief matching all specifications:",
+        3 => "Author a plain-text editorial summary satisfying all rules:",
+        _ => "Produce a structured multi-sentence summary meeting every rule:",
+    };
     let mut prompt = format!(
-        "Write a clean English paragraph satisfying ALL rules:\n- Exact sentence count: {target_sents}\n- Word count between {min_w} and {max_w} words\n- Must include: {}\n- Must NOT include: \"{}\"\n- Must end with `{end_char}`",
+        "{header}\n- Exact sentence count: {target_sents}\n- Word count between {min_w} and {max_w} words\n- Must include: {}\n- Must NOT include: \"{}\"\n- Must end with `{end_char}`",
         must_include.join(", "),
         banned
     );

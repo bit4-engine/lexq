@@ -7,9 +7,80 @@ use lexq_core::{
     TraceStyle, count_sentences_bytes, count_words_bytes, indefinite_article,
     related_country_demonyms,
 };
-use lexq_verify::{NliLabel, VerifierSpec};
+use lexq_verify::{NliLabel, VerifierSpec, write_json_str};
 
 use crate::index::PackGenIndex;
+
+fn pick_passage_label(rng: &mut SplitMix64) -> &'static str {
+    match rng.gen_range_usize(5) {
+        0 => "Passage",
+        1 => "Context",
+        2 => "Excerpt",
+        3 => "Document",
+        _ => "Source Text",
+    }
+}
+
+fn format_nli_pair(
+    fmt_kind: usize,
+    verdict: &str,
+    span_val: &str,
+    quote_span: bool,
+) -> String {
+    match fmt_kind {
+        1 => {
+            if quote_span {
+                format!("{verdict} | Span: \"{span_val}\"")
+            } else {
+                format!("{verdict} | Span: {span_val}")
+            }
+        }
+        2 => {
+            let mut obj = String::from("{\"verdict\":");
+            write_json_str(&mut obj, verdict);
+            obj.push_str(",\"span\":");
+            write_json_str(&mut obj, span_val);
+            obj.push('}');
+            obj
+        }
+        _ => {
+            if quote_span {
+                format!("Verdict: {verdict}\nSpan: \"{span_val}\"")
+            } else {
+                format!("Verdict: {verdict}\nSpan: {span_val}")
+            }
+        }
+    }
+}
+
+fn nli_rlvr_suffix(fmt_kind: usize) -> &'static str {
+    match fmt_kind {
+        1 => "\nEnd with a single line: <Supported|Refuted|Not Mentioned> | Span: \"<minimal verbatim span or NONE>\"",
+        2 => "\nEnd with a raw JSON object: {\"verdict\":\"<Supported|Refuted|Not Mentioned>\",\"span\":\"<minimal verbatim span or NONE>\"}",
+        _ => "\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"",
+    }
+}
+
+fn pick_abstention_variant(rng: &mut SplitMix64) -> (&'static str, &'static str) {
+    match rng.gen_range_usize(4) {
+        0 => (
+            "Not stated in the provided text.",
+            "Check: attribute absent from passage; abstain without guessing.",
+        ),
+        1 => (
+            "Not mentioned in the passage.",
+            "Check: requested detail is omitted from the text; abstain cleanly.",
+        ),
+        2 => (
+            "Cannot be determined from the provided text.",
+            "Check: insufficient evidence in source text; abstain rather than guess.",
+        ),
+        _ => (
+            "Insufficient information in the passage.",
+            "Check: passage lacks this fact; state abstention directly.",
+        ),
+    }
+}
 use crate::p1::choose_answer_style;
 use crate::p3::{format_claim_value, possessive};
 use crate::sample::SyntheticSample;
@@ -532,25 +603,35 @@ fn gen_rag_claim_verify(
                     .map(|m| pack.str_at(m.label))
                     .unwrap_or("attribute");
                 let claim_text = natural_claim_statement(doc_title, c.prop_pid, pl, &val_s);
-                let mut prompt = format!(
-                    "Passage:\n{passage}\n\nClaim: {claim_text}\nClassify the claim as Supported, Refuted, or Not Mentioned based strictly on the passage."
-                );
+                let p_lbl = pick_passage_label(rng);
+                let out_fmt = rng.gen_range_usize(3);
+                let mut prompt = match rng.gen_range_usize(3) {
+                    0 => format!(
+                        "{p_lbl}:\n{passage}\n\nClaim: {claim_text}\nClassify the claim as Supported, Refuted, or Not Mentioned based strictly on the passage."
+                    ),
+                    1 => format!(
+                        "Grounded NLI Audit:\n{p_lbl}:\n{passage}\n\nStatement: {claim_text}\nEvaluate using only the {p_lbl} above: Supported, Refuted, or Not Mentioned."
+                    ),
+                    _ => format!(
+                        "{p_lbl}:\n{passage}\n\nHypothesis: {claim_text}\nDetermine whether the hypothesis is Supported, Refuted, or Not Mentioned."
+                    ),
+                };
                 if mode == GenMode::Rlvr {
-                    prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+                    prompt.push_str(nli_rlvr_suffix(out_fmt));
                 }
                 let pl_nat = natural_prop_phrase(c.prop_pid, pl);
                 let step0 = format!("Check: scan passage for any mention of {} {pl_nat}.", possessive(doc_title));
                 if count_words_bytes(step0.as_bytes()) > 26 || has_any_forbidden_word(&step0, &forbidden) {
                     continue;
                 }
-                let steps = vec![
-                    step0,
-                    "Span: NONE — the passage omits this attribute.".to_owned(),
-                ];
-                let response = format!(
-                    "{}\nVerdict: Not Mentioned\nSpan: NONE",
-                    steps.join("\n")
-                );
+                let step1 = match rng.gen_range_usize(3) {
+                    0 => "Span: NONE — the passage omits this attribute.".to_owned(),
+                    1 => "Span: NONE — no supporting or refuting fact stated.".to_owned(),
+                    _ => "Span: NONE — claim cannot be grounded in the text.".to_owned(),
+                };
+                let steps = vec![step0, step1];
+                let tail = format_nli_pair(out_fmt, "Not Mentioned", "NONE", false);
+                let response = format!("{}\n{tail}", steps.join("\n"));
                 let mut sample = SyntheticSample {
                     id,
                     pillar: Pillar::Rag,
@@ -595,17 +676,25 @@ fn gen_rag_claim_verify(
                     let step0 = format!("Check: passage specifies {orig}, contradicting {repl}{}", end_dot(&repl));
                     let step1 = format!("Span: \"{gold_span}\"");
                     if count_words_bytes(step0.as_bytes()) <= 26 && count_words_bytes(step1.as_bytes()) <= 26 {
-                        let mut prompt = format!(
-                            "Passage:\n{passage}\n\nClaim: {refuted_claim}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
-                        );
+                        let p_lbl = pick_passage_label(rng);
+                        let out_fmt = rng.gen_range_usize(3);
+                        let mut prompt = match rng.gen_range_usize(3) {
+                            0 => format!(
+                                "{p_lbl}:\n{passage}\n\nClaim: {refuted_claim}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
+                            ),
+                            1 => format!(
+                                "Fact-Check Verification:\n{p_lbl}:\n{passage}\n\nClaim: {refuted_claim}\nJudge Supported, Refuted, or Not Mentioned with minimal verbatim evidence."
+                            ),
+                            _ => format!(
+                                "{p_lbl}:\n{passage}\n\nStatement: {refuted_claim}\nCompare strictly against the {p_lbl} and report verdict plus minimal quote."
+                            ),
+                        };
                         if mode == GenMode::Rlvr {
-                            prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+                            prompt.push_str(nli_rlvr_suffix(out_fmt));
                         }
                         let steps = vec![step0, step1];
-                        let response = format!(
-                            "{}\nVerdict: Refuted\nSpan: \"{gold_span}\"",
-                            steps.join("\n")
-                        );
+                        let tail = format_nli_pair(out_fmt, "Refuted", &gold_span, true);
+                        let response = format!("{}\n{tail}", steps.join("\n"));
                         let mut sample = SyntheticSample {
                             id,
                             pillar: Pillar::Rag,
@@ -637,20 +726,28 @@ fn gen_rag_claim_verify(
                 }
 
         // Default Supported claim grounded directly on gold_span
-        let mut prompt = format!(
-            "Passage:\n{passage}\n\nClaim: {sent}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
-        );
+        let p_lbl = pick_passage_label(rng);
+        let out_fmt = rng.gen_range_usize(3);
+        let mut prompt = match rng.gen_range_usize(3) {
+            0 => format!(
+                "{p_lbl}:\n{passage}\n\nClaim: {sent}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
+            ),
+            1 => format!(
+                "Evidence Grounding:\n{p_lbl}:\n{passage}\n\nStatement: {sent}\nDetermine Supported, Refuted, or Not Mentioned and cite the shortest exact span."
+            ),
+            _ => format!(
+                "{p_lbl}:\n{passage}\n\nHypothesis: {sent}\nVerify using only the text above and quote the minimal verbatim evidence span."
+            ),
+        };
         if mode == GenMode::Rlvr {
-            prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+            prompt.push_str(nli_rlvr_suffix(out_fmt));
         }
         let steps = vec![
             "Check: locate direct supporting statement in passage.".to_owned(),
             format!("Span: \"{gold_span}\""),
         ];
-        let response = format!(
-            "{}\nVerdict: Supported\nSpan: \"{gold_span}\"",
-            steps.join("\n")
-        );
+        let tail = format_nli_pair(out_fmt, "Supported", &gold_span, true);
+        let response = format!("{}\n{tail}", steps.join("\n"));
         let mut sample = SyntheticSample {
             id,
             pillar: Pillar::Rag,
@@ -803,9 +900,12 @@ fn gen_rag_extractive_qa_from_wiki_docs(
             if count_words_bytes(step0.as_bytes()) > 26 || count_words_bytes(step1.as_bytes()) > 26 {
                 continue;
             }
-            let mut prompt = format!(
-                "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"
-            );
+            let p_lbl = pick_passage_label(rng);
+            let mut prompt = match rng.gen_range_usize(3) {
+                0 => format!("{p_lbl}:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"),
+                1 => format!("Extractive QA:\n{p_lbl}:\n{passage}\n\nQuery: Using only the text above, {qa_q}"),
+                _ => format!("{p_lbl}:\n{passage}\n\nAnswer cleanly from the {p_lbl}: {qa_q}"),
+            };
             if mode == GenMode::Rlvr {
                 prompt.push_str("\nEnd with a final line: Final answer: <exact answer>");
             }
@@ -887,21 +987,21 @@ fn gen_rag_extractive_qa_from_wiki_docs(
                 continue;
             }
             let title_poss = possessive(title);
+            let (ans, step1) = pick_abstention_variant(rng);
             let step0 = format!("Check: search passage for {title_poss} {attr_phrase}.");
-            let step1 = "Check: attribute absent from passage; abstain without guessing.".to_owned();
             if count_words_bytes(step0.as_bytes()) > 26 {
                 continue;
             }
+            let p_lbl = pick_passage_label(rng);
             let mut prompt = format!(
-                "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, what is {title_poss} {attr_phrase}? If not stated, reply \"Not stated in the provided text.\""
+                "{p_lbl}:\n{passage}\n\nQuestion: Based strictly on the passage, what is {title_poss} {attr_phrase}? If absent, abstain concisely."
             );
             if mode == GenMode::Rlvr {
                 prompt.push_str("\nEnd with a final line: Final answer: <answer or Not stated in the provided text.>");
             }
-            let steps = vec![step0, step1];
-            let ans = "Not stated in the provided text.";
+            let steps = vec![step0, step1.to_owned()];
             let tail = match eff_style {
-                AnswerStyle::Natural => format!("Based on the passage, this is {ans}"),
+                AnswerStyle::Natural => format!("Based on the passage, the conclusion is: {ans}"),
                 _ => format!("Final answer: {ans}"),
             };
             let mut response = steps.join("\n");
@@ -930,6 +1030,8 @@ fn gen_rag_extractive_qa_from_wiki_docs(
                     abstention_phrases: vec![
                         "not stated in the provided text".to_owned(),
                         "not mentioned".to_owned(),
+                        "cannot be determined".to_owned(),
+                        "insufficient information".to_owned(),
                         "not stated".to_owned(),
                     ],
                     passage,
@@ -1017,19 +1119,17 @@ fn gen_rag_extractive_qa(
                     if count_words_bytes(step0.as_bytes()) > 26 || has_any_forbidden_word(&step0, &forbidden) {
                         continue;
                     }
+                    let p_lbl = pick_passage_label(rng);
+                    let (ans, step1) = pick_abstention_variant(rng);
                     let mut prompt = format!(
-                        "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q} If not stated, reply \"Not stated in the provided text.\""
+                        "{p_lbl}:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q} If omitted from the text, abstain cleanly."
                     );
                     if mode == GenMode::Rlvr {
                         prompt.push_str("\nEnd with a final line: Final answer: <answer or Not stated in the provided text.>");
                     }
-                    let steps = vec![
-                        step0,
-                        "Check: attribute absent from passage; abstain without guessing.".to_owned(),
-                    ];
-                    let ans = "Not stated in the provided text.";
+                    let steps = vec![step0, step1.to_owned()];
                     let tail = match eff_style {
-                        AnswerStyle::Natural => format!("Based on the passage, this is {ans}"),
+                        AnswerStyle::Natural => format!("Based on the passage, the conclusion is: {ans}"),
                         _ => format!("Final answer: {ans}"),
                     };
                     let mut response = steps.join("\n");
@@ -1058,6 +1158,8 @@ fn gen_rag_extractive_qa(
                             abstention_phrases: vec![
                                 "not stated in the provided text".to_owned(),
                                 "not mentioned".to_owned(),
+                                "cannot be determined".to_owned(),
+                                "insufficient information".to_owned(),
                                 "not stated".to_owned(),
                             ],
                             passage,
@@ -1107,9 +1209,12 @@ fn gen_rag_extractive_qa(
                     } else {
                         eff_style
                     };
-                    let mut prompt = format!(
-                        "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"
-                    );
+                    let p_lbl = pick_passage_label(rng);
+                    let mut prompt = match rng.gen_range_usize(3) {
+                        0 => format!("{p_lbl}:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"),
+                        1 => format!("Grounded QA:\n{p_lbl}:\n{passage}\n\nQuery: Using only the text above, {qa_q}"),
+                        _ => format!("{p_lbl}:\n{passage}\n\nExtract strictly from the text: {qa_q}"),
+                    };
                     if mode == GenMode::Rlvr {
                         prompt.push_str("\nEnd with a final line: Final answer: <exact answer>");
                     }
@@ -1200,20 +1305,40 @@ fn gen_rag_two_doc_conflict(
                 let Some(doc_b) = mutate_unique_span(&doc_a, &orig, &repl) else {
                     continue;
                 };
+                let (lbl_a, lbl_b) = match rng.gen_range_usize(4) {
+                    0 => ("Source A", "Source B"),
+                    1 => ("Document A", "Document B"),
+                    2 => ("Report A", "Report B"),
+                    _ => ("Record A", "Record B"),
+                };
+                let use_json = rng.gen_bool();
                 let mut prompt = format!(
-                    "Source A:\n{doc_a}\n\nSource B:\n{doc_b}\n\nIdentify the single conflicting attribute and the distinct values stated by Source A and Source B."
+                    "{lbl_a}:\n{doc_a}\n\n{lbl_b}:\n{doc_b}\n\nIdentify the single conflicting attribute and the distinct values stated by {lbl_a} and {lbl_b}."
                 );
                 if mode == GenMode::Rlvr {
-                    prompt.push_str("\nEnd with lines:\nAttribute: <attribute>\nDoc A: <value>\nDoc B: <value>");
+                    if use_json {
+                        prompt.push_str("\nEnd with raw JSON: {\"conflict_attr\":\"<attribute>\",\"claim_a\":\"<value A>\",\"claim_b\":\"<value B>\"}");
+                    } else {
+                        prompt.push_str("\nEnd with lines:\nAttribute: <attribute>\nDoc A: <value>\nDoc B: <value>");
+                    }
                 }
                 let steps = vec![
                     format!("Check: compare Source A and Source B on {attr}."),
                     format!("Check: Source A states {orig}; Source B states {repl}{}", end_dot(&repl)),
                 ];
-                let response = format!(
-                    "{}\nAttribute: {attr}\nDoc A: {orig}\nDoc B: {repl}",
-                    steps.join("\n")
-                );
+                let tail = if use_json {
+                    let mut obj = String::from("{\"conflict_attr\":");
+                    write_json_str(&mut obj, &attr);
+                    obj.push_str(",\"claim_a\":");
+                    write_json_str(&mut obj, &orig);
+                    obj.push_str(",\"claim_b\":");
+                    write_json_str(&mut obj, &repl);
+                    obj.push('}');
+                    obj
+                } else {
+                    format!("Attribute: {attr}\nDoc A: {orig}\nDoc B: {repl}")
+                };
+                let response = format!("{}\n{tail}", steps.join("\n"));
 
                 let mut sample = SyntheticSample {
                     id,

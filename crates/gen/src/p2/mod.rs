@@ -329,9 +329,17 @@ fn gen_syntax_isomorphism(
         expected.insert("Action".to_owned(), verb.to_owned());
         expected.insert("Patient".to_owned(), patient.to_owned());
 
-        let mut prompt = format!(
-            "Syntactic Role Extraction: Identify the semantic Agent, base Action verb, and Patient in:\n\"{surface}\""
-        );
+        let mut prompt = match rng.gen_range_usize(3) {
+            0 => format!(
+                "Syntactic Role Extraction: Identify the semantic Agent, base Action verb, and Patient in:\n\"{surface}\""
+            ),
+            1 => format!(
+                "Parse the sentence structure and extract Agent, base Action verb, and Patient:\n\"{surface}\""
+            ),
+            _ => format!(
+                "Voice & Argument Analysis: Determine the Agent, Action (base form), and Patient for:\n\"{surface}\""
+            ),
+        };
         if mode == GenMode::Rlvr {
             if answer_style == AnswerStyle::StrictStructured {
                 prompt.push_str(" Output JSON with keys Agent, Action, Patient.");
@@ -402,7 +410,11 @@ fn gen_syntax_isomorphism(
         ("received the action (Patient)", patient)
     };
 
-    let mut prompt = format!("Sentence: \"{surface}\"\nWhich noun {q_role}?");
+    let mut prompt = match rng.gen_range_usize(3) {
+        0 => format!("Sentence: \"{surface}\"\nWhich noun {q_role}?"),
+        1 => format!("Read the sentence carefully:\n\"{surface}\"\nIdentify the entity that {q_role}."),
+        _ => format!("Argument Role Question:\n\"{surface}\"\nState which participant {q_role}."),
+    };
     if mode == GenMode::Rlvr {
         prompt.push_str(" End with a final line: Final answer: <noun>");
     }
@@ -504,10 +516,24 @@ fn gen_lex_sense_contrast(
     let mut options = vec![target_word, distractors[0], distractors[1], distractors[2]];
     rng.shuffle(&mut options);
 
-    let mut prompt = format!(
-        "Lexical Definition Match:\nDefinition: \"{gloss}\"\nOptions: {}\nSelect the exact option matching the definition.",
-        options.join(", ")
-    );
+    let mut prompt = match rng.gen_range_usize(4) {
+        0 => format!(
+            "Lexical Definition Match:\nDefinition: \"{gloss}\"\nOptions: {}\nSelect the exact option matching the definition.",
+            options.join(", ")
+        ),
+        1 => format!(
+            "Word-Sense Disambiguation:\nMeaning: \"{gloss}\"\nCandidates: {}\nChoose the single candidate defined above.",
+            options.join(", ")
+        ),
+        2 => format!(
+            "Vocabulary Precision:\nGiven the gloss \"{gloss}\", which of [{}] matches it?",
+            options.join(", ")
+        ),
+        _ => format!(
+            "Dictionary Entry Lookup:\nDescription: \"{gloss}\"\nChoices: {}\nReport the exact matching term.",
+            options.join(", ")
+        ),
+    };
     if mode == GenMode::Rlvr {
         prompt.push_str(" End with a final line: Final answer: <option>");
     }
@@ -644,9 +670,20 @@ fn gen_commonsense_conflict(
         return None;
     };
 
-    let mut prompt = format!(
-        "Commonsense Plausibility Check:\nStatement: \"{claim_text}\"\nIs this statement physically/functionally Plausible or Implausible?"
-    );
+    let mut prompt = match rng.gen_range_usize(4) {
+        0 => format!(
+            "Commonsense Plausibility Check:\nStatement: \"{claim_text}\"\nIs this statement physically/functionally Plausible or Implausible?"
+        ),
+        1 => format!(
+            "Physical & Functional Sanity Check:\nClaim: \"{claim_text}\"\nClassify this statement as Plausible or Implausible."
+        ),
+        2 => format!(
+            "Affordance Reasoning:\nEvaluate whether the following scenario is Plausible or Implausible:\n\"{claim_text}\""
+        ),
+        _ => format!(
+            "Everyday World Knowledge:\nStatement: \"{claim_text}\"\nDetermine whether it is Plausible or Implausible."
+        ),
+    };
     if mode == GenMode::Rlvr {
         prompt.push_str(" End with a final line: Final answer: <Plausible|Implausible>");
     }

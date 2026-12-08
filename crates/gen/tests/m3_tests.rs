@@ -1166,3 +1166,160 @@ fn test_curriculum_tiers_and_families_filters() {
         ));
     }
 }
+
+#[test]
+fn test_surface_diversity_and_100pct_gold_parity() {
+    use lexq_verify::{compute_grpo_reward_for_spec, score_lexq_steps};
+
+    let (pack_path, pack) = build_m3_pack("diversity_100pct");
+    let index = PackGenIndex::build(&pack);
+    let mut scratch = VerifyScratch::new();
+
+    let mut json_keys_seen: HashSet<String> = HashSet::new();
+    let mut json_open_seen: HashSet<String> = HashSet::new();
+    let mut order_open_seen: HashSet<String> = HashSet::new();
+    let mut order_arrow_count = 0usize;
+    let mut order_comma_count = 0usize;
+    let mut state_open_seen: HashSet<String> = HashSet::new();
+    let mut state_colon_count = 0usize;
+    let mut state_eq_count = 0usize;
+    let mut nli_fmt_seen: HashSet<u8> = HashSet::new();
+    let mut nli_open_seen: HashSet<String> = HashSet::new();
+    let mut abs_phrases_seen: HashSet<String> = HashSet::new();
+    let mut conflict_fmt_seen: HashSet<u8> = HashSet::new();
+
+    let all_fams = [
+        FamilyId::DrtTransitiveOrder,
+        FamilyId::DrtEntityState,
+        FamilyId::DrtScheduleGrid,
+        FamilyId::DrtUnsolvableTrap,
+        FamilyId::ConstraintNumberedList,
+        FamilyId::ConstraintStrictJson,
+        FamilyId::ConstraintMultiRule,
+        FamilyId::NatlogMonotonicity,
+        FamilyId::SyntaxIsomorphism,
+        FamilyId::LexSenseContrast,
+        FamilyId::CommonsenseConflict,
+        FamilyId::WorldCleanSummary,
+        FamilyId::WorldTemporalMath,
+        FamilyId::WorldTwoHopGraph,
+        FamilyId::WorldQuantCompare,
+        FamilyId::RagClaimVerify,
+        FamilyId::RagExtractiveQa,
+        FamilyId::RagTwoDocConflict,
+    ];
+
+    for fam in all_fams {
+        let mut w = [0u32; FamilyId::COUNT];
+        w[fam.index()] = 100;
+        let count = if matches!(fam, FamilyId::ConstraintStrictJson | FamilyId::DrtTransitiveOrder | FamilyId::DrtEntityState | FamilyId::RagClaimVerify | FamilyId::RagExtractiveQa | FamilyId::RagTwoDocConflict) {
+            48
+        } else {
+            16
+        };
+        let cfg = GenerateConfig {
+            seed: 4242 + fam.index() as u64,
+            shard_id: 0,
+            domain: fam.pillar().domain(),
+            mode: GenMode::Rlvr,
+            curriculum: CurriculumProfile::Balanced,
+            family_weights: w,
+            ..GenerateConfig::default()
+        };
+        let samples = generate_batch_with_pack(&cfg, count, Some(&pack)).unwrap();
+        assert!(!samples.is_empty(), "empty samples for {fam:?}");
+        for s in &samples {
+            let vr = verify_with_steps(s.response.as_bytes(), None, &s.verifier_spec, &mut scratch);
+            assert!(
+                vr.outcome_ok && vr.format_ok,
+                "{fam:?} failed verifier: {:?} resp={} spec={:?}",
+                vr.error_kind,
+                s.response,
+                s.verifier_spec
+            );
+            let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+            let prm = if step_refs.is_empty() {
+                None
+            } else {
+                Some(score_lexq_steps(&step_refs, Some(&s.verifier_spec)))
+            };
+            let step_scores = prm.as_ref().map_or(&[][..], |r| r.steps.as_slice());
+            let rw = compute_grpo_reward_for_spec(
+                &vr,
+                &s.verifier_spec,
+                &step_refs,
+                step_scores,
+                prm.as_ref().map(|r| r.overall_score).unwrap_or(0.0),
+            );
+            assert!(rw >= 0.95 - 1e-9, "{fam:?} reward {rw} < 0.95");
+
+            let open_tok = s.prompt.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+            match fam {
+                FamilyId::ConstraintStrictJson => {
+                    json_open_seen.insert(open_tok);
+                    if let Some(first_key) = s.response.trim_start_matches('{').split(':').next() {
+                        json_keys_seen.insert(first_key.to_owned());
+                    }
+                }
+                FamilyId::DrtTransitiveOrder => {
+                    order_open_seen.insert(open_tok);
+                    let last = s.response.lines().last().unwrap_or("");
+                    if last.contains(" -> ") {
+                        order_arrow_count += 1;
+                    } else if last.contains(", ") {
+                        order_comma_count += 1;
+                    }
+                }
+                FamilyId::DrtEntityState => {
+                    state_open_seen.insert(open_tok);
+                    let last = s.response.lines().last().unwrap_or("");
+                    if last.contains("; ") {
+                        state_colon_count += 1;
+                    } else if last.contains('=') {
+                        state_eq_count += 1;
+                    }
+                }
+                FamilyId::RagClaimVerify => {
+                    nli_open_seen.insert(open_tok);
+                    let last = s.response.lines().last().unwrap_or("");
+                    if s.response.contains(" | Span: ") {
+                        nli_fmt_seen.insert(1);
+                    } else if last.trim_start().starts_with('{') {
+                        nli_fmt_seen.insert(2);
+                    } else {
+                        nli_fmt_seen.insert(0);
+                    }
+                }
+                FamilyId::RagExtractiveQa => {
+                    if let lexq_verify::VerifierSpec::AbstentionCheck { should_abstain: true, .. } = &s.verifier_spec {
+                        abs_phrases_seen.insert(s.final_answer.clone());
+                    }
+                }
+                FamilyId::RagTwoDocConflict => {
+                    let last = s.response.lines().last().unwrap_or("");
+                    if last.trim_start().starts_with('{') {
+                        conflict_fmt_seen.insert(1);
+                    } else {
+                        conflict_fmt_seen.insert(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let _ = index;
+    assert!(json_keys_seen.len() >= 4, "expected >=4 JSON schema profiles, got {json_keys_seen:?}");
+    assert!(json_open_seen.len() >= 3, "expected >=3 JSON prompt openings, got {json_open_seen:?}");
+    assert!(order_open_seen.len() >= 3, "expected >=3 order prompt openings, got {order_open_seen:?}");
+    assert!(order_arrow_count > 0 && order_comma_count > 0, "expected arrow & comma order answers");
+    assert!(state_open_seen.len() >= 3, "expected >=3 entity_state openings, got {state_open_seen:?}");
+    assert!(state_colon_count > 0 && state_eq_count > 0, "expected colon & equals KV answers");
+    assert!(nli_fmt_seen.len() >= 2, "expected >=2 NLI output formats, got {nli_fmt_seen:?}");
+    assert!(nli_open_seen.len() >= 3, "expected >=3 NLI openings, got {nli_open_seen:?}");
+    assert!(abs_phrases_seen.len() >= 3, "expected >=3 abstention phrases, got {abs_phrases_seen:?}");
+    assert!(conflict_fmt_seen.len() >= 2, "expected >=2 conflict formats, got {conflict_fmt_seen:?}");
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}

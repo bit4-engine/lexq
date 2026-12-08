@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+use core::fmt::Write as _;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,7 +12,7 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
-    PackError, approx_tokens,
+    PackError, approx_tokens, prompt_fingerprint,
 };
 use lexq_gen::{
     AuditConfig, FilterConfig, GenerateConfig, audit_dataset, filter_dataset, format_sample,
@@ -17,8 +20,8 @@ use lexq_gen::{
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
-    VerifierSpec, VerifyScratch, diagnose_and_coach, parse_json_bytes, score_lexq_steps,
-    verify_bytes, verify_with_steps,
+    VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec, diagnose_and_coach, parse_json_bytes,
+    score_lexq_steps, verify_bytes, verify_with_steps, write_json_str,
 };
 
 fn main() -> ExitCode {
@@ -38,6 +41,8 @@ fn main() -> ExitCode {
         "filter" => cmd_filter(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
         "coach" => cmd_coach(&args[1..]),
+        "eval-set" => cmd_eval_set(&args[1..]),
+        "eval-score" => cmd_eval_score(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage();
@@ -59,7 +64,9 @@ fn print_usage() {
            pack-info Inspect lexq_pack.bin header, xxh3_64 checksum, and section counts\n  \
            filter    Layer-B verify/filter external JSONL or JSONL.zst datasets\n  \
            audit     Audit generated JSONL or JSONL.zst shard integrity, dedup, and verification\n  \
-           coach     Run zero-leak Diagnostic Tutor on a response + VerifierSpec"
+           coach     Run zero-token-leak Diagnostic Tutor on a response + VerifierSpec\n  \
+           eval-set  Generate a fixed held-out JSONL benchmark suite across families\n  \
+           eval-score Score model predictions JSONL against an eval-set and print OOD breakdown"
     );
 }
 
@@ -802,4 +809,445 @@ fn cmd_coach(args: &[String]) -> ExitCode {
     } else {
         ExitCode::from(0)
     }
+}
+
+fn cmd_eval_set(args: &[String]) -> ExitCode {
+    let mut out_path: Option<PathBuf> = None;
+    let mut seed: u64 = 900_001;
+    let mut per_family: usize = 20;
+    let mut domain = Domain::Logic;
+    let mut tier_mask: u8 = 0b0001_1111;
+    let mut explicit_families: Vec<FamilyId> = Vec::new();
+    let mut pack_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                seed = v;
+                i += 2;
+            }
+            "--per-family" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --per-family");
+                    return ExitCode::from(2);
+                };
+                per_family = v.max(1);
+                i += 2;
+            }
+            "--domain" => {
+                let Some(d) = args.get(i + 1).and_then(|s| Domain::parse(s)) else {
+                    eprintln!("invalid --domain");
+                    return ExitCode::from(2);
+                };
+                domain = d;
+                i += 2;
+            }
+            "--tiers" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --tiers");
+                    return ExitCode::from(2);
+                };
+                match CurriculumProfile::parse_tier_mask_csv(raw) {
+                    Ok(mask) => tier_mask = mask,
+                    Err(e) => {
+                        eprintln!("invalid --tiers ({e})");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--families" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --families");
+                    return ExitCode::from(2);
+                };
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some(fam) = FamilyId::parse(tok) else {
+                        eprintln!("invalid family in --families: {tok}");
+                        return ExitCode::from(2);
+                    };
+                    if !explicit_families.contains(&fam) {
+                        explicit_families.push(fam);
+                    }
+                }
+                i += 2;
+            }
+            "--pack" => {
+                pack_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown flag for eval-set: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(out) = out_path else {
+        eprintln!("eval-set requires --out <path.jsonl>");
+        return ExitCode::from(2);
+    };
+
+    let pack = match &pack_path {
+        Some(p) => match KnowledgePack::open(p) {
+            Ok(pk) => Some(pk),
+            Err(e) => return pack_err_exit(e),
+        },
+        None => None,
+    };
+
+    let families: Vec<FamilyId> = if !explicit_families.is_empty() {
+        explicit_families
+    } else {
+        FamilyId::ALL
+            .iter()
+            .copied()
+            .filter(|f| match domain {
+                Domain::Mixed => pack.is_some() || f.pillar().domain() == Domain::Logic,
+                _ => f.pillar().domain() == domain,
+            })
+            .collect()
+    };
+
+    if families.is_empty() {
+        eprintln!("no matching families selected");
+        return ExitCode::from(2);
+    }
+
+    let Ok(file) = fs::File::create(&out) else {
+        eprintln!("failed to create {}", out.display());
+        return ExitCode::from(3);
+    };
+    let mut writer = BufWriter::new(file);
+    let mut seen_fps: HashSet<u64> = HashSet::new();
+    let mut next_id: u64 = 1;
+    let mut family_names: Vec<&'static str> = Vec::new();
+
+    for (f_idx, &fam) in families.iter().enumerate() {
+        let mut weights = [0u32; FamilyId::COUNT];
+        weights[fam.index()] = 100;
+        let mut collected = 0usize;
+        let mut attempt = 0u64;
+        while collected < per_family && attempt < 8 {
+            let need = (per_family - collected) * 2;
+            let cfg = GenerateConfig {
+                seed: seed.wrapping_add((f_idx as u64) * 10_007 + attempt * 997),
+                shard_id: attempt as u32,
+                domain: fam.pillar().domain(),
+                mode: GenMode::Rlvr,
+                curriculum: CurriculumProfile::Balanced,
+                tier_mask,
+                families: vec![fam],
+                family_weights: weights,
+                pack_path: pack_path.clone(),
+                ..GenerateConfig::default()
+            };
+            let batch = match generate_batch_with_pack(&cfg, need.max(8), pack.as_ref()) {
+                Ok(b) => b,
+                Err(e) => return pack_err_exit(e),
+            };
+            for s in batch {
+                if collected >= per_family {
+                    break;
+                }
+                let fp = prompt_fingerprint(&s.prompt);
+                if !seen_fps.insert(fp) {
+                    continue;
+                }
+                let mut line = String::with_capacity(512);
+                let _ = write!(line, "{{\"id\":{},\"pillar\":", next_id);
+                write_json_str(&mut line, s.pillar.as_wire());
+                line.push_str(",\"family\":");
+                write_json_str(&mut line, s.family.as_str());
+                let _ = write!(line, ",\"difficulty_tier\":{},\"prompt\":", s.difficulty_tier.as_u8());
+                write_json_str(&mut line, &s.prompt);
+                line.push_str(",\"gold_response\":");
+                write_json_str(&mut line, &s.response);
+                line.push_str(",\"gold_steps\":[");
+                for (si, st) in s.steps.iter().enumerate() {
+                    if si > 0 {
+                        line.push(',');
+                    }
+                    write_json_str(&mut line, st);
+                }
+                line.push_str("],\"verifier_spec\":");
+                s.verifier_spec.write_json(&mut line);
+                line.push('}');
+                if writeln!(writer, "{line}").is_err() {
+                    eprintln!("failed writing {}", out.display());
+                    return ExitCode::from(3);
+                }
+                next_id += 1;
+                collected += 1;
+            }
+            attempt += 1;
+        }
+        family_names.push(fam.as_str());
+    }
+    let _ = writer.flush();
+
+    let mut summary = String::from("{\"out\":");
+    write_json_str(&mut summary, &out.to_string_lossy());
+    let _ = write!(
+        summary,
+        ",\"seed\":{seed},\"total_items\":{},\"per_family\":{per_family},\"families\":[",
+        next_id - 1
+    );
+    for (idx, name) in family_names.iter().enumerate() {
+        if idx > 0 {
+            summary.push(',');
+        }
+        write_json_str(&mut summary, name);
+    }
+    summary.push_str("]}");
+    println!("{summary}");
+    ExitCode::from(0)
+}
+
+#[derive(Default, Clone, Copy)]
+struct EvalBucket {
+    total: usize,
+    passed: usize,
+    format_ok: usize,
+    reward_sum: f64,
+    prm_sum: f64,
+}
+
+impl EvalBucket {
+    fn record(&mut self, outcome_ok: bool, format_ok: bool, reward: f64, prm: f64) {
+        self.total += 1;
+        if outcome_ok && format_ok {
+            self.passed += 1;
+        }
+        if format_ok {
+            self.format_ok += 1;
+        }
+        self.reward_sum += reward;
+        self.prm_sum += prm;
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let denom = self.total.max(1) as f64;
+        let _ = write!(
+            out,
+            "{{\"passed\":{},\"total\":{},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6}}}",
+            self.passed,
+            self.total,
+            (self.passed as f64) / denom,
+            (self.format_ok as f64) / denom,
+            self.reward_sum / denom,
+            self.prm_sum / denom,
+        );
+    }
+}
+
+fn cmd_eval_score(args: &[String]) -> ExitCode {
+    let mut eval_path: Option<PathBuf> = None;
+    let mut preds_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--eval-set" => {
+                eval_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--preds" => {
+                preds_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown flag for eval-score: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let (Some(eval_p), Some(preds_p)) = (eval_path, preds_path) else {
+        eprintln!("eval-score requires --eval-set <eval.jsonl> and --preds <preds.jsonl>");
+        return ExitCode::from(2);
+    };
+
+    let Ok(eval_raw) = fs::read_to_string(&eval_p) else {
+        eprintln!("failed to read {}", eval_p.display());
+        return ExitCode::from(3);
+    };
+    let Ok(preds_raw) = fs::read_to_string(&preds_p) else {
+        eprintln!("failed to read {}", preds_p.display());
+        return ExitCode::from(3);
+    };
+
+    struct EvalMeta {
+        pillar: String,
+        family: String,
+        tier: String,
+        spec: VerifierSpec,
+    }
+
+    let mut eval_map: BTreeMap<u64, EvalMeta> = BTreeMap::new();
+    for line in eval_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(val) = parse_json_bytes(line.as_bytes()) else {
+            eprintln!("invalid JSON in eval-set");
+            return ExitCode::from(2);
+        };
+        let Some(id) = val.get("id").and_then(|v| v.as_i64()).map(|n| n as u64) else {
+            eprintln!("eval-set item missing numeric id");
+            return ExitCode::from(2);
+        };
+        let pillar = val
+            .get("pillar")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        let family = val
+            .get("family")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        let tier = val
+            .get("difficulty_tier")
+            .and_then(|v| v.as_i64())
+            .map(|t| format!("tier_{t}"))
+            .unwrap_or_else(|| "tier_0".to_owned());
+        let Some(spec_val) = val.get("verifier_spec") else {
+            eprintln!("eval-set item {id} missing verifier_spec");
+            return ExitCode::from(2);
+        };
+        let Ok(spec) = VerifierSpec::from_json_val(spec_val) else {
+            eprintln!("eval-set item {id} has invalid verifier_spec");
+            return ExitCode::from(2);
+        };
+        eval_map.insert(
+            id,
+            EvalMeta {
+                pillar,
+                family,
+                tier,
+                spec,
+            },
+        );
+    }
+
+    let mut overall = EvalBucket::default();
+    let mut by_pillar: BTreeMap<String, EvalBucket> = BTreeMap::new();
+    let mut by_family: BTreeMap<String, EvalBucket> = BTreeMap::new();
+    let mut by_tier: BTreeMap<String, EvalBucket> = BTreeMap::new();
+    let mut error_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut scratch = VerifyScratch::new();
+
+    for line in preds_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(val) = parse_json_bytes(line.as_bytes()) else {
+            eprintln!("invalid JSON in preds");
+            return ExitCode::from(2);
+        };
+        let Some(id) = val.get("id").and_then(|v| v.as_i64()).map(|n| n as u64) else {
+            continue;
+        };
+        let Some(meta) = eval_map.get(&id) else {
+            continue;
+        };
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let resp = val.get("response").and_then(|v| v.as_str()).unwrap_or("");
+        let step_owned: Vec<String> = val
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let step_refs: Vec<&str> = step_owned.iter().map(String::as_str).collect();
+        let step_opt = if step_refs.is_empty() {
+            None
+        } else {
+            Some(step_refs.as_slice())
+        };
+
+        let vr = verify_with_steps(resp.as_bytes(), step_opt, &meta.spec, &mut scratch);
+        let prm = step_opt.map(|st| score_lexq_steps(st, Some(&meta.spec)));
+        let step_scores = prm.as_ref().map_or(&[][..], |r| r.steps.as_slice());
+        let prm_score = prm.as_ref().map(|r| r.overall_score).unwrap_or(0.0);
+        let rw = compute_grpo_reward_for_spec(&vr, &meta.spec, &step_refs, step_scores, prm_score);
+
+        overall.record(vr.outcome_ok, vr.format_ok, rw, prm_score);
+        by_pillar
+            .entry(meta.pillar.clone())
+            .or_default()
+            .record(vr.outcome_ok, vr.format_ok, rw, prm_score);
+        by_family
+            .entry(meta.family.clone())
+            .or_default()
+            .record(vr.outcome_ok, vr.format_ok, rw, prm_score);
+        by_tier
+            .entry(meta.tier.clone())
+            .or_default()
+            .record(vr.outcome_ok, vr.format_ok, rw, prm_score);
+        *error_kinds
+            .entry(vr.error_kind.as_str().to_owned())
+            .or_default() += 1;
+    }
+
+    let missing = eval_map.len().saturating_sub(seen_ids.len());
+    let total = eval_map.len();
+    let denom = overall.total.max(1) as f64;
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "{{\"total\":{total},\"scored\":{},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"by_pillar\":{{",
+        overall.total,
+        (overall.passed as f64) / denom,
+        (overall.format_ok as f64) / denom,
+        overall.reward_sum / denom,
+        overall.prm_sum / denom,
+    );
+    for (idx, (k, b)) in by_pillar.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        out.push(':');
+        b.write_json(&mut out);
+    }
+    out.push_str("},\"by_family\":{");
+    for (idx, (k, b)) in by_family.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        out.push(':');
+        b.write_json(&mut out);
+    }
+    out.push_str("},\"by_tier\":{");
+    for (idx, (k, b)) in by_tier.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        out.push(':');
+        b.write_json(&mut out);
+    }
+    out.push_str("},\"error_kinds\":{");
+    for (idx, (k, cnt)) in error_kinds.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        let _ = write!(out, ":{cnt}");
+    }
+    out.push_str("}}");
+    println!("{out}");
+    ExitCode::from(0)
 }

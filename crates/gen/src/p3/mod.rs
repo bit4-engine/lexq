@@ -248,10 +248,24 @@ fn gen_world_clean_summary(
     let ent_name = pack.str_at(ent.label);
     let req_fields: Vec<&str> = chosen.iter().map(|(k, _, _)| k.as_str()).collect();
 
-    let mut prompt = format!(
-        "Synthesize a factual attribute profile for `{ent_name}` covering only these verified fields: {}.",
-        req_fields.join(", ")
-    );
+    let mut prompt = match rng.gen_range_usize(4) {
+        0 => format!(
+            "Synthesize a factual attribute profile for `{ent_name}` covering only these verified fields: {}.",
+            req_fields.join(", ")
+        ),
+        1 => format!(
+            "Report the exact knowledge-graph values for `{ent_name}` across these attributes: {}.",
+            req_fields.join(", ")
+        ),
+        2 => format!(
+            "World Fact Summary (`{ent_name}`): Provide the verified mapping for fields [{}].",
+            req_fields.join(", ")
+        ),
+        _ => format!(
+            "Structured Entity Lookup: For `{ent_name}`, look up {}.",
+            req_fields.join(", ")
+        ),
+    };
     if mode == GenMode::Rlvr {
         if answer_style == AnswerStyle::StrictStructured {
             prompt.push_str(" Output a final JSON object mapping each field name to its exact value.");
@@ -493,9 +507,12 @@ fn gen_world_two_hop_graph(
         2 => format!("First determine {a_poss} {p1_lbl}, and then find its {p2_lbl}."),
         _ => format!("For {a_name}, find the {p1_lbl} and report that entity's {p2_lbl}."),
     };
-    let mut prompt = format!(
-        "Answer the two-hop factual question using verified world relations:\n{question}"
-    );
+    let mut prompt = match rng.gen_range_usize(4) {
+        0 => format!("Answer the two-hop factual question using verified world relations:\n{question}"),
+        1 => format!("Multi-Hop Knowledge Graph Query:\n{question}"),
+        2 => format!("Bridge Reasoning Question:\n{question}"),
+        _ => format!("Factual Relation Chain:\n{question}"),
+    };
     if mode == GenMode::Rlvr {
         prompt.push_str(" State the intermediate bridge entity and end with: Final answer: <entity>");
     }
@@ -669,11 +686,24 @@ fn gen_world_quant_compare(
                 (format_ratio(b.num, b.den), ub.canonical)
             };
 
-            let mut prompt = format!(
-                "Comparing verified quantities for `{pl}`: {a_name} has {} {} and {b_name} has {b_disp_val} {b_disp_unit}. Which entity has the larger {pl}?",
-                format_ratio(a.num, a.den),
-                ua.canonical,
-            );
+            let mut prompt = match rng.gen_range_usize(4) {
+                0 => format!(
+                    "Comparing verified quantities for `{pl}`: {a_name} has {} {} and {b_name} has {b_disp_val} {b_disp_unit}. Which entity has the larger {pl}?",
+                    format_ratio(a.num, a.den), ua.canonical,
+                ),
+                1 => format!(
+                    "Unit Comparison (`{pl}`): {a_name} measures {} {}, whereas {b_name} measures {b_disp_val} {b_disp_unit}. Which one is greater?",
+                    format_ratio(a.num, a.den), ua.canonical,
+                ),
+                2 => format!(
+                    "Normalize units for `{pl}` and determine the larger value: {a_name} ({} {}) vs {b_name} ({b_disp_val} {b_disp_unit}).",
+                    format_ratio(a.num, a.den), ua.canonical,
+                ),
+                _ => format!(
+                    "Between {a_name} ({} {}) and {b_name} ({b_disp_val} {b_disp_unit}), which has the greater `{pl}`?",
+                    format_ratio(a.num, a.den), ua.canonical,
+                ),
+            };
             if mode == GenMode::Rlvr {
                 prompt.push_str(" End with a final line: Final answer: <entity>");
             }
@@ -743,14 +773,23 @@ fn gen_world_quant_compare(
             format!("{}/{} {}", diff_si.num, diff_si.den, base_unit.canonical)
         };
 
-        let mut prompt = format!(
-            "Compute the absolute difference in `{pl}` between {a_name} ({} {}) and {b_name} ({} {}) expressed in {}.",
-            format_ratio(a.num, a.den),
-            ua.canonical,
-            format_ratio(b.num, b.den),
-            ub.canonical,
-            if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical }
-        );
+        let mut prompt = match rng.gen_range_usize(3) {
+            0 => format!(
+                "Compute the absolute difference in `{pl}` between {a_name} ({} {}) and {b_name} ({} {}) expressed in {}.",
+                format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical,
+                if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical }
+            ),
+            1 => format!(
+                "Unit Arithmetic (`{pl}`): Find |{a_name} - {b_name}| in {} given {a_name} = {} {} and {b_name} = {} {}.",
+                if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical },
+                format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical,
+            ),
+            _ => format!(
+                "Convert both `{pl}` measurements ({a_name}: {} {}; {b_name}: {} {}) into {} and report their positive difference.",
+                format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical,
+                if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical }
+            ),
+        };
         if mode == GenMode::Rlvr {
             prompt.push_str(" End with a final line: Final answer: <number unit>");
         }
@@ -822,13 +861,20 @@ fn gen_world_quant_compare(
         format!("{}/{} {}", in_dst.num, in_dst.den, dst_u.canonical)
     };
 
-    let mut prompt = format!(
-        "Convert {} {pl} from {} {} into {}.",
-        possessive(ent_name),
-        format_ratio(qf.num, qf.den),
-        src_u.canonical,
-        dst_u.canonical
-    );
+    let mut prompt = match rng.gen_range_usize(3) {
+        0 => format!(
+            "Convert {} {pl} from {} {} into {}.",
+            possessive(ent_name), format_ratio(qf.num, qf.den), src_u.canonical, dst_u.canonical
+        ),
+        1 => format!(
+            "SI Unit Conversion: Express {} {pl} ({} {}) in {}.",
+            possessive(ent_name), format_ratio(qf.num, qf.den), src_u.canonical, dst_u.canonical
+        ),
+        _ => format!(
+            "Given {} {pl} equals {} {}, convert this measurement to {}.",
+            possessive(ent_name), format_ratio(qf.num, qf.den), src_u.canonical, dst_u.canonical
+        ),
+    };
     if mode == GenMode::Rlvr {
         prompt.push_str(" End with a final line: Final answer: <value unit>");
     }
