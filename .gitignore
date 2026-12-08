@@ -9,3 +9,4 @@ pack_stats.json
 web/node_modules/
 web/dist/
 web/.astro/
+*.egg-info/

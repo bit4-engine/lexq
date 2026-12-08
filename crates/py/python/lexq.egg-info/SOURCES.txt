@@ -1,8 +1,0 @@
-pyproject.toml
-python/lexq/__init__.py
-python/lexq/rlvr.py
-python/lexq/tutor.py
-python/lexq.egg-info/PKG-INFO
-python/lexq.egg-info/SOURCES.txt
-python/lexq.egg-info/dependency_links.txt
-python/lexq.egg-info/top_level.txt
