@@ -280,7 +280,7 @@ fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
         return None;
     }
     for i in 0..=h.len() - n.len() {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+        if haystack.is_char_boundary(i) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
             return Some(i);
         }
     }
@@ -294,7 +294,7 @@ fn rfind_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
         return None;
     }
     for i in (0..=h.len() - n.len()).rev() {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+        if haystack.is_char_boundary(i) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
             return Some(i);
         }
     }
@@ -308,7 +308,11 @@ fn rfind_ascii_ci_bounded(haystack: &str, needle_lower: &str) -> Option<usize> {
         return None;
     }
     for i in (0..=h.len() - n.len()).rev() {
-        if (i == 0 || !h[i - 1].is_ascii_alphanumeric())
+        if haystack.is_char_boundary(i)
+            && haystack[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric())
             && h[i..i + n.len()].eq_ignore_ascii_case(n)
         {
             return Some(i);

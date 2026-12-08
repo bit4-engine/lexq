@@ -1,7 +1,10 @@
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, HashSet};
 
-use lexq_core::{count_sentences_bytes, count_words_bytes, has_forbidden_tag, is_valid_en_text};
+use lexq_core::{
+    contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
+    count_words_bytes, has_forbidden_tag, is_valid_en_text,
+};
 
 use crate::json::{parse_json_bytes, write_json_str};
 use crate::prm::score_lexq_steps;
@@ -120,7 +123,7 @@ pub fn compute_episode_reward(
 
 /// Zero-LLM-teacher deterministic Diagnostic Tutor (`diagnose_and_coach`):
 /// - Runs verifier + 3-axis PRM to isolate exact `(error_kind, first_error_step)`.
-/// - Emits a concise (`<= 35 words`, `0-KV` DeltaNet friendly) diagnosis + rule hint.
+/// - Emits a concise (`<= 30 words`, `0-KV` DeltaNet friendly) diagnosis + rule hint.
 /// - Enforces strict zero-answer-leak scrubbing (`answer_leaked == false`).
 pub fn diagnose_and_coach(
     response: &str,
@@ -1087,21 +1090,15 @@ fn collect_sensitive_answers(spec: &VerifierSpec) -> Vec<String> {
 
 fn contains_any_sensitive(text: &str, sensitive: &[String]) -> bool {
     let low = text.to_ascii_lowercase();
-    let lb = low.as_bytes();
     for tok in sensitive {
         let t = tok.to_ascii_lowercase();
-        let tb = t.as_bytes();
-        if tb.is_empty() || lb.len() < tb.len() {
+        if t.is_empty() {
             continue;
         }
-        for i in 0..=lb.len() - tb.len() {
-            if &lb[i..i + tb.len()] == tb {
-                let left_ok = i == 0 || !lb[i - 1].is_ascii_alphanumeric();
-                let right_ok = i + tb.len() == lb.len() || !lb[i + tb.len()].is_ascii_alphanumeric();
-                if left_ok && right_ok {
-                    return true;
-                }
-            }
+        if contains_word_bounded_str(&low, &t)
+            || ((!text.is_ascii() || !tok.is_ascii()) && contains_word_bounded_folded(text, tok))
+        {
+            return true;
         }
     }
     false

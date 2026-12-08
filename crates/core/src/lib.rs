@@ -13,8 +13,9 @@ pub use hash::{IdentityHasher, norm_xxh3_64, prompt_fingerprint};
 pub use pack::{KnowledgePack, PackHeader, PackedStr, SectionEntry, SectionKind};
 pub use rng::SplitMix64;
 pub use text::{
-    approx_tokens, count_sentences_bytes, count_words_bytes, has_forbidden_tag, indefinite_article,
-    is_valid_en_text,
+    approx_tokens, contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
+    count_words_bytes, find_word_bounded_unique, fold_latin_char, fold_latin_to_ascii_lower,
+    fold_latin_to_ascii_lower_into, has_forbidden_tag, indefinite_article, is_valid_en_text,
 };
 pub use types::{
     AnswerStyle, Compression, CurriculumProfile, DateError, DifficultyTier, Domain, FamilyId,

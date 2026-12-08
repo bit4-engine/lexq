@@ -484,7 +484,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
             {displayEpisodeReward >= 0 ? `+${displayEpisodeReward.toFixed(2)}` : displayEpisodeReward.toFixed(2)}
           </div>
           <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
-            {cleanFirstTry ? 'Clean 1st-try (+1.00)' : 'Tutor path capped ≤ +0.85'}
+            {cleanFirstTry ? 'Clean 1st-try (+1.00)' : 'K=6 max +0.80 · K≥7 capped +0.85'}
           </div>
         </div>
 
@@ -524,7 +524,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
                   <GraduationCap className="w-4 h-4 text-[var(--cobalt)]" />
                   {status === 'INITIAL'
                     ? 'Turn 1: Baseline Attempt (No Tutor)'
-                    : `Remediation Round ${round}: Retry After Zero-Leak Hint`}
+                    : `Remediation Round ${round}: Retry After Zero-Token-Leak Hint`}
                 </span>
                 <span className="font-mono-code text-xs text-[var(--ink-muted)]">
                   {activeItem.family} · Tier {activeItem.difficulty_tier}
@@ -548,7 +548,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
                     </span>
                     <span className="inline-flex items-center gap-1 text-[var(--emerald)] font-semibold">
                       <ShieldCheck className="w-3.5 h-3.5" /> answer_leaked=
-                      {String(coachHint.answer_leaked)} ({countWordsClient(coachHint.coach_prompt)}/35 words)
+                      {String(coachHint.answer_leaked)} ({countWordsClient(coachHint.coach_prompt)}/30 words)
                     </span>
                   </div>
                   <p className="font-mono-code text-xs text-[var(--ink)]">{coachHint.coach_prompt}</p>
@@ -776,7 +776,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
             </div>
             <p className="text-[11px] text-[var(--ink-muted)]">
               Turn-1 mistakes and tutor hints are stripped—only clean 1st-try, distilled Turn-2, and
-              tutor-free drill successes enter future SFT/RL rounds.
+              tutor-free drill successes enter offline SFT/RFT distillation buffers (kept separate from on-policy RLVR gradients).
             </p>
             <div className="max-h-64 overflow-y-auto space-y-1.5">
               {distillRecords.length === 0 ? (

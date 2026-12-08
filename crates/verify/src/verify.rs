@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
 use lexq_core::{
-    RationalQty, count_sentences_bytes, count_words_bytes, has_forbidden_tag, is_valid_en_text,
+    RationalQty, contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
+    count_words_bytes, fold_latin_to_ascii_lower, fold_latin_to_ascii_lower_into,
+    has_forbidden_tag, is_valid_en_text,
 };
 
 use crate::extract::extract_rlvr_answer;
@@ -288,11 +290,36 @@ fn collapse_ws_into(s: &str, case_sensitive: bool, out: &mut String) {
             in_ws = false;
             if case_sensitive {
                 out.push(ch);
-            } else {
+            } else if ch == '\u{0130}' {
+                out.push('i');
+            } else if ch.is_ascii() {
                 out.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
             }
         }
     }
+}
+
+fn matches_norm_or_folded(
+    actual: &str,
+    expected: &str,
+    case_sensitive: bool,
+    scratch: &mut VerifyScratch,
+) -> bool {
+    collapse_ws_into(actual, case_sensitive, &mut scratch.norm_a);
+    collapse_ws_into(expected, case_sensitive, &mut scratch.norm_b);
+    if scratch.norm_a == scratch.norm_b {
+        return true;
+    }
+    if !case_sensitive && (!actual.is_ascii() || !expected.is_ascii()) {
+        fold_latin_to_ascii_lower_into(actual, true, &mut scratch.norm_a);
+        fold_latin_to_ascii_lower_into(expected, true, &mut scratch.norm_b);
+        return scratch.norm_a == scratch.norm_b;
+    }
+    false
 }
 
 pub(crate) fn strip_punct_edges(s: &str) -> &str {
@@ -420,15 +447,11 @@ fn grade_exact_entity_alias(
 ) -> Result<(), (bool, LexqErrorKind)> {
     let extracted = extract_rlvr_answer(resp, false).map_err(|k| (true, k))?;
     let cleaned = strip_punct_edges(&extracted);
-    collapse_ws_into(cleaned, case_sensitive, &mut scratch.norm_a);
-
-    collapse_ws_into(strip_punct_edges(canonical), case_sensitive, &mut scratch.norm_b);
-    if scratch.norm_a == scratch.norm_b {
+    if matches_norm_or_folded(cleaned, strip_punct_edges(canonical), case_sensitive, scratch) {
         return Ok(());
     }
     for alias in aliases {
-        collapse_ws_into(strip_punct_edges(alias), case_sensitive, &mut scratch.norm_b);
-        if scratch.norm_a == scratch.norm_b {
+        if matches_norm_or_folded(cleaned, strip_punct_edges(alias), case_sensitive, scratch) {
             return Ok(());
         }
     }
@@ -451,14 +474,13 @@ fn grade_ordered_list(
 
     if require_strict_order {
         for (i, exp) in expected.iter().enumerate() {
-            collapse_ws_into(strip_punct_edges(&parsed_items[i]), false, &mut scratch.norm_a);
-            collapse_ws_into(strip_punct_edges(exp), false, &mut scratch.norm_b);
-            let mut matched = scratch.norm_a == scratch.norm_b;
+            let cand_clean = strip_punct_edges(&parsed_items[i]);
+            let mut matched =
+                matches_norm_or_folded(cand_clean, strip_punct_edges(exp), false, scratch);
             if !matched
                 && let Some(slot_aliases) = allow_alias_per_slot.get(i) {
                     for al in slot_aliases {
-                        collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
-                        if scratch.norm_a == scratch.norm_b {
+                        if matches_norm_or_folded(cand_clean, strip_punct_edges(al), false, scratch) {
                             matched = true;
                             break;
                         }
@@ -478,14 +500,13 @@ fn grade_ordered_list(
                 if used[j] {
                     continue;
                 }
-                collapse_ws_into(strip_punct_edges(cand), false, &mut scratch.norm_a);
-                collapse_ws_into(strip_punct_edges(exp), false, &mut scratch.norm_b);
-                let mut m = scratch.norm_a == scratch.norm_b;
+                let cand_clean = strip_punct_edges(cand);
+                let mut m =
+                    matches_norm_or_folded(cand_clean, strip_punct_edges(exp), false, scratch);
                 if !m
                     && let Some(slot_aliases) = allow_alias_per_slot.get(i) {
                         for al in slot_aliases {
-                            collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
-                            if scratch.norm_a == scratch.norm_b {
+                            if matches_norm_or_folded(cand_clean, strip_punct_edges(al), false, scratch) {
                                 m = true;
                                 break;
                             }
@@ -591,14 +612,13 @@ fn grade_key_value_map(
 
     for (k, actual) in &parsed {
         let exp = expected.get(k).ok_or((false, LexqErrorKind::SchemaViolation))?;
-        collapse_ws_into(strip_punct_edges(actual), false, &mut scratch.norm_a);
-        collapse_ws_into(strip_punct_edges(exp), false, &mut scratch.norm_b);
-        let mut matched = scratch.norm_a == scratch.norm_b;
+        let actual_clean = strip_punct_edges(actual);
+        let mut matched =
+            matches_norm_or_folded(actual_clean, strip_punct_edges(exp), false, scratch);
         if !matched
             && let Some(al_list) = aliases.get(k) {
                 for al in al_list {
-                    collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
-                    if scratch.norm_a == scratch.norm_b {
+                    if matches_norm_or_folded(actual_clean, strip_punct_edges(al), false, scratch) {
                         matched = true;
                         break;
                     }
@@ -737,7 +757,7 @@ fn grade_nli_with_span(
     if gold_spans.is_empty() {
         if scratch.norm_b.len() >= 3
             && (scratch.norm_a.len() < 3
-                || !scratch.norm_a.bytes().any(|b| b.is_ascii_alphanumeric()))
+                || !scratch.norm_a.chars().any(char::is_alphanumeric))
         {
             return Err((true, LexqErrorKind::SpanNotGrounded));
         }
@@ -860,9 +880,9 @@ fn strip_outer_span_quotes(mut s: &str) -> &str {
 
 fn tokenize_norm_into(s: &str, out: &mut Vec<String>) {
     out.clear();
-    for raw in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+    for raw in s.split(|c: char| !c.is_alphanumeric()) {
         if !raw.is_empty() {
-            out.push(raw.to_ascii_lowercase());
+            out.push(fold_latin_to_ascii_lower(raw));
         }
     }
 }
@@ -886,10 +906,19 @@ fn has_leak_term(text: &str, terms: &[String]) -> bool {
     if terms.is_empty() {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
+    let mut lower = String::new();
+    collapse_ws_into(text, false, &mut lower);
+    let mut term_buf = String::new();
     for term in terms {
-        let t = term.trim().to_ascii_lowercase();
-        if !t.is_empty() && contains_word_bounded(&lower, &t) {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        collapse_ws_into(trimmed, false, &mut term_buf);
+        if !term_buf.is_empty() && contains_word_bounded(&lower, &term_buf) {
+            return true;
+        }
+        if (!text.is_ascii() || !trimmed.is_ascii()) && contains_word_bounded_folded(text, trimmed) {
             return true;
         }
     }
@@ -897,23 +926,7 @@ fn has_leak_term(text: &str, terms: &[String]) -> bool {
 }
 
 pub(crate) fn contains_word_bounded(haystack_lower: &str, needle_lower: &str) -> bool {
-    let h = haystack_lower.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i + n.len() <= h.len() {
-        if &h[i..i + n.len()] == n {
-            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
-            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    contains_word_bounded_str(haystack_lower, needle_lower)
 }
 
 fn extract_abstention_candidate(resp: &str) -> Result<String, (bool, LexqErrorKind)> {
@@ -1521,19 +1534,24 @@ fn matches_claim_and_doc(
     doc: &str,
     scratch: &mut VerifyScratch,
 ) -> bool {
-    collapse_ws_into(strip_punct_edges(got), false, &mut scratch.norm_a);
+    let got_clean = strip_punct_edges(got);
+    collapse_ws_into(got_clean, false, &mut scratch.norm_a);
     collapse_ws_into(doc, false, &mut scratch.norm_b);
-    if !scratch.norm_b.contains(&scratch.norm_a) {
+    let in_doc = scratch.norm_b.contains(&scratch.norm_a)
+        || ((!got_clean.is_ascii() || !doc.is_ascii()) && {
+            fold_latin_to_ascii_lower_into(got_clean, true, &mut scratch.norm_a);
+            fold_latin_to_ascii_lower_into(doc, true, &mut scratch.norm_b);
+            scratch.norm_b.contains(&scratch.norm_a)
+        });
+    if !in_doc {
         return false;
     }
 
-    collapse_ws_into(strip_punct_edges(expected), false, &mut scratch.norm_b);
-    if scratch.norm_a == scratch.norm_b {
+    if matches_norm_or_folded(got_clean, strip_punct_edges(expected), false, scratch) {
         return true;
     }
     for al in aliases {
-        collapse_ws_into(strip_punct_edges(al), false, &mut scratch.norm_b);
-        if scratch.norm_a == scratch.norm_b {
+        if matches_norm_or_folded(got_clean, strip_punct_edges(al), false, scratch) {
             return true;
         }
     }

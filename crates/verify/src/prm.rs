@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use lexq_core::units::parse_unit;
-use lexq_core::{count_words_bytes, has_forbidden_tag, is_valid_en_text};
+use lexq_core::{
+    contains_word_bounded_folded, contains_word_bounded_str, count_words_bytes, has_forbidden_tag,
+    is_valid_en_text,
+};
 
 use crate::spec::{LexqErrorKind, NliLabel, PrmResult, StepScore, VerifierSpec, VerifyResult};
 
@@ -212,7 +215,7 @@ fn shares_content_word(step_low: &str, reference: &str, exclude_stop_words: &[&s
         return false;
     }
     let ref_low = reference.to_ascii_lowercase();
-    for raw in ref_low.split(|c: char| !c.is_ascii_alphanumeric()) {
+    for raw in ref_low.split(|c: char| !c.is_alphanumeric()) {
         if raw.len() < 4 || exclude_stop_words.contains(&raw) {
             continue;
         }
@@ -1017,21 +1020,11 @@ fn check_conflict_step(
 }
 
 fn contains_word_bounded_ci(haystack_lower: &str, needle_lower: &str) -> bool {
-    let h = haystack_lower.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
+    if contains_word_bounded_str(haystack_lower, needle_lower) {
+        return true;
     }
-    for i in 0..=h.len() - n.len() {
-        if &h[i..i + n.len()] == n {
-            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
-            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-    }
-    false
+    (!haystack_lower.is_ascii() || !needle_lower.is_ascii())
+        && contains_word_bounded_folded(haystack_lower, needle_lower)
 }
 
 fn has_checkpoint_prefix(line: &str) -> bool {
@@ -1071,7 +1064,7 @@ fn is_meaningful_span_for_passage(span_norm: &str, passage_norm: &str) -> bool {
         return false;
     }
     if passage_norm.len() >= 3 {
-        span_norm.len() >= 3 && span_norm.bytes().any(|b| b.is_ascii_alphanumeric())
+        span_norm.len() >= 3 && span_norm.chars().any(char::is_alphanumeric)
     } else {
         true
     }

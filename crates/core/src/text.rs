@@ -1,8 +1,139 @@
-/// Enforces `100% EN-only` Anti-Swamp allowlist in a zero-allocation UTF-8 pass.
+/// Maps Latin-1 Supplement letters (`0x00C0..=0x00FF`, excluding `×` and `÷`) and
+/// Latin Extended-A letters (`0x0100..=0x017E`) to lowercase ASCII equivalents / digraphs.
+#[inline]
+pub const fn fold_latin_char(ch: char) -> Option<&'static str> {
+    match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā'
+        | 'Ă' | 'ă' | 'Ą' | 'ą' => Some("a"),
+        'Æ' | 'æ' => Some("ae"),
+        'Ç' | 'ç' | 'Ć' | 'ć' | 'Ĉ' | 'ĉ' | 'Ċ' | 'ċ' | 'Č' | 'č' => Some("c"),
+        'Ð' | 'ð' | 'Ď' | 'ď' | 'Đ' | 'đ' => Some("d"),
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė'
+        | 'Ę' | 'ę' | 'Ě' | 'ě' => Some("e"),
+        'Ĝ' | 'ĝ' | 'Ğ' | 'ğ' | 'Ġ' | 'ġ' | 'Ģ' | 'ģ' => Some("g"),
+        'Ĥ' | 'ĥ' | 'Ħ' | 'ħ' => Some("h"),
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'Ĩ' | 'ĩ' | 'Ī' | 'ī' | 'Ĭ' | 'ĭ'
+        | 'Į' | 'į' | 'İ' | 'ı' => Some("i"),
+        'Ĳ' | 'ĳ' => Some("ij"),
+        'Ĵ' | 'ĵ' => Some("j"),
+        'Ķ' | 'ķ' | 'ĸ' => Some("k"),
+        'Ĺ' | 'ĺ' | 'Ļ' | 'ļ' | 'Ľ' | 'ľ' | 'Ŀ' | 'ŀ' | 'Ł' | 'ł' => Some("l"),
+        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ņ' | 'ņ' | 'Ň' | 'ň' | 'ŉ' | 'Ŋ' | 'ŋ' => Some("n"),
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ō' | 'ō'
+        | 'Ŏ' | 'ŏ' | 'Ő' | 'ő' => Some("o"),
+        'Œ' | 'œ' => Some("oe"),
+        'Ŕ' | 'ŕ' | 'Ŗ' | 'ŗ' | 'Ř' | 'ř' => Some("r"),
+        'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' => Some("s"),
+        'ß' => Some("ss"),
+        'Þ' | 'þ' => Some("th"),
+        'Ţ' | 'ţ' | 'Ť' | 'ť' | 'Ŧ' | 'ŧ' => Some("t"),
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' | 'Ũ' | 'ũ' | 'Ū' | 'ū' | 'Ŭ' | 'ŭ'
+        | 'Ů' | 'ů' | 'Ű' | 'ű' | 'Ų' | 'ų' => Some("u"),
+        'Ŵ' | 'ŵ' => Some("w"),
+        'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' => Some("y"),
+        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => Some("z"),
+        _ => None,
+    }
+}
+
+/// Folds Latin-1 and Latin Extended-A characters to lowercase ASCII into `out`,
+/// optionally trimming outer whitespace and collapsing inner ASCII whitespace runs.
+pub fn fold_latin_to_ascii_lower_into(s: &str, collapse_ws: bool, out: &mut String) {
+    out.clear();
+    let src = if collapse_ws { s.trim() } else { s };
+    let mut in_ws = false;
+    for ch in src.chars() {
+        if collapse_ws && ch.is_ascii_whitespace() {
+            if !in_ws {
+                in_ws = true;
+                out.push(' ');
+            }
+            continue;
+        }
+        in_ws = false;
+        if let Some(rep) = fold_latin_char(ch) {
+            out.push_str(rep);
+        } else if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+/// Allocates and returns the Latin-folded lowercase ASCII representation of `s`.
+pub fn fold_latin_to_ascii_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    fold_latin_to_ascii_lower_into(s, false, &mut out);
+    out
+}
+
+/// Checks whether `needle` appears in `haystack` bounded on both sides by non-alphanumeric Unicode chars.
+pub fn contains_word_bounded_str(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    for (idx, _) in haystack.match_indices(needle) {
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[idx + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Diacritic- and case-insensitive word-bounded containment check.
+pub fn contains_word_bounded_folded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h = fold_latin_to_ascii_lower(haystack);
+    let n = fold_latin_to_ascii_lower(needle);
+    contains_word_bounded_str(&h, &n)
+}
+
+/// Returns `Some(byte_idx)` iff `needle` appears in `haystack` with Unicode word boundaries exact once.
+pub fn find_word_bounded_unique(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let mut found: Option<usize> = None;
+    for (idx, _) in haystack.match_indices(needle) {
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[idx + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(idx);
+        }
+    }
+    found
+}
+
+/// Enforces `EN + Latin Extended-A proper-noun` Anti-Swamp allowlist in a zero-allocation UTF-8 pass.
 pub fn is_valid_en_text(bytes: &[u8]) -> bool {
     let Ok(s) = core::str::from_utf8(bytes) else {
         return false;
     };
+
+    let mut alpha_count = 0usize;
+    let mut non_ascii_latin_count = 0usize;
 
     for ch in s.chars() {
         let cp = ch as u32;
@@ -13,6 +144,7 @@ pub fn is_valid_en_text(bytes: &[u8]) -> bool {
             0x00B0 | 0x00B1 => true,  // '°', '±'
             0x00B5 | 0x03BC => true,  // 'µ', 'μ'
             0x00C0..=0x00FF => true,  // Latin-1 letters + '×' (0xD7) + '÷' (0xF7)
+            0x0100..=0x017E => true,  // Latin Extended-A letters
             0x2013 | 0x2014 => true,  // '–', '—'
             0x2018 | 0x2019 => true,  // '‘', '’'
             0x201C | 0x201D => true,  // '“', '”'
@@ -24,6 +156,21 @@ pub fn is_valid_en_text(bytes: &[u8]) -> bool {
         if !allowed {
             return false;
         }
+        if ch.is_ascii_alphabetic() {
+            alpha_count += 1;
+        } else if (matches!(cp, 0x00C0..=0x00FF) && !matches!(cp, 0x00D7 | 0x00F7))
+            || matches!(cp, 0x0100..=0x017E)
+        {
+            alpha_count += 1;
+            non_ascii_latin_count += 1;
+        }
+    }
+
+    // Anti-Swamp density guard: accept short proper nouns and EN prose with multiple
+    // accented names unconditionally, while rejecting dense non-English paragraphs
+    // (>= 64 letters & > 16% non-ASCII Latin).
+    if alpha_count >= 64 && non_ascii_latin_count * 100 > alpha_count * 16 {
+        return false;
     }
 
     // Reject raw HTML/XML entities and Wiki markup fragments without allocating.
@@ -330,34 +477,33 @@ pub fn indefinite_article(word: &str, starts_vowel_hint: Option<bool>) -> &'stat
     if let Some(hint) = starts_vowel_hint {
         return if hint { "an" } else { "a" };
     }
-    let trimmed = word.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let trimmed = word.trim_start_matches(|c: char| !c.is_alphanumeric());
     if trimmed.is_empty() {
         return "a";
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let folded = fold_latin_to_ascii_lower(trimmed);
 
-    // Check single-letter or uppercase acronym spelled initials (e.g., FBI, MIT, SQL, HTML)
-    let first_alpha = trimmed.chars().find(|c| c.is_ascii_alphabetic());
-    if let Some(c) = first_alpha {
+    // Check single-letter or uppercase ASCII acronym spelled initials (e.g., FBI, MIT, SQL, HTML)
+    let first_ascii = trimmed.chars().find(|c| c.is_ascii_alphabetic());
+    if let Some(c) = first_ascii {
         let is_acronym = trimmed.len() >= 2
             && trimmed
                 .bytes()
                 .take(4)
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
-        let single_letter = trimmed.len() == 1;
+        let single_letter = trimmed.chars().count() == 1;
         if (is_acronym || single_letter)
-            && matches!(c.to_ascii_ascii_upper(), 'F' | 'H' | 'L' | 'M' | 'N' | 'R' | 'S' | 'X')
+            && matches!(c.to_ascii_uppercase(), 'F' | 'H' | 'L' | 'M' | 'N' | 'R' | 'S' | 'X')
+            && !folded.starts_with("nato")
+            && !folded.starts_with("nasa")
         {
-            // Exclude acronyms pronounced as words starting with consonant sound? Most FBI/HTML/MIT/SQL/X-ray use "an".
-            if !lower.starts_with("nato") && !lower.starts_with("nasa") {
-                return "an";
-            }
+            return "an";
         }
     }
 
     // "an" despite consonant letter
     for prefix in ["hour", "honest", "honor", "honour", "heir", "herb"] {
-        if lower.starts_with(prefix) {
+        if folded.starts_with(prefix) {
             return "an";
         }
     }
@@ -366,28 +512,17 @@ pub fn indefinite_article(word: &str, starts_vowel_hint: Option<bool>) -> &'stat
     for prefix in [
         "uni", "use", "user", "usual", "eu", "one-", "once", "u-", "ukulele", "uranium", "utensil",
     ] {
-        if lower.starts_with(prefix) {
+        if folded.starts_with(prefix) {
             return "a";
         }
     }
-    if lower == "one" {
+    if folded == "one" {
         return "a";
     }
 
-    match first_alpha.map(|c| c.to_ascii_lowercase()) {
+    match folded.chars().find(|c| c.is_ascii_alphabetic()) {
         Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
         _ => "a",
-    }
-}
-
-trait AsciiUpperHelper {
-    fn to_ascii_ascii_upper(self) -> char;
-}
-
-impl AsciiUpperHelper for char {
-    #[inline]
-    fn to_ascii_ascii_upper(self) -> char {
-        self.to_ascii_uppercase()
     }
 }
 

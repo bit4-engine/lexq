@@ -79,42 +79,44 @@ pub fn prompt_fingerprint(prompt: &str) -> u64 {
     hasher.digest()
 }
 
-/// Lowercased + ASCII-whitespace-collapsed `xxh3_64` used for aliases & normalization.
+/// Latin-diacritic-folded, lowercased, and ASCII-whitespace-collapsed `xxh3_64` used for aliases & normalization.
+/// Pure ASCII inputs produce hashes identical byte-for-byte to ASCII lowercasing.
 pub fn norm_xxh3_64(text: &str) -> u64 {
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut end = bytes.len();
-    while start < end && is_ascii_ws(bytes[start]) {
-        start += 1;
-    }
-    while end > start && is_ascii_ws(bytes[end - 1]) {
-        end -= 1;
-    }
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
 
     let mut hasher = Xxh3::new();
     let mut buf = [0u8; 256];
     let mut len = 0usize;
     let mut in_ws = false;
 
-    for &b in &bytes[start..end] {
-        if is_ascii_ws(b) {
-            if !in_ws {
-                in_ws = true;
-                buf[len] = b' ';
-                len += 1;
-                if len == buf.len() {
-                    hasher.update(&buf);
-                    len = 0;
-                }
-            }
-        } else {
-            in_ws = false;
-            buf[len] = b.to_ascii_lowercase();
+    let mut push_slice = |bytes: &[u8]| {
+        for &b in bytes {
+            buf[len] = b;
             len += 1;
             if len == buf.len() {
                 hasher.update(&buf);
                 len = 0;
             }
+        }
+    };
+
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                in_ws = true;
+                push_slice(b" ");
+            }
+            continue;
+        }
+        in_ws = false;
+        if ch.is_ascii() {
+            push_slice(&[ch as u8].map(|b| b.to_ascii_lowercase()));
+        } else if let Some(rep) = crate::text::fold_latin_char(ch) {
+            push_slice(rep.as_bytes());
+        } else {
+            let mut tmp = [0u8; 4];
+            let enc = ch.encode_utf8(&mut tmp);
+            push_slice(enc.as_bytes());
         }
     }
     if len > 0 {

@@ -1383,3 +1383,83 @@ fn test_abstention_multiline_and_direct_output_grpo_and_concrete_coach() {
         assert!(wc > 0 && wc <= MAX_COACH_WORDS, "word count {wc} > {MAX_COACH_WORDS}: {}", h.coach_prompt);
     }
 }
+
+#[test]
+fn test_unicode_latin_extended_a_diacritic_matching_and_coach_safety() {
+    // 1. ExactEntityAlias accepts diacritic-folded answers when case_sensitive=false
+    for (canonical, ascii_ans) in [
+        ("Łódź", "Lodz"),
+        ("Dvořák", "Dvorak"),
+        ("Zürich", "Zurich"),
+        ("København", "Kobenhavn"),
+        ("İstanbul", "Istanbul"),
+        ("François", "Francois"),
+        ("München", "Munchen"),
+    ] {
+        let spec_ci = VerifierSpec::ExactEntityAlias {
+            canonical: canonical.to_owned(),
+            aliases: vec![],
+            case_sensitive: false,
+        };
+        let r1 = verify_response(&format!("Final answer: {ascii_ans}"), &spec_ci);
+        assert!(r1.outcome_ok, "expected '{ascii_ans}' to match '{canonical}': {:?}", r1.error_kind);
+        let r2 = verify_response(&format!("Final answer: {canonical}"), &spec_ci);
+        assert!(r2.outcome_ok, "expected '{canonical}' to match itself: {:?}", r2.error_kind);
+
+        // Strict case_sensitive keeps exact canonical characters required
+        let spec_cs = VerifierSpec::ExactEntityAlias {
+            canonical: canonical.to_owned(),
+            aliases: vec![],
+            case_sensitive: true,
+        };
+        assert!(!verify_response(&format!("Final answer: {ascii_ans}"), &spec_cs).outcome_ok);
+    }
+
+    // 2. ConflictPairCheck matches folded claims grounded in Unicode documents
+    let conflict_spec = VerifierSpec::ConflictPairCheck {
+        claim_a: "Łódź".to_owned(),
+        claim_b: "Zürich".to_owned(),
+        conflict_attr: "city".to_owned(),
+        doc_a: "The composer visited Łódź during 1901.".to_owned(),
+        doc_b: "The composer visited Zürich during 1901.".to_owned(),
+        allow_aliases_a: vec![],
+        allow_aliases_b: vec![],
+    };
+    let vr_conf = verify_response("Attribute: city\nDoc A: Lodz\nDoc B: Zurich", &conflict_spec);
+    assert!(vr_conf.outcome_ok, "conflict pair failed: {:?}", vr_conf.error_kind);
+
+    // 3. Abstention leak guard catches folded leak ("Lodz" for forbidden "Łódź")
+    let abs_spec = VerifierSpec::AbstentionCheck {
+        should_abstain: true,
+        expected_answer: None,
+        aliases: vec![],
+        abstention_phrases: vec!["not stated in the provided text".to_owned()],
+        passage: "Arthur Rubinstein gave an archival recital in Paris.".to_owned(),
+        forbidden_leak_terms: vec!["Łódź".to_owned()],
+    };
+    let vr_leak = verify_response(
+        "Maybe Lodz, actually not stated in the provided text.",
+        &abs_spec,
+    );
+    assert!(!vr_leak.outcome_ok);
+    assert_eq!(vr_leak.error_kind, LexqErrorKind::ParametricLeak);
+
+    // 4. Coach scrubs both canonical and folded leaks, and U+0130 ('İ') never panics
+    let lodz_spec = VerifierSpec::ExactEntityAlias {
+        canonical: "Łódź".to_owned(),
+        aliases: vec![],
+        case_sensitive: false,
+    };
+    let hint = diagnose_and_coach("Final answer: Kraków", None, &lodz_spec);
+    assert!(!hint.answer_leaked);
+
+    let istanbul_spec = VerifierSpec::ExactEntityAlias {
+        canonical: "İstanbul".to_owned(),
+        aliases: vec![],
+        case_sensitive: false,
+    };
+    let ist_vr = verify_response("Step 1: Check İzmir vs İstanbul.\nFinal answer: İstanbul", &istanbul_spec);
+    assert!(ist_vr.outcome_ok);
+    let ist_hint = diagnose_and_coach("Final answer: İzmir", None, &istanbul_spec);
+    assert!(!ist_hint.answer_leaked);
+}

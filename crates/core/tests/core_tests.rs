@@ -1,8 +1,10 @@
 use lexq_core::pack::ClaimRec;
 use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
 use lexq_core::{
-    DateError, SplitMix64, completed_years, count_sentences_bytes, count_words_bytes,
-    days_from_civil, has_forbidden_tag, indefinite_article, is_valid_en_text, prompt_fingerprint,
+    DateError, SplitMix64, completed_years, contains_word_bounded_folded,
+    contains_word_bounded_str, count_sentences_bytes, count_words_bytes, days_from_civil,
+    find_word_bounded_unique, fold_latin_to_ascii_lower, has_forbidden_tag, indefinite_article,
+    is_valid_en_text, norm_xxh3_64, prompt_fingerprint,
 };
 
 #[test]
@@ -101,4 +103,62 @@ fn test_indefinite_article() {
     assert_eq!(indefinite_article("FBI", None), "an");
     assert_eq!(indefinite_article("apple", None), "an");
     assert_eq!(indefinite_article("book", None), "a");
+    assert_eq!(indefinite_article("Éclair", None), "an");
+    assert_eq!(indefinite_article("İstanbul", None), "an");
+    assert_eq!(indefinite_article("Österreich", None), "an");
+    assert_eq!(indefinite_article("Łódź", None), "a");
+    assert_eq!(indefinite_article("Škoda", None), "a");
+}
+
+#[test]
+fn test_latin_extended_a_folding_boundaries_and_anti_swamp() {
+    // 1. Short proper nouns and EN prose with Latin-1 + Latin Extended-A diacritics pass
+    for proper in [
+        "München",
+        "François",
+        "København",
+        "Łódź",
+        "Dvořák",
+        "Erdoğan",
+        "Zürich",
+        "Škoda",
+        "Wrocław",
+        "İstanbul",
+    ] {
+        assert!(is_valid_en_text(proper.as_bytes()), "failed proper noun: {proper}");
+    }
+    let en_prose = "Antonín Dvořák composed symphonies while visiting Łódź, Zürich, København, and München.";
+    assert!(is_valid_en_text(en_prose.as_bytes()));
+
+    // 2. Dense non-English paragraphs (>12% non-ASCII Latin with >= 48 letters) & non-Latin scripts fail
+    let dense_pl = "Łódź i Wrocław są dużymi miastami gdzie żółć źdźbła łączy się z gęśą jaźnią w każdej części.";
+    assert!(!is_valid_en_text(dense_pl.as_bytes()));
+    let dense_tr = "İstanbul, Erdoğan ve Çığlık ile Öğün Şölen Güneş Bütün Düşünce Özgürlük Çeşitleri Oluşturur.";
+    assert!(!is_valid_en_text(dense_tr.as_bytes()));
+    assert!(!is_valid_en_text("Привет Москва".as_bytes()));
+    assert!(!is_valid_en_text("مرحبا القاهرة".as_bytes()));
+
+    // 3. Complete Latin diacritic & ligature folding
+    assert_eq!(fold_latin_to_ascii_lower("Łódź"), "lodz");
+    assert_eq!(fold_latin_to_ascii_lower("Dvořák"), "dvorak");
+    assert_eq!(fold_latin_to_ascii_lower("Erdoğan"), "erdogan");
+    assert_eq!(fold_latin_to_ascii_lower("İstanbul"), "istanbul");
+    assert_eq!(fold_latin_to_ascii_lower("København"), "kobenhavn");
+    assert_eq!(fold_latin_to_ascii_lower("Straße"), "strasse");
+    assert_eq!(fold_latin_to_ascii_lower("Ægir"), "aegir");
+    assert_eq!(fold_latin_to_ascii_lower("Œuvre"), "oeuvre");
+    assert_eq!(fold_latin_to_ascii_lower("Þór"), "thor");
+
+    // 4. Unicode word-boundary safety (multi-byte continuation bytes never act as delimiters)
+    assert!(!contains_word_bounded_str("Łódź", "d"));
+    assert!(!contains_word_bounded_str("Zürich", "r"));
+    assert!(contains_word_bounded_str("The city of Łódź is in Poland.", "Łódź"));
+    assert!(contains_word_bounded_folded("The city of Łódź is in Poland.", "Lodz"));
+    assert_eq!(find_word_bounded_unique("Born in Łódź in 1920.", "d"), None);
+    assert!(find_word_bounded_unique("Born in Łódź in 1920.", "Łódź").is_some());
+
+    // 5. Alias normalization hashing folds diacritics while keeping ASCII unchanged
+    assert_eq!(norm_xxh3_64("Łódź"), norm_xxh3_64("Lodz"));
+    assert_eq!(norm_xxh3_64("Zürich"), norm_xxh3_64("Zurich"));
+    assert_eq!(norm_xxh3_64("Dvořák"), norm_xxh3_64("dvorak"));
 }

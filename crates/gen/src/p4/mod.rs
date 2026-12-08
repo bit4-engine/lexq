@@ -38,29 +38,9 @@ pub fn generate_p4_sample(
     }
 }
 
-/// Checks if a single-point mutation span `span` occurs EXACLY ONCE in `doc` with ASCII non-alphanumeric boundaries.
+/// Checks if a single-point mutation span `span` occurs EXACTLY ONCE in `doc` with Unicode non-alphanumeric boundaries.
 pub fn is_word_bounded_unique(doc: &str, span: &str) -> Option<usize> {
-    if span.is_empty() || doc.len() < span.len() {
-        return None;
-    }
-    let d = doc.as_bytes();
-    let s = span.as_bytes();
-    let mut found: Option<usize> = None;
-    let mut i = 0usize;
-    while i + s.len() <= d.len() {
-        if &d[i..i + s.len()] == s {
-            let left_ok = i == 0 || !d[i - 1].is_ascii_alphanumeric();
-            let right_ok = i + s.len() == d.len() || !d[i + s.len()].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                if found.is_some() {
-                    return None; // Not unique!
-                }
-                found = Some(i);
-            }
-        }
-        i += 1;
-    }
-    found
+    lexq_core::find_word_bounded_unique(doc, span)
 }
 
 pub fn has_age_or_duration_cue(doc: &str) -> bool {
@@ -137,6 +117,7 @@ fn lowercase_first(s: &str) -> String {
     let mut chs = s.chars();
     match chs.next() {
         None => String::new(),
+        Some('\u{0130}') => String::from("i") + chs.as_str(),
         Some(c) => c.to_lowercase().collect::<String>() + chs.as_str(),
     }
 }
@@ -147,21 +128,11 @@ fn end_dot(s: &str) -> &'static str {
 }
 
 fn contains_word_bounded_ci(haystack_lower: &str, needle_lower: &str) -> bool {
-    let h = haystack_lower.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
+    if lexq_core::contains_word_bounded_str(haystack_lower, needle_lower) {
+        return true;
     }
-    for i in 0..=h.len() - n.len() {
-        if &h[i..i + n.len()] == n {
-            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
-            let right_ok = i + n.len() == h.len() || !h[i + n.len()].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-    }
-    false
+    (!haystack_lower.is_ascii() || !needle_lower.is_ascii())
+        && lexq_core::contains_word_bounded_folded(haystack_lower, needle_lower)
 }
 
 /// Comprehensive `Not Mentioned` / Abstention leak guard (§4.3):

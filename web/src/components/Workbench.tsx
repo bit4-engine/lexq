@@ -299,7 +299,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({ wasmGzKib }) => {
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface)]'
             }`}
           >
-            <GraduationCap className="w-3.5 h-3.5" /> Zero-Leak Tutor
+            <GraduationCap className="w-3.5 h-3.5" /> Zero-Token-Leak Tutor
           </button>
         </div>
 
@@ -539,7 +539,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({ wasmGzKib }) => {
                 disabled={!rt}
                 className="inline-flex items-center gap-1.5 rounded-md bg-[var(--cobalt)] px-3.5 py-2 text-xs font-medium text-white hover:opacity-90 cursor-pointer disabled:opacity-50"
               >
-                {tab === 'verify' ? 'Evaluate RLVR & PRM' : 'Run Zero-Leak Tutor'}
+                {tab === 'verify' ? 'Evaluate RLVR & PRM' : 'Run Zero-Token-Leak Tutor'}
               </button>
             </div>
 
@@ -661,7 +661,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({ wasmGzKib }) => {
                         answer_leaked={String(coachOut.data.hint.answer_leaked)}
                       </span>
                       <span className="rounded bg-[var(--surface)] border border-[var(--border-hair)] px-2 py-0.5">
-                        words={countWordsClient(coachOut.data.hint.coach_prompt)}/35
+                        words={countWordsClient(coachOut.data.hint.coach_prompt)}/30
                       </span>
                       <span className="rounded bg-[var(--surface)] border border-[var(--border-hair)] px-2 py-0.5">
                         {coachOut.data.hint.error_kind}
@@ -689,7 +689,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({ wasmGzKib }) => {
 
                   <div className="rounded border border-[var(--cobalt)]/40 bg-[var(--cobalt)]/5 p-3 space-y-1">
                     <div className="text-[11px] uppercase tracking-wider font-semibold text-[var(--cobalt)]">
-                      Injected Tutor Feedback (&le; 35 Words, Zero Answer Leak)
+                      Injected Tutor Feedback (&le; 30 Words, Zero Answer-Token Leak)
                     </div>
                     <p className="font-mono-code text-xs text-[var(--ink)]">
                       {coachOut.data.hint.coach_prompt || '(Passing response — no coach prompt needed)'}

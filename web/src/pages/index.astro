@@ -12,9 +12,9 @@ const wasmGzKib = (gzipSync(wasmBytes).length / 1024).toFixed(1);
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const crates = [
-  { name: 'lexq-core', path: 'crates/core', unsafeMode: 'forbid (open mmap)', role: 'Zero-copy KnowledgePack CSR reader, from_bytes() WASM loader, 4 pillars / 18 families, Hinnant BCE calendar, SI rational units, SplitMix64, EN allowlist' },
+  { name: 'lexq-core', path: 'crates/core', unsafeMode: 'forbid (open mmap)', role: 'Zero-copy KnowledgePack CSR reader, from_bytes() WASM loader, 4 pillars / 18 families, Hinnant BCE calendar, SI rational units, SplitMix64, EN + Latin-A allowlist' },
   { name: 'lexq-ingest', path: 'crates/ingest', unsafeMode: 'forbid', role: 'Streaming compiler ingesting Wikidata, Wikipedia leads, WordNet 3.1, Kaikki, and ConceptNet into a single xxh3_64-checksummed pack' },
-  { name: 'lexq-verify', path: 'crates/verify', unsafeMode: 'forbid', role: 'Anti-reward-hacking VerifierSpec engine (11 specs), 3-axis PRM, and zero-answer-leak Diagnostic Tutor (<=35w) + TutorRewardConfig' },
+  { name: 'lexq-verify', path: 'crates/verify', unsafeMode: 'forbid', role: 'Anti-reward-hacking VerifierSpec engine (11 specs), 3-axis PRM, and zero-answer-token-leak Diagnostic Tutor (<=30w) + TutorRewardConfig' },
   { name: 'lexq-gen', path: 'crates/gen', unsafeMode: 'forbid', role: 'O(1) PackGenIndex + 18-family RLVR/Pretrain generators, Rayon sharded streaming, hard-example miner, and deduped Mastery Drill generator' },
   { name: 'lexq-wasm', path: 'crates/wasm', unsafeMode: 'allow (FFI)', role: `wasm-bindgen browser sandbox with embedded demo KnowledgePack (${wasmGzKib} KiB gzipped)` },
   { name: 'lexq-py', path: 'crates/py', unsafeMode: 'allow (FFI)', role: 'C-ABI + Python ctypes wrapper & stateful MasteryExamSession ("Etüt Sınavı") + Context Distillation loop' },
@@ -141,7 +141,7 @@ const bibtex = `@software{bit4_lexq_2026,
         </h1>
 
         <p class="text-base sm:text-lg leading-relaxed text-[var(--ink-muted)] max-w-3xl">
-          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> models, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, 100%-verified English reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>—and trains models to recover from mistakes without tutor dependency via an <strong class="font-medium text-[var(--ink)]">Etüt Sınavı</strong> (Remediation + Mastery Drill + Context Distillation) loop compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
+          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> models, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, snapshot-verified reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>—replacing unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT with bounded &le;28w verifiable checkpoints, and training models via an <strong class="font-medium text-[var(--ink)]">Etüt Sınavı</strong> loop compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
         </p>
 
         <div class="flex flex-wrap items-center gap-3 pt-1">
@@ -186,13 +186,13 @@ const bibtex = `@software{bit4_lexq_2026,
         </div>
         <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4">
           <div class="text-[11px] uppercase tracking-wider font-semibold text-[var(--ink-muted)]">
-            Zero-Leak Tutor
+            Zero-Token-Leak Tutor
           </div>
           <div class="mt-1 font-serif-display text-2xl font-medium text-[var(--ink)]">
-            &le;35w · 0% Leak
+            &le;30w · 0 Token Leak
           </div>
           <div class="mt-1 text-xs text-[var(--ink-muted)]">
-            Detects <code class="font-mono-code">first_error_step</code> &amp; scrubs answers
+            Scrubs canonical + diacritic-folded answer tokens
           </div>
         </div>
         <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4">
@@ -200,10 +200,10 @@ const bibtex = `@software{bit4_lexq_2026,
             Anti-Dependency
           </div>
           <div class="mt-1 font-serif-display text-2xl font-medium text-[var(--ink)]">
-            +1.00 &gt; &le;0.85
+            +1.00 &gt; +0.80 / &le;0.85
           </div>
           <div class="mt-1 text-xs text-[var(--ink-muted)]">
-            Clean 1st-try strictly dominates tutor path
+            K=6 yields +0.80; K&ge;7 hits +0.35 drill cap (+0.85)
           </div>
         </div>
       </div>
@@ -214,7 +214,7 @@ const bibtex = `@software{bit4_lexq_2026,
           Abstract
         </div>
         <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--ink)]">
-          Training ultra-compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires verified, hallucination-free English data across logic, linguistics, factual arithmetic, and grounded retrieval—without <code class="font-mono-code text-xs">&lt;think&gt;</code> tokens or <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> formatting bloat. <code class="font-mono-code text-xs">lexq</code> compiles five structured knowledge sources (Wikidata, Wikipedia Leads, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack and generates verified tasks backwards in <code class="font-mono-code text-xs">O(1)</code> time. Beyond raw RLVR scoring, <code class="font-mono-code text-xs">lexq</code> introduces an interactive <em>Diagnostic Tutor + Mastery Exam ("Etüt Sınavı")</em> curriculum: when a rollout fails (−0.25), a deterministic zero-leak coach pinpoints the mistake, awards recovery upon fix (+0.75), challenges the model on <em>K=6 tutor-free same-family/same-tier drills</em> (+0.05 pass / −0.10 fail), and saves only clean Context-Distilled traces for downstream updates.
+          Training compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires snapshot-verified English reasoning across logic, linguistics, factual arithmetic, and grounded retrieval—banning unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT bloat and <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> wrappers in favor of bounded &le;28w verifiable single-delta checkpoints (<code class="font-mono-code text-xs">Step 1:</code>, <code class="font-mono-code text-xs">Assign:</code>). <code class="font-mono-code text-xs">lexq</code> compiles five structured sources (Wikidata, Wikipedia Leads, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack (with Latin-1 + Latin Extended-A proper-noun support) and generates tasks backwards in <code class="font-mono-code text-xs">O(1)</code> time. Beyond on-policy RLVR, <code class="font-mono-code text-xs">lexq</code> adds a budgeted <em>Diagnostic Tutor + Mastery Exam ("Etüt Sınavı")</em> loop: Turn-1 failure (−0.25) triggers a &le;30w zero-answer-token-leak structural hint, fix awards +0.75, and <em>K=6 tutor-free same-family drills</em> test generalization (+0.05 pass / −0.10 fail; capped at +0.35 drill bonus &rArr; +0.80 at K=6, &le; +0.85 ceiling). Distilled <code class="font-mono-code text-xs">(prompt, clean_answer)</code> pairs route strictly to offline SFT/RFT buffers, never on-policy GRPO gradients.
         </p>
       </div>
     </section>
@@ -314,7 +314,7 @@ const bibtex = `@software{bit4_lexq_2026,
             <text x="26" y="129" font-family="JetBrains Mono, monospace" font-size="11" fill="var(--ink)">lexq-gen (PackGenIndex, 4 Pillars × 18 Families, Rayon, generate_drill)</text>
 
             <rect x="10" y="162" width="540" height="62" rx="6" fill="var(--emerald)" fill-opacity="0.12" stroke="var(--emerald)" stroke-opacity="0.45" />
-            <text x="26" y="186" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--emerald)">Layer 2 · Verification, 3-Axis PRM &amp; Zero-Leak Coach</text>
+            <text x="26" y="186" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--emerald)">Layer 2 · Verification, 3-Axis PRM &amp; Zero-Token-Leak Coach</text>
             <text x="26" y="205" font-family="JetBrains Mono, monospace" font-size="11" fill="var(--ink)">lexq-verify (11 VerifierSpecs, score_lexq_steps, diagnose_and_coach)</text>
 
             <rect x="10" y="238" width="540" height="68" rx="6" fill="var(--ink)" fill-opacity="0.08" stroke="var(--border-hair)" />
@@ -327,7 +327,7 @@ const bibtex = `@software{bit4_lexq_2026,
         <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-3">
           <div class="flex items-center justify-between">
             <h3 class="text-sm font-semibold text-[var(--ink)]">Etüt Sınavı (Mastery Exam) Reward Flow</h3>
-            <span class="text-xs font-mono-code text-[var(--ink-muted)]">+1.00 &gt; &le;+0.85</span>
+            <span class="text-xs font-mono-code text-[var(--ink-muted)]">+1.00 &gt; +0.80 (cap &le;+0.85)</span>
           </div>
           <svg viewBox="0 0 560 320" class="w-full h-auto" role="img" aria-label="Etut Sinavi remediation and mastery drill loop diagram">
             <rect x="20" y="20" width="150" height="44" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
@@ -348,23 +348,23 @@ const bibtex = `@software{bit4_lexq_2026,
 
             <rect x="20" y="116" width="215" height="54" rx="6" fill="var(--amber)" fill-opacity="0.12" stroke="var(--amber)" stroke-opacity="0.55" />
             <text x="127" y="138" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--amber)">diagnose_and_coach</text>
-            <text x="127" y="155" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">&lt;=35 words · answer_leaked=false</text>
+            <text x="127" y="155" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">&lt;=30 words · answer_leaked=false</text>
 
             <line x1="235" y1="143" x2="364" y2="143" stroke="var(--cobalt)" stroke-width="1.5" />
             <polygon points="364,139 372,143 364,147" fill="var(--cobalt)" />
             <text x="300" y="135" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--cobalt)">Fix (+0.75)</text>
 
             <rect x="372" y="116" width="168" height="54" rx="6" fill="var(--cobalt)" fill-opacity="0.12" stroke="var(--cobalt)" stroke-opacity="0.55" />
-            <text x="456" y="138" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--cobalt)">Context Distill</text>
-            <text x="456" y="155" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">Drop Turn-1 fail &amp; hint</text>
+            <text x="456" y="138" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--cobalt)">Offline SFT/RFT Distill</text>
+            <text x="456" y="155" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink)">Strip Turn-1 fail &amp; hint</text>
 
             <line x1="456" y1="170" x2="456" y2="210" stroke="var(--cobalt)" stroke-width="1.5" />
             <polygon points="452,210 456,218 460,210" fill="var(--cobalt)" />
 
-            <rect x="290" y="218" width="250" height="72" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
-            <text x="415" y="241" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">K=6 Tutor-Free Mastery Drills</text>
-            <text x="415" y="259" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--emerald)">Same (family, tier) · +0.05 pass / -0.10 fail</text>
-            <text x="415" y="276" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--cobalt)">Total Reward strictly &lt; 1.00 (&lt;= 0.85)</text>
+            <rect x="278" y="218" width="262" height="74" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
+            <text x="409" y="240" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">K=6 Tutor-Free Mastery Drills</text>
+            <text x="409" y="258" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.5" fill="var(--emerald)">min(0.05, 0.35/K) pass / -0.10 fail</text>
+            <text x="409" y="275" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.5" fill="var(--cobalt)">-0.25 + 0.75 + 6×0.05 = +0.80 (cap +0.85)</text>
 
             <line x1="290" y1="254" x2="127" y2="254" stroke="var(--amber)" stroke-width="1.5" stroke-dasharray="4 3" />
             <line x1="127" y1="254" x2="127" y2="178" stroke="var(--amber)" stroke-width="1.5" stroke-dasharray="4 3" />
@@ -412,7 +412,7 @@ const bibtex = `@software{bit4_lexq_2026,
           Training &amp; Pedagogical Signals
         </span>
         <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
-          Anti-Reward-Hacking RLVR, Zero-Leak Tutor &amp; Context Distillation
+          Anti-Reward-Hacking RLVR, Zero-Token-Leak Tutor &amp; Offline Distillation
         </h2>
       </div>
 
@@ -422,27 +422,77 @@ const bibtex = `@software{bit4_lexq_2026,
             Anti-Reward-Hacking RLVR
           </h3>
           <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
-            Across all 11 deterministic <code class="font-mono-code text-xs">VerifierSpec</code> variants, <code class="font-mono-code text-xs">lexq-verify</code> rejects <code class="font-mono-code text-xs">&lt;think&gt;</code>, <code class="font-mono-code text-xs">\boxed&#123;&#125;</code>, non-English tokens, negation traps (<code class="font-mono-code text-xs">not Paris</code>), whole-passage NLI copies, and ungrounded parametric leaks at microsecond speed.
+            Across all 11 deterministic <code class="font-mono-code text-xs">VerifierSpec</code> variants, <code class="font-mono-code text-xs">lexq-verify</code> rejects unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT, <code class="font-mono-code text-xs">\boxed&#123;&#125;</code>, non-Latin scripts, dense non-EN prose, negation traps (<code class="font-mono-code text-xs">not Paris</code>), and ungrounded leaks—while folding Latin-1 &amp; Latin Extended-A names (<code class="font-mono-code text-xs">Łódź</code> &harr; <code class="font-mono-code text-xs">Lodz</code>).
           </p>
         </article>
 
         <article class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-2.5">
           <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">
-            3-Axis PRM &amp; Zero-Leak Coach
+            3-Axis PRM &amp; Zero-Token-Leak Coach
           </h3>
           <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
-            <code class="font-mono-code text-xs">score_lexq_steps</code> pinpoints the exact <code class="font-mono-code text-xs">first_error_step</code> across 17 <code class="font-mono-code text-xs">LexqErrorKind</code> classes. <code class="font-mono-code text-xs">diagnose_and_coach</code> generates a &le;35-word corrective hint guarded by a sensitive-token scrubber guaranteeing <code class="font-mono-code text-xs">answer_leaked == false</code>.
+            <code class="font-mono-code text-xs">score_lexq_steps</code> grades bounded &le;28w single-delta checkpoints (<code class="font-mono-code text-xs">Step 1:</code>, <code class="font-mono-code text-xs">Order:</code>) with strict default-deny semantics across 17 <code class="font-mono-code text-xs">LexqErrorKind</code> classes. <code class="font-mono-code text-xs">diagnose_and_coach</code> emits a &le;30-word rule-level hint verified by a diacritic-aware token scrubber (<code class="font-mono-code text-xs">answer_leaked == false</code>).
           </p>
         </article>
 
         <article class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-2.5">
           <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">
-            Etüt Sınavı &amp; Context Distillation
+            Etüt Sınavı &amp; Offline SFT/RFT Buffer
           </h3>
           <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
-            Models cannot game the tutor: clean 1st-try answers score <code class="font-mono-code text-xs">+1.00</code>, while tutor recovery plus <code class="font-mono-code text-xs">K=6</code> same-tier drills stays strictly capped at <code class="font-mono-code text-xs">&le; +0.85</code>. Only distilled <code class="font-mono-code text-xs">(prompt, clean_answer)</code> pairs enter training buffers.
+            Clean 1st-try passes score <code class="font-mono-code text-xs">+1.00</code>. Tutor recovery plus <code class="font-mono-code text-xs">K</code> drills uses <code class="font-mono-code text-xs">min(0.05, 0.35/K)</code>: <code class="font-mono-code text-xs">K=6</code> yields <code class="font-mono-code text-xs">+0.80</code>; <code class="font-mono-code text-xs">K=7..10</code> hits the <code class="font-mono-code text-xs">+0.35</code> drill cap (<code class="font-mono-code text-xs">+0.85</code> max). Distilled <code class="font-mono-code text-xs">(prompt, clean_answer)</code> pairs enter <strong>offline SFT/RFT buffers only</strong>—never on-policy GRPO gradients.
           </p>
         </article>
+      </div>
+    </section>
+
+    <!-- Design Scope, Guarantees & Trade-offs -->
+    <section id="scope" class="space-y-5">
+      <div>
+        <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+          Methodological Scope
+        </span>
+        <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+          Design Scope, Guarantees &amp; Explicit Trade-offs
+        </h2>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--cobalt)]">
+            1 · Lexical Token Scrubbing vs. Elimination
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            <code class="font-mono-code text-xs">answer_leaked == false</code> guarantees zero verbatim or diacritic-folded target answer tokens in tutor hints—not zero mutual information on 2–3-class problems (<code class="font-mono-code text-xs">natlog_monotonicity</code>, <code class="font-mono-code text-xs">rag_claim_verify</code>, <code class="font-mono-code text-xs">drt_unsolvable_trap</code>) where saying "wrong" narrows choices. Requiring <code class="font-mono-code text-xs">K=6</code> unseen tutor-free drills verifies transfer beyond guessing.
+          </p>
+        </div>
+
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--emerald)]">
+            2 · On-Policy RLVR vs. Offline Distillation &amp; Budget
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            Context-distilled traces (<code class="font-mono-code text-xs">P(y | prompt, fail, hint)</code>) are off-policy w.r.t. <code class="font-mono-code text-xs">P(y | prompt)</code>, so <code class="font-mono-code text-xs">distill_records</code> feed strictly into offline SFT/RFT updates, never on-policy GRPO ratios. To avoid 8–15&times; rollout blowup early in training, start with <code class="font-mono-code text-xs">curriculum="easy"</code> (<code class="font-mono-code text-xs">tiers=[1,2]</code>) and run Etüt on a budgeted failure sample once pass rates reach 40–60%.
+          </p>
+        </div>
+
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--amber)]">
+            3 · Snapshot Grounding &amp; Template Diversity
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            Verification is 100% deterministic against CSP/unit/calendar solvers and the compiled pack snapshot—inheriting WordNet 3.1/ConceptNet noise and Wikidata open-world staleness rather than external omniscient truth. Mix synthetic traces with natural Wikipedia prose (<code class="font-mono-code text-xs">pretrain</code> mode &amp; paraphrase templates) to prevent syntax overfitting on 232 MB–1B models.
+          </p>
+        </div>
+
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--ink)]">
+            4 · Bounded Delta Checkpoints &amp; Latin-A Support
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            For Tier 4–5 CSPs (<code class="font-mono-code text-xs">drt_schedule_grid</code>, <code class="font-mono-code text-xs">drt_transitive_order</code>), fixed-state DeltaNet models still need an external working buffer: <code class="font-mono-code text-xs">lexq</code> replaces verbose <code class="font-mono-code text-xs">&lt;think&gt;</code> monologues with PRM-checked &le;28w state transitions. Proper nouns across Latin-1 + Latin Extended-A (<code class="font-mono-code text-xs">München</code>, <code class="font-mono-code text-xs">Łódź</code>, <code class="font-mono-code text-xs">Dvořák</code>, <code class="font-mono-code text-xs">Erdoğan</code>) are folded &amp; accepted while non-EN paragraphs (&gt;16% density) remain blocked.
+          </p>
+        </div>
       </div>
     </section>
 

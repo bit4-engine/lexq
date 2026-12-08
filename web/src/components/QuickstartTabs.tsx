@@ -25,7 +25,7 @@ const check = JSON.parse(
 );
 console.log(check.outcome_ok, check.grpo_reward); // true, 1.0
 
-// 3. Zero-leak Diagnostic Tutor (<= 35 words, answer_leaked === false)
+// 3. Zero-token-leak Diagnostic Tutor (<= 30 words, answer_leaked === false)
 const hint = JSON.parse(
   wasm_diagnose_and_coach('WRONG_ANSWER', '', JSON.stringify(item.verifier_spec))
 );
@@ -37,19 +37,22 @@ console.log(hint.hint.answer_leaked, hint.hint.coach_prompt);`,
     code: `import lexq
 from lexq.tutor import MasteryExamSession
 
-# 1. Generate a baseline challenge from the mmap'd KnowledgePack
-item = lexq.generate_samples(count=1, domain="mixed", mode="rlvr", pack_path="lexq_pack.bin")[0]
+# 1. Generate a curriculum-filtered challenge from the mmap'd KnowledgePack
+item = lexq.generate_samples(
+    count=1, domain="logic", curriculum="easy", tiers=[1, 2],
+    families=["drt_entity_state", "constraint_multi_rule"], mode="rlvr", pack_path="lexq_pack.bin",
+)[0]
 session = MasteryExamSession(item, pack_path="lexq_pack.bin", seed=2026)
 
-# 2. Clean 1st-try pass (+1.00) strictly dominates any tutor-assisted episode (<= +0.85)
+# 2. Clean 1st-try (+1.00) strictly beats tutor path (K=6 -> +0.80; K>=7 capped at <= +0.85)
 t1 = session.submit_initial(bad_rollout)         # -0.25 -> NEEDS_TUTOR
-assert t1.coach_hint["answer_leaked"] is False   # Deterministic zero-answer-leak guard
+assert t1.coach_hint["answer_leaked"] is False   # Deterministic token scrubber (<= 30 words)
 
 t2 = session.submit_tutor_retry(fixed_rollout)   # +0.75 -> spawns K=6 tutor-free drills
 for idx, q in enumerate(t2.drill_questions):
     session.submit_drill_answer(idx, model_solve(q["prompt"]))
 
-# 3. Context Distillation records clean Turn-2 & drill traces (discards Turn-1 fail + hint)
+# 3. Context Distillation records clean Turn-2 & drill traces for offline SFT/RFT (never on-policy RL)
 clean_distill = session.distill_records`,
   },
   rust: {
@@ -91,10 +94,10 @@ assert!(!hint.answer_leaked);`,
   --wordnet wordnet_dict --kaikki kaikki.jsonl.zst --conceptnet assertions.csv.gz \\
   --out lexq_pack.bin
 
-# 2. Stream deterministic, verified JSONL.zst shards across 4 pillars & 18 families
-./target/release/lexq-cli gen --pack lexq_pack.bin --domain mixed --mode rlvr --tokens 50000000 --out-dir ./data
+# 2. Stream deterministic, verified JSONL.zst shards with curriculum & family filters
+./target/release/lexq-cli gen --pack lexq_pack.bin --domain mixed --curriculum easy --tiers 1,2 --mode rlvr --target-tokens 50000000 --out-dir ./data
 
-# 3. Run zero-leak Diagnostic Tutor on a candidate trace
+# 3. Run zero-token-leak Diagnostic Tutor on a candidate trace
 ./target/release/lexq-cli coach --response "5 kg" --steps "Start: convert.||Unit: 5 kg" \\
   --spec '{"kind":"ExactQty","expected_num":5000,"expected_den":1,"unit":"m",...}'`,
   },

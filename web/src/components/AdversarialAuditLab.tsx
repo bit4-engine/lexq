@@ -196,6 +196,36 @@ const AUDIT_CASES: AuditCase[] = [
       require_strict_order: true,
     },
   },
+  {
+    name: 'Latin Extended-A Folding ("Łódź" <- "Lodz")',
+    category: 'Unicode Alias',
+    response: 'Final answer: Lodz',
+    steps: '',
+    expectOutcome: true,
+    expectFormat: true,
+    expectErrorKind: 'None',
+    spec: {
+      kind: 'ExactEntityAlias',
+      canonical: 'Łódź',
+      aliases: [],
+      case_sensitive: false,
+    },
+  },
+  {
+    name: 'Non-Latin Script Reject (CJK)',
+    category: 'Anti-Swamp',
+    response: 'Final answer: 東京',
+    steps: '',
+    expectOutcome: false,
+    expectFormat: false,
+    expectErrorKind: 'NonEnglishText',
+    spec: {
+      kind: 'ExactEntityAlias',
+      canonical: 'Tokyo',
+      aliases: [],
+      case_sensitive: false,
+    },
+  },
 ];
 
 export const AdversarialAuditLab: React.FC<{ rt: LexqRuntime }> = ({ rt }) => {
@@ -218,7 +248,7 @@ export const AdversarialAuditLab: React.FC<{ rt: LexqRuntime }> = ({ rt }) => {
       const answerLeaked = Boolean(coach.data.hint?.answer_leaked);
       const coachWords = countWordsClient(coach.data.hint?.coach_prompt || '');
       const expectsFailure = !tc.expectOutcome || !tc.expectFormat;
-      const coachOk = !answerLeaked && coachWords <= 35 && (!expectsFailure || coachWords > 0);
+      const coachOk = !answerLeaked && coachWords <= 30 && (!expectsFailure || coachWords > 0);
       const passedExpectation =
         okApi &&
         outcomeOk === tc.expectOutcome &&
@@ -300,7 +330,7 @@ export const AdversarialAuditLab: React.FC<{ rt: LexqRuntime }> = ({ rt }) => {
         <div className="space-y-0.5">
           <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink)]">
             <ShieldAlert className="w-4 h-4 text-[var(--cobalt)]" />
-            Anti-Reward-Hacking &amp; Zero-Leak Tutor Audit Suite
+            Anti-Reward-Hacking &amp; Zero-Token-Leak Tutor Audit Suite
           </div>
           <p className="text-xs text-[var(--ink-muted)]">
             Executes {AUDIT_CASES.length} adversarial RLVR + Coach cases live in WebAssembly with
