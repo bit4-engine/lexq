@@ -31,9 +31,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Python C-ABI & Tutor smoke test
+      - name: Install Python editable package & smoke test
         run: |
-          PYTHONPATH=crates/py/python python3 - <<'PY'
+          python3 -m pip install --upgrade pip setuptools wheel
+          pip install -e crates/py --no-build-isolation
+          python3 - <<'PY'
           import lexq
           from lexq.tutor import MasteryExamSession, TutorRewardConfig
 
@@ -55,7 +57,7 @@ jobs:
               sess.submit_drill_answer(idx, q["response"], q["steps"])
           assert sess.status == "PASSED_MASTERY"
           assert abs(sess.episode_reward - 0.80) < 1e-9
-          assert TutorRewardConfig(drill_count=10).per_drill_fail() == -0.07
+          assert abs(TutorRewardConfig(drill_count=10).per_drill_fail() - (-0.07)) < 1e-12
           print("CI PYTHON SMOKE OK")
           PY
 

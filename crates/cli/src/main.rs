@@ -1200,14 +1200,36 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             .or_default() += 1;
     }
 
+    let scored = overall.total;
+    for (&id, meta) in &eval_map {
+        if seen_ids.contains(&id) {
+            continue;
+        }
+        overall.record(false, false, 0.0, 0.0);
+        by_pillar
+            .entry(meta.pillar.clone())
+            .or_default()
+            .record(false, false, 0.0, 0.0);
+        by_family
+            .entry(meta.family.clone())
+            .or_default()
+            .record(false, false, 0.0, 0.0);
+        by_tier
+            .entry(meta.tier.clone())
+            .or_default()
+            .record(false, false, 0.0, 0.0);
+        *error_kinds
+            .entry("MissingPrediction".to_owned())
+            .or_default() += 1;
+    }
+
     let missing = eval_map.len().saturating_sub(seen_ids.len());
     let total = eval_map.len();
-    let denom = overall.total.max(1) as f64;
+    let denom = total.max(1) as f64;
     let mut out = String::with_capacity(1024);
     let _ = write!(
         out,
-        "{{\"total\":{total},\"scored\":{},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"by_pillar\":{{",
-        overall.total,
+        "{{\"total\":{total},\"scored\":{scored},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"by_pillar\":{{",
         (overall.passed as f64) / denom,
         (overall.format_ok as f64) / denom,
         overall.reward_sum / denom,

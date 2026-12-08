@@ -651,15 +651,32 @@ pub fn gen_schedule_grid(
 
     let mut expected_map = BTreeMap::new();
     let mut steps = Vec::with_capacity(n + 1);
-    steps.push(format!(
-        "Eliminate: prune impossible {}-{} pairs from clues.",
-        skin.slot_noun, skin.role_noun
-    ));
+    let elim_step = match rng.gen_range_usize(4) {
+        0 => format!(
+            "Eliminate: prune impossible {}-{} pairs from clues.",
+            skin.slot_noun, skin.role_noun
+        ),
+        1 => format!(
+            "Eliminate: rule out invalid {}-{} combinations from clues.",
+            skin.slot_noun, skin.role_noun
+        ),
+        2 => format!(
+            "Eliminate: narrow valid {}-{} domains sequentially.",
+            skin.entity_noun, skin.slot_noun
+        ),
+        _ => format!(
+            "Eliminate: cross off forbidden {}/{} pairings.",
+            skin.slot_noun, skin.role_noun
+        ),
+    };
+    steps.push(elim_step);
     let mut kv_pairs = Vec::with_capacity(n);
+    let mut kv_colon = Vec::with_capacity(n);
     for e in 0..n {
         let val = format!("{}|{}", slots[slot_perm[e]], roles[role_perm[e]]);
         expected_map.insert(entities[e].to_owned(), val.clone());
         kv_pairs.push(format!("{}={val}", entities[e]));
+        kv_colon.push(format!("{}: {val}", entities[e]));
         steps.push(format!(
             "Assign: {} -> {} ({}).",
             entities[e], slots[slot_perm[e]], roles[role_perm[e]]
@@ -677,9 +694,12 @@ pub fn gen_schedule_grid(
     }
     json_obj.push('}');
 
+    let use_colon_kv = answer_style == AnswerStyle::Labeled && rng.gen_bool();
     if mode == GenMode::Rlvr {
         if answer_style == AnswerStyle::StrictStructured {
             prompt.push_str("Solve the grid uniquely. Output JSON mapping each entity to \"<slot>|<role>\".");
+        } else if use_colon_kv {
+            prompt.push_str("Solve the grid uniquely. End with a final line: Final answer: <Entity1: slot|role; Entity2: slot|role; ...>");
         } else {
             prompt.push_str("Solve the grid uniquely. End with a final line: Final answer: <Entity1=slot|role, ...>");
         }
@@ -692,10 +712,19 @@ pub fn gen_schedule_grid(
             format!("Therefore, the unique schedule is {}.", kv_pairs.join(", ")),
             kv_pairs.join(", "),
         ),
-        AnswerStyle::Labeled => (
-            format!("Final answer: {}", kv_pairs.join(", ")),
-            kv_pairs.join(", "),
-        ),
+        AnswerStyle::Labeled => {
+            if use_colon_kv {
+                (
+                    format!("Final answer: {}", kv_colon.join("; ")),
+                    kv_pairs.join(", "),
+                )
+            } else {
+                (
+                    format!("Final answer: {}", kv_pairs.join(", ")),
+                    kv_pairs.join(", "),
+                )
+            }
+        }
         AnswerStyle::StrictStructured => (format!("Final answer: {json_obj}"), json_obj),
     };
 

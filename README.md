@@ -67,7 +67,7 @@ cargo build --release -p lexq-py -p lexq-cli
 ### 2. Python RLVR, Curriculum Filtering & Mastery Exam
 
 ```bash
-pip install -e crates/py --no-build-isolation
+pip install -e crates/py
 ```
 
 ```python

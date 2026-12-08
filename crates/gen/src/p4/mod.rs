@@ -742,8 +742,14 @@ fn gen_rag_claim_verify(
         if mode == GenMode::Rlvr {
             prompt.push_str(nli_rlvr_suffix(out_fmt));
         }
+        let step0 = match rng.gen_range_usize(4) {
+            0 => "Check: locate direct supporting statement in passage.".to_owned(),
+            1 => "Check: find verbatim supporting evidence inside the passage.".to_owned(),
+            2 => "Check: match claim wording directly against passage sentences.".to_owned(),
+            _ => "Check: verify passage contains explicit supporting details.".to_owned(),
+        };
         let steps = vec![
-            "Check: locate direct supporting statement in passage.".to_owned(),
+            step0,
             format!("Span: \"{gold_span}\""),
         ];
         let tail = format_nli_pair(out_fmt, "Supported", &gold_span, true);
@@ -1322,10 +1328,18 @@ fn gen_rag_two_doc_conflict(
                         prompt.push_str("\nEnd with lines:\nAttribute: <attribute>\nDoc A: <value>\nDoc B: <value>");
                     }
                 }
-                let steps = vec![
-                    format!("Check: compare Source A and Source B on {attr}."),
-                    format!("Check: Source A states {orig}; Source B states {repl}{}", end_dot(&repl)),
-                ];
+                let step0 = match rng.gen_range_usize(4) {
+                    0 => format!("Check: compare {lbl_a} and {lbl_b} on {attr}."),
+                    1 => format!("Check: inspect `{attr}` differences between {lbl_a} and {lbl_b}."),
+                    2 => format!("Check: contrast {lbl_a} vs {lbl_b} values for {attr}."),
+                    _ => format!("Check: cross-check {attr} statements across {lbl_a} and {lbl_b}."),
+                };
+                let step1 = match rng.gen_range_usize(3) {
+                    0 => format!("Check: {lbl_a} states {orig}; {lbl_b} states {repl}{}", end_dot(&repl)),
+                    1 => format!("Check: {lbl_a} reports \"{orig}\", whereas {lbl_b} writes \"{repl}\"{}", end_dot(&repl)),
+                    _ => format!("Check: mismatch found ({orig} in {lbl_a} vs {repl} in {lbl_b})."),
+                };
+                let steps = vec![step0, step1];
                 let tail = if use_json {
                     let mut obj = String::from("{\"conflict_attr\":");
                     write_json_str(&mut obj, &attr);

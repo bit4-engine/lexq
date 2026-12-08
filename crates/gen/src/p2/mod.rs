@@ -194,10 +194,13 @@ fn gen_natlog_monotonicity(
         prompt.push_str(" End with a final line: Final answer: <Entails|Contradicts|Neutral>");
     }
 
-    let steps = vec![
-        format!("Rule: verify taxonomy relation {sub} subset {sup}."),
-        rule_desc,
-    ];
+    let rule0 = match rng.gen_range_usize(4) {
+        0 => format!("Rule: verify taxonomy relation {sub} subset {sup}."),
+        1 => format!("Rule: check monotone taxonomy link ({sub} is hyponym of {sup})."),
+        2 => format!("Rule: resolve quantifier polarity via taxonomy subset {sub} <= {sup}."),
+        _ => format!("Rule: evaluate upward/downward entailment over taxonomy {sub} -> {sup}."),
+    };
+    let steps = vec![rule0, rule_desc];
     let eff_style = if answer_style == AnswerStyle::StrictStructured {
         AnswerStyle::Labeled
     } else {
@@ -348,8 +351,13 @@ fn gen_syntax_isomorphism(
             }
         }
 
+        let step0 = match rng.gen_range_usize(3) {
+            0 => format!("Rule: identify syntactic voice of '{verb}' ({past}/{past_part})."),
+            1 => format!("Rule: map active/passive voice roles for action '{verb}'."),
+            _ => format!("Rule: parse syntactic voice structure around verb '{verb}'."),
+        };
         let steps = vec![
-            format!("Rule: identify syntactic voice of '{verb}' ({past}/{past_part})."),
+            step0,
             format!("State: Agent={agent}, Action={verb}, Patient={patient}."),
         ];
         let mut json_obj = String::from("{");
@@ -418,8 +426,13 @@ fn gen_syntax_isomorphism(
     if mode == GenMode::Rlvr {
         prompt.push_str(" End with a final line: Final answer: <noun>");
     }
+    let step0 = match rng.gen_range_usize(3) {
+        0 => format!("Rule: parse voice transformation around action verb '{verb}'."),
+        1 => format!("Rule: determine active/passive syntactic voice for action verb '{verb}'."),
+        _ => format!("Rule: trace semantic roles under syntactic voice of '{verb}'."),
+    };
     let steps = vec![
-        format!("Rule: parse voice transformation around action verb '{verb}'."),
+        step0,
         format!("State: Agent={agent}; Patient={patient}."),
     ];
     let eff_style = if answer_style == AnswerStyle::StrictStructured {
@@ -538,8 +551,14 @@ fn gen_lex_sense_contrast(
         prompt.push_str(" End with a final line: Final answer: <option>");
     }
 
+    let step0 = match rng.gen_range_usize(4) {
+        0 => "Rule: align definition semantics while excluding unrelated candidates.".to_string(),
+        1 => "Rule: match exact lexical gloss against candidate meanings.".to_string(),
+        2 => "Rule: identify the term whose dictionary definition fits the gloss.".to_string(),
+        _ => "Rule: contrast semantic gloss cues and filter out distractors.".to_string(),
+    };
     let steps = vec![
-        "Rule: align definition semantics while excluding unrelated candidates.".to_string(),
+        step0,
         format!("State: '{target_word}' matches the gloss exactly."),
     ];
     let eff_style = if answer_style == AnswerStyle::StrictStructured {

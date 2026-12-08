@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: lexq
+Version: 0.1.0
+Summary: Deterministic Zero-LLM Synthetic Data Factory, Microsecond RLVR/PRM Verifier, and Diagnostic Tutor (C-ABI + Python)
+Author: Bit4 Engine Contributors
+License: MIT OR Apache-2.0
+Keywords: rlvr,prm,synthetic-data,verification,reasoning,bit4
+Requires-Python: >=3.10
