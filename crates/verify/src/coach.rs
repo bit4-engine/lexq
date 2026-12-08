@@ -90,11 +90,17 @@ pub fn per_drill_pass_bonus(cfg: &TutorRewardConfig, drill_count: usize) -> f64 
 }
 
 #[inline]
+pub fn per_drill_fail_penalty(cfg: &TutorRewardConfig, drill_count: usize) -> f64 {
+    let scaled = -2.0 * per_drill_pass_bonus(cfg, drill_count);
+    cfg.drill_fail_penalty.max(scaled)
+}
+
+#[inline]
 pub fn compute_drill_step_reward(cfg: &TutorRewardConfig, passed: bool, drill_count: usize) -> f64 {
     if passed {
         per_drill_pass_bonus(cfg, drill_count)
     } else {
-        cfg.drill_fail_penalty
+        per_drill_fail_penalty(cfg, drill_count)
     }
 }
 

@@ -226,6 +226,26 @@ const AUDIT_CASES: AuditCase[] = [
       case_sensitive: false,
     },
   },
+  {
+    name: 'SI Unicode Symbol ("12 m²")',
+    category: 'SI Units',
+    response: 'Final answer: 12 m²',
+    steps: '',
+    expectOutcome: true,
+    expectFormat: true,
+    expectErrorKind: 'None',
+    spec: {
+      kind: 'ExactQty',
+      expected_num: 12,
+      expected_den: 1,
+      unit: 'm^2',
+      rel_tol_num: 1,
+      rel_tol_den: 100,
+      abs_tol_num: 1,
+      abs_tol_den: 1000,
+      allow_equivalent_units: true,
+    },
+  },
 ];
 
 export const AdversarialAuditLab: React.FC<{ rt: LexqRuntime }> = ({ rt }) => {

@@ -472,7 +472,27 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         })
         .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1));
     let v_elapsed = v_start.elapsed().as_secs_f64().max(1e-9);
+    let v_samples_sec = (samples as f64) / v_elapsed;
     let v_tok_sec = (v_tokens as f64) / v_elapsed;
+
+    // Single-thread native p50/p95/p99 latency sample (10,000 iterations after 256 warm-up calls)
+    let mut lat_scratch = VerifyScratch::new();
+    for idx in 0..256 {
+        let s = &pool[idx % pool_len];
+        let _ = verify_bytes(s.response.as_bytes(), &s.verifier_spec, &mut lat_scratch);
+    }
+    let lat_n = 10_000usize;
+    let mut lats_ns = Vec::with_capacity(lat_n);
+    for idx in 0..lat_n {
+        let s = &pool[idx % pool_len];
+        let t0 = Instant::now();
+        let _ = verify_bytes(s.response.as_bytes(), &s.verifier_spec, &mut lat_scratch);
+        lats_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+    lats_ns.sort_unstable();
+    let p50_us = (lats_ns[lat_n / 2] as f64) / 1_000.0;
+    let p95_us = (lats_ns[(lat_n * 95) / 100] as f64) / 1_000.0;
+    let p99_us = (lats_ns[(lat_n * 99) / 100] as f64) / 1_000.0;
 
     let bench_dir = std::env::temp_dir().join(format!("lexq_bench_{}", std::process::id()));
     let stream_cfg = GenerateConfig {
@@ -502,9 +522,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
     };
     let _ = fs::remove_dir_all(&bench_dir);
+    let stream_samples_sec = (manifest.total_samples as f64) / manifest.elapsed_secs.max(1e-9);
 
     println!(
-        "{{\n  \"verify_samples\": {samples},\n  \"verify_passed\": {v_ok},\n  \"verify_tokens\": {v_tokens},\n  \"verify_elapsed_secs\": {v_elapsed:.4},\n  \"verify_tokens_per_sec\": {v_tok_sec:.2},\n  \"stream_samples\": {},\n  \"stream_tokens\": {},\n  \"stream_elapsed_secs\": {:.4},\n  \"stream_tokens_per_sec\": {:.2}\n}}",
+        "{{\n  \"verify_samples\": {samples},\n  \"verify_passed\": {v_ok},\n  \"verify_tokens\": {v_tokens},\n  \"verify_elapsed_secs\": {v_elapsed:.4},\n  \"verify_samples_per_sec\": {v_samples_sec:.2},\n  \"verify_tokens_per_sec\": {v_tok_sec:.2},\n  \"verify_p50_us\": {p50_us:.3},\n  \"verify_p95_us\": {p95_us:.3},\n  \"verify_p99_us\": {p99_us:.3},\n  \"stream_samples\": {},\n  \"stream_tokens\": {},\n  \"stream_elapsed_secs\": {:.4},\n  \"stream_samples_per_sec\": {stream_samples_sec:.2},\n  \"stream_tokens_per_sec\": {:.2}\n}}",
         manifest.total_samples,
         manifest.total_approx_tokens,
         manifest.elapsed_secs,

@@ -508,7 +508,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
             +{rewardInfo?.per_drill_pass_bonus.toFixed(3) ?? '0.050'} / pass
           </div>
           <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
-            Fail penalty: −0.100 · Cap: +0.35
+            Fail penalty: {rewardInfo?.drill_fail_penalty.toFixed(3) ?? '−0.100'} (2× pass) · Cap: +0.35
           </div>
         </div>
       </div>
@@ -775,8 +775,9 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
               </button>
             </div>
             <p className="text-[11px] text-[var(--ink-muted)]">
-              Turn-1 mistakes and tutor hints are stripped—only clean 1st-try, distilled Turn-2, and
-              tutor-free drill successes enter offline SFT/RFT distillation buffers (kept separate from on-policy RLVR gradients).
+              Offline NLL buffer (kept separate from on-policy RL): tutor independence is enforced structurally
+              by stripping Turn-1 fails/hints and admitting only <code className="font-mono-code">PASSED_MASTERY</code>{' '}
+              traces (episode_reward serves multi-turn RL &amp; gating).
             </p>
             <div className="max-h-64 overflow-y-auto space-y-1.5">
               {distillRecords.length === 0 ? (

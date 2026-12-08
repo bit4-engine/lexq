@@ -124,11 +124,18 @@ fn test_latin_extended_a_folding_boundaries_and_anti_swamp() {
         "Škoda",
         "Wrocław",
         "İstanbul",
+        "Łódź, Wrocław, Gdańsk",
+        "Antonín Dvořák",
     ] {
         assert!(is_valid_en_text(proper.as_bytes()), "failed proper noun: {proper}");
     }
     let en_prose = "Antonín Dvořák composed symphonies while visiting Łódź, Zürich, København, and München.";
     assert!(is_valid_en_text(en_prose.as_bytes()));
+
+    // 1b. Scientific & SI unit symbols pass EN allowlist cleanly
+    for si in ["12 m²", "5 m³", "470 Ω", "15 µm", "15 μg", "20 °C", "±0.5"] {
+        assert!(is_valid_en_text(si.as_bytes()), "failed SI unit text: {si}");
+    }
 
     // 2. Dense non-English paragraphs (>12% non-ASCII Latin with >= 48 letters) & non-Latin scripts fail
     let dense_pl = "Łódź i Wrocław są dużymi miastami gdzie żółć źdźbła łączy się z gęśą jaźnią w każdej części.";

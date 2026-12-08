@@ -5,8 +5,8 @@ use lexq_verify::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, NliLabel, TutorRewardConfig,
     VerifierSpec, VerifyScratch, coach::MAX_COACH_WORDS, compute_drill_step_reward,
     compute_episode_reward, compute_grpo_reward, compute_grpo_reward_for_spec, diagnose_and_coach,
-    extract_rlvr_answer, per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round,
-    verify_response, verify_with_steps,
+    extract_rlvr_answer, per_drill_fail_penalty, per_drill_pass_bonus, score_lexq_steps,
+    tutor_fix_reward_for_round, verify_response, verify_with_steps,
 };
 
 #[test]
@@ -653,8 +653,14 @@ fn test_diagnose_and_coach_all_specs_zero_leak_and_reward_bounds() {
             capped <= 0.85 + 1e-9,
             "k={k} tutor max {capped} must stay strictly < 1.00"
         );
-        assert!((compute_drill_step_reward(&cfg, false, k) - (-0.10)).abs() < 1e-12);
+        let fail_pen = compute_drill_step_reward(&cfg, false, k);
+        let expected_fail = per_drill_fail_penalty(&cfg, k);
+        assert!((fail_pen - expected_fail).abs() < 1e-12);
+        assert!((fail_pen - (-2.0 * bonus)).abs() < 1e-12);
+        assert!(fail_pen >= cfg.drill_fail_penalty - 1e-12);
     }
+    assert!((per_drill_fail_penalty(&cfg, 6) - (-0.10)).abs() < 1e-12);
+    assert!((per_drill_fail_penalty(&cfg, 10) - (-0.07)).abs() < 1e-12);
 }
 
 #[test]
@@ -1462,4 +1468,41 @@ fn test_unicode_latin_extended_a_diacritic_matching_and_coach_safety() {
     assert!(ist_vr.outcome_ok);
     let ist_hint = diagnose_and_coach("Final answer: İzmir", None, &istanbul_spec);
     assert!(!ist_hint.answer_leaked);
+
+    // 5. SI Unicode symbols (m², m³, µm) verify cleanly in ExactQty
+    let qty_area = VerifierSpec::ExactQty {
+        expected_num: 12,
+        expected_den: 1,
+        unit: "m^2".to_owned(),
+        rel_tol_num: 1,
+        rel_tol_den: 100,
+        abs_tol_num: 1,
+        abs_tol_den: 1000,
+        allow_equivalent_units: true,
+    };
+    assert!(verify_response("Final answer: 12 m²", &qty_area).outcome_ok);
+
+    let qty_vol = VerifierSpec::ExactQty {
+        expected_num: 5,
+        expected_den: 1,
+        unit: "m^3".to_owned(),
+        rel_tol_num: 1,
+        rel_tol_den: 100,
+        abs_tol_num: 1,
+        abs_tol_den: 1000,
+        allow_equivalent_units: true,
+    };
+    assert!(verify_response("Final answer: 5 m³", &qty_vol).outcome_ok);
+
+    let qty_um = VerifierSpec::ExactQty {
+        expected_num: 15,
+        expected_den: 1,
+        unit: "um".to_owned(),
+        rel_tol_num: 1,
+        rel_tol_den: 100,
+        abs_tol_num: 1,
+        abs_tol_den: 1000,
+        allow_equivalent_units: true,
+    };
+    assert!(verify_response("Final answer: 15 µm", &qty_um).outcome_ok);
 }

@@ -23,6 +23,9 @@ class TutorRewardConfig:
         denom = max(1, actual_drill_count if actual_drill_count is not None else self.drill_count)
         return min(self.drill_pass_reward, self.drill_bonus_cap / denom)
 
+    def per_drill_fail(self, actual_drill_count: int | None = None) -> float:
+        return max(self.drill_fail_penalty, -2.0 * self.per_drill_pass(actual_drill_count))
+
     @property
     def tutor_episode_ceiling(self) -> float:
         return min(
@@ -239,7 +242,7 @@ class MasteryExamSession:
         ok, hint = self._evaluate_with_prm(response, q["verifier_spec"], steps)
         actual_k = len(self.drill_questions)
         step_rew = (
-            self.cfg.per_drill_pass(actual_k) if ok else self.cfg.drill_fail_penalty
+            self.cfg.per_drill_pass(actual_k) if ok else self.cfg.per_drill_fail(actual_k)
         )
         self.raw_reward += step_rew
         self.drill_results.append((q, ok, hint))

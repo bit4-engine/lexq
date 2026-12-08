@@ -142,7 +142,9 @@ pub fn is_valid_en_text(bytes: &[u8]) -> bool {
             0x0020..=0x007E => true,  // ASCII printable
             0x00A3 => true,           // '£'
             0x00B0 | 0x00B1 => true,  // '°', '±'
+            0x00B2 | 0x00B3 => true,  // '²', '³'
             0x00B5 | 0x03BC => true,  // 'µ', 'μ'
+            0x03A9 | 0x2126 => true,  // 'Ω', Ohm sign 'Ω'
             0x00C0..=0x00FF => true,  // Latin-1 letters + '×' (0xD7) + '÷' (0xF7)
             0x0100..=0x017E => true,  // Latin Extended-A letters
             0x2013 | 0x2014 => true,  // '–', '—'

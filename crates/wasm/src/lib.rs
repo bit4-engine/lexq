@@ -8,8 +8,9 @@ use lexq_core::{
 use lexq_gen::{DrillConfig, PackGenIndex, generate_drill_with_index};
 use lexq_verify::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, TutorRewardConfig, VerifierSpec, VerifyScratch,
-    compute_episode_reward, compute_grpo_reward, diagnose_and_coach, per_drill_pass_bonus,
-    score_lexq_steps, tutor_fix_reward_for_round, verify_with_steps, write_json_str,
+    compute_episode_reward, compute_grpo_reward, diagnose_and_coach, per_drill_fail_penalty,
+    per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round, verify_with_steps,
+    write_json_str,
 };
 use wasm_bindgen::prelude::*;
 
@@ -393,6 +394,7 @@ pub fn wasm_tutor_reward_summary(
 ) -> String {
     let cfg = TutorRewardConfig::default();
     let per_drill = per_drill_pass_bonus(&cfg, drill_count);
+    let drill_fail = per_drill_fail_penalty(&cfg, drill_count);
     let r1 = tutor_fix_reward_for_round(&cfg, 1);
     let r2 = tutor_fix_reward_for_round(&cfg, 2);
     let episode = compute_episode_reward(&cfg, clean_first_try, raw_sum);
@@ -404,7 +406,7 @@ pub fn wasm_tutor_reward_summary(
         r2,
         cfg.tutor_fix_fail_penalty,
         per_drill,
-        cfg.drill_fail_penalty,
+        drill_fail,
         cfg.drill_bonus_cap,
         cfg.max_remediation_rounds,
         episode

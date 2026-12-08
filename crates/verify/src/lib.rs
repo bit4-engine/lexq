@@ -9,7 +9,7 @@ pub mod verify;
 
 pub use coach::{
     CoachHint, TutorRewardConfig, compute_drill_step_reward, compute_episode_reward,
-    diagnose_and_coach, per_drill_pass_bonus, tutor_fix_reward_for_round,
+    diagnose_and_coach, per_drill_fail_penalty, per_drill_pass_bonus, tutor_fix_reward_for_round,
 };
 pub use extract::extract_rlvr_answer;
 pub use json::{JsonVal, parse_json_bytes, write_json_str};
