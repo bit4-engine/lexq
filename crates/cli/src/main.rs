@@ -8,8 +8,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use lexq_core::{
-    Compression, CurriculumProfile, Domain, GenMode, KnowledgePack, OutputFormat, PackError,
-    approx_tokens,
+    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
+    PackError, approx_tokens,
 };
 use lexq_gen::{
     AuditConfig, FilterConfig, GenerateConfig, audit_dataset, filter_dataset, format_sample,
@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
-        "gen" => cmd_gen(&args[1..]),
+        "gen" | "generate" => cmd_gen(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "prm" => cmd_prm(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
@@ -50,7 +50,8 @@ fn print_usage() {
     eprintln!(
         "lexq-cli 0.1.0\n\
          Subcommands:\n  \
-           gen       Generate verified samples (stdout --count or streaming --out-dir)\n  \
+           gen|generate  Generate verified samples (stdout --count or streaming --out-dir)\n  \
+                         Supports --curriculum easy|pretrain|balanced|hard, --tiers 1,2, --families f1,f2\n  \
            verify    Verify response against VerifierSpec JSON (or --jsonl batch)\n  \
            prm       Score multi-step reasoning checkpoints ('step1 || step2 || ...')\n  \
            bench     Benchmark lexq-verify (>=5M tok/s) and streaming throughput\n  \
@@ -133,10 +134,40 @@ fn cmd_gen(args: &[String]) -> ExitCode {
             }
             "--curriculum" => {
                 let Some(c) = args.get(i + 1).and_then(|s| CurriculumProfile::parse(s)) else {
-                    eprintln!("invalid --curriculum");
+                    eprintln!("invalid --curriculum (expected easy|pretrain|balanced|hard)");
                     return ExitCode::from(2);
                 };
                 cfg.curriculum = c;
+                i += 2;
+            }
+            "--tiers" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --tiers");
+                    return ExitCode::from(2);
+                };
+                match CurriculumProfile::parse_tier_mask_csv(raw) {
+                    Ok(mask) => cfg.tier_mask = mask,
+                    Err(e) => {
+                        eprintln!("invalid --tiers ({e})");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--families" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --families");
+                    return ExitCode::from(2);
+                };
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some(fam) = FamilyId::parse(tok) else {
+                        eprintln!("invalid family in --families: {tok}");
+                        return ExitCode::from(2);
+                    };
+                    if !cfg.families.contains(&fam) {
+                        cfg.families.push(fam);
+                    }
+                }
                 i += 2;
             }
             "--compress" => {

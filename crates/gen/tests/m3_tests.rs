@@ -17,7 +17,7 @@ use lexq_gen::miner::{
 use lexq_gen::p2::shares_stem;
 use lexq_gen::{GenerateConfig, generate_batch_with_pack, generate_stream_with_pack};
 use lexq_ingest::{IngestConfig, run_ingest};
-use lexq_verify::{VerifyScratch, verify_with_steps};
+use lexq_verify::{VerifyScratch, compute_grpo_reward_for_spec, verify_with_steps};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -853,4 +853,316 @@ fn test_shares_stem_utf8_char_boundary_safe() {
 
     assert!(shares_stem("cafés", "The cafés opened early."));
     assert!(!shares_stem("fiancés", "The résumé was reviewed."));
+}
+
+fn build_wiki_only_realistic_pack(tag: &str) -> (PathBuf, KnowledgePack) {
+    use lexq_core::pack::schema::{FLAG_WIKIPEDIA_LEADS, WikiDocRec, WikiSentRec};
+    use lexq_ingest::props::CURATED_PROPERTIES;
+    use lexq_ingest::writer::{PackWriteData, StringArenaBuilder, write_pack_atomic};
+
+    let out = std::env::temp_dir().join(format!("lexq_wikionly_{tag}_{}.bin", std::process::id()));
+    let _ = fs::remove_file(&out);
+
+    let mut arena = StringArenaBuilder::new();
+    let prop_meta: Vec<lexq_core::pack::schema::PropertyMetaRec> = CURATED_PROPERTIES
+        .iter()
+        .map(|p| lexq_core::pack::schema::PropertyMetaRec {
+            pid: p.pid,
+            domain_mask: p.domain_mask,
+            label: arena.intern(p.label).unwrap(),
+            trigger_keywords: arena.intern(p.trigger_keywords).unwrap(),
+            range_kind: p.range_kind,
+            is_functional: p.is_functional,
+            is_temporal: p.is_temporal,
+            _pad: [0; 5],
+        })
+        .collect();
+
+    let articles = [
+        (
+            "Ada Lovelace",
+            [
+                "Ada Lovelace was born in 1815 in London and became famous for writing the first published algorithm intended for Charles Babbage's Analytical Engine despite widespread skepticism among nineteenth century engineers across Europe.",
+                "In her extensive 1843 translation notes she explained how symbolic computing machines could compose music and manipulate general mathematical symbols beyond pure numerical calculation.",
+            ],
+        ),
+        (
+            "Grace Hopper",
+            [
+                "Grace Hopper completed her doctorate in mathematics at Yale University in 1934 and later pioneered machine independent programming languages including COBOL for naval and commercial computation across large institutional laboratories.",
+                "Colleagues often recalled her famous demonstration with a 30 × 1 centimeter wire representing one nanosecond of signal travel time during crowded engineering lectures.",
+            ],
+        ),
+        (
+            "Alan Turing",
+            [
+                "Alan Turing introduced the theoretical computing model later called the Turing machine in 1936 while analyzing fundamental limits of mechanical decidability and formal mathematical logic at Cambridge.",
+                "During World War Two his codebreaking group designed electromechanical Bombe machines that decrypted thousands of intercepted military messages each week at Bletchley Park.",
+            ],
+        ),
+        (
+            "Rosalind Franklin",
+            [
+                "Rosalind Franklin recorded X-ray diffraction Photo 51 at King's College London in 1952, providing crucial helical geometry measurements for nucleic acid structure analysis across structural biology research centers.",
+                "Her later work on tobacco mosaic virus revealed how infectious ribonucleic acid strands sit protected inside precision spiral protein coats.",
+            ],
+        ),
+    ];
+
+    let mut wiki_docs = Vec::with_capacity(120);
+    let mut wiki_sents = Vec::with_capacity(240);
+    let fields = ["mathematics", "astronomy", "chemistry", "physics", "cartography", "botany"];
+    let cities = ["London", "Cambridge", "Zurich", "Vienna", "Oxford", "Prague"];
+    for i in 0..120usize {
+        let base_idx = i % articles.len();
+        let variant = i / articles.len();
+        let (base_title, base_sents) = articles[base_idx];
+        let title = if variant == 0 {
+            base_title.to_owned()
+        } else {
+            format!("{base_title} Archive {variant}")
+        };
+        let year = 1810 + (i as i32 % 190);
+        let field = fields[i % fields.len()];
+        let city = cities[(i * 3 + 1) % cities.len()];
+        let s1 = if variant == 0 {
+            base_sents[0].to_owned()
+        } else {
+            format!(
+                "{title} was established in {year} in {city} to advance experimental {field} instruments and long-term archival documentation across European scientific academies and regional observatories."
+            )
+        };
+        let s2 = if variant == 0 {
+            base_sents[1].to_owned()
+        } else {
+            format!(
+                "Curators preserved calibration plates measuring 30 × 1 centimeters alongside annotated lecture manuscripts in the \"Classical Methods\" collection at {city}."
+            )
+        };
+
+        let start = wiki_sents.len() as u32;
+        for (ord, s) in [s1, s2].iter().enumerate() {
+            wiki_sents.push(WikiSentRec {
+                text: arena.intern(s).unwrap(),
+                doc_idx: i as u32,
+                sent_ord: ord as u16,
+                flags: 0,
+            });
+        }
+        wiki_docs.push(WikiDocRec {
+            page_id: (10_000 + i) as u64,
+            title: arena.intern(&title).unwrap(),
+            entity_idx: u32::MAX,
+            sent_start: start,
+            sent_len: 2,
+            cat_mask: 1,
+        });
+    }
+
+    let data = PackWriteData {
+        flags: FLAG_WIKIPEDIA_LEADS,
+        entities: &[],
+        aliases: &[],
+        claims: &[],
+        prop_meta: &prop_meta,
+        wiki_docs: &wiki_docs,
+        wiki_sents: &wiki_sents,
+        wn_synsets: &[],
+        wn_lemmas: &[],
+        wn_hypers: &[],
+        kaikki_entries: &[],
+        kaikki_senses: &[],
+        cn_edges: &[],
+        arena: arena.bytes(),
+    };
+    write_pack_atomic(&out, &data).unwrap();
+    let pack = KnowledgePack::open(&out).unwrap();
+    (out, pack)
+}
+
+#[test]
+fn test_real_wiki_pack_rag_extractive_qa_zero_freeze() {
+    // 1. Realistic Wiki-only pack (long 30+ word sentences, UTF-8 '×', years, 0 Wikidata entities)
+    let (wiki_path, wiki_pack) = build_wiki_only_realistic_pack("rag_qa_only");
+    let wiki_out = std::env::temp_dir().join(format!("lexq_wikionly_stream_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&wiki_out);
+    let mut w = [0u32; FamilyId::COUNT];
+    w[FamilyId::RagClaimVerify.index()] = 100;
+    w[FamilyId::RagExtractiveQa.index()] = 100;
+    w[FamilyId::RagTwoDocConflict.index()] = 100;
+    let cfg_wiki = GenerateConfig {
+        seed: 707,
+        shard_id: 0,
+        domain: Domain::Rag,
+        format: OutputFormat::Jsonl,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        compress: Compression::None,
+        out_dir: wiki_out.clone(),
+        target_tokens: 40_000,
+        shard_tokens: 40_000,
+        pack_path: None,
+        family_weights: w,
+        ..GenerateConfig::default()
+    };
+    let man_wiki = generate_stream_with_pack(&cfg_wiki, Some(&wiki_pack)).unwrap();
+    assert!(
+        man_wiki.frozen_families.is_empty(),
+        "wiki-only pack froze families: {:?}",
+        man_wiki.frozen_families
+    );
+    let qa_cnt = *man_wiki.by_family.get("rag_extractive_qa").unwrap_or(&0);
+    let qa_rej = *man_wiki.verify_rejects_by_family.get("rag_extractive_qa").unwrap_or(&0);
+    assert!(qa_cnt >= 20, "expected >= 20 rag_extractive_qa samples, got {qa_cnt}");
+    assert!(
+        qa_cnt >= qa_rej,
+        "expected >=50% acceptance for rag_extractive_qa, got ok={qa_cnt}, rej={qa_rej}"
+    );
+    assert!(*man_wiki.by_family.get("rag_claim_verify").unwrap_or(&0) >= 20);
+    assert!(*man_wiki.by_family.get("rag_two_doc_conflict").unwrap_or(&0) >= 20);
+    let _ = fs::remove_dir_all(&wiki_out);
+    let _ = fs::remove_file(&wiki_path);
+
+    // 2. Mixed Wikidata + Wiki pack (fixture pack with linked claims + Wiki leads)
+    let (m3_path, m3_pack) = build_m3_pack("rag_qa_m3");
+    let m3_out = std::env::temp_dir().join(format!("lexq_m3rag_stream_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&m3_out);
+    let cfg_m3 = GenerateConfig {
+        seed: 808,
+        shard_id: 0,
+        domain: Domain::Rag,
+        format: OutputFormat::Jsonl,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Balanced,
+        compress: Compression::None,
+        out_dir: m3_out.clone(),
+        target_tokens: 40_000,
+        shard_tokens: 40_000,
+        pack_path: None,
+        ..GenerateConfig::default()
+    };
+    let man_m3 = generate_stream_with_pack(&cfg_m3, Some(&m3_pack)).unwrap();
+    assert!(
+        man_m3.frozen_families.is_empty(),
+        "m3 RAG froze families: {:?}",
+        man_m3.frozen_families
+    );
+    let m3_qa_cnt = *man_m3.by_family.get("rag_extractive_qa").unwrap_or(&0);
+    let m3_qa_rej = *man_m3.verify_rejects_by_family.get("rag_extractive_qa").unwrap_or(&0);
+    assert!(m3_qa_cnt >= 20, "m3 rag_extractive_qa too low: {m3_qa_cnt}");
+    assert!(
+        m3_qa_cnt >= m3_qa_rej,
+        "m3 rag_extractive_qa acceptance < 50%: ok={m3_qa_cnt}, rej={m3_qa_rej}"
+    );
+    let _ = fs::remove_dir_all(&m3_out);
+    let _ = fs::remove_file(&m3_path);
+    let _ = fs::remove_file(m3_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_p1_and_p4_sft_rlvr_gold_verifier_100pct_parity() {
+    let (pack_path, pack) = build_m3_pack("parity_p1_p4");
+    let mut scratch = VerifyScratch::new();
+    let target_families = [
+        FamilyId::DrtTransitiveOrder,
+        FamilyId::DrtEntityState,
+        FamilyId::DrtScheduleGrid,
+        FamilyId::DrtUnsolvableTrap,
+        FamilyId::ConstraintNumberedList,
+        FamilyId::ConstraintStrictJson,
+        FamilyId::ConstraintMultiRule,
+        FamilyId::RagClaimVerify,
+        FamilyId::RagExtractiveQa,
+        FamilyId::RagTwoDocConflict,
+    ];
+
+    for fam in target_families {
+        for mode in [GenMode::Sft, GenMode::Rlvr] {
+            let cfg = GenerateConfig {
+                seed: 9001 + fam.index() as u64,
+                shard_id: 0,
+                domain: fam.domain(),
+                mode,
+                curriculum: CurriculumProfile::Balanced,
+                families: vec![fam],
+                ..GenerateConfig::default()
+            };
+            let pk_opt = if fam.pillar() == Pillar::Logic {
+                None
+            } else {
+                Some(&pack)
+            };
+            let samples = generate_batch_with_pack(&cfg, 20, pk_opt).unwrap();
+            assert_eq!(samples.len(), 20, "{fam:?} ({mode:?}) expected 20 samples");
+            for s in &samples {
+                let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+                let steps_opt = (!step_refs.is_empty()).then_some(step_refs.as_slice());
+                let vr = verify_with_steps(s.response.as_bytes(), steps_opt, &s.verifier_spec, &mut scratch);
+                assert!(
+                    vr.outcome_ok && vr.format_ok,
+                    "{fam:?} ({mode:?}) failed verifier: {vr:?} resp={}",
+                    s.response
+                );
+                let step_scores = if step_refs.len() >= 2 {
+                    lexq_verify::score_lexq_steps(&step_refs, Some(&s.verifier_spec)).steps
+                } else {
+                    Vec::new()
+                };
+                let rew = compute_grpo_reward_for_spec(
+                    &vr,
+                    &s.verifier_spec,
+                    &step_refs,
+                    &step_scores,
+                    vr.prm_score,
+                );
+                assert!(
+                    rew >= 0.95 - 1e-9,
+                    "{fam:?} ({mode:?}) GRPO reward {rew} < 0.95 (vr={vr:?})"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_curriculum_tiers_and_families_filters() {
+    let easy_cfg = GenerateConfig {
+        seed: 1234,
+        shard_id: 0,
+        domain: Domain::Logic,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Easy,
+        ..GenerateConfig::default()
+    };
+    let easy_samples = generate_batch_with_pack(&easy_cfg, 100, None).unwrap();
+    let tier12 = easy_samples
+        .iter()
+        .filter(|s| matches!(s.difficulty_tier, DifficultyTier::Tier1 | DifficultyTier::Tier2))
+        .count();
+    assert!(tier12 >= 80, "Easy curriculum should heavily favor tier 1..2, got {tier12}/100");
+    assert!(easy_samples.iter().all(|s| s.difficulty_tier <= DifficultyTier::Tier3));
+
+    let tier_mask = CurriculumProfile::parse_tier_mask_csv("1,2").unwrap();
+    let filtered_cfg = GenerateConfig {
+        seed: 5678,
+        shard_id: 0,
+        domain: Domain::Logic,
+        mode: GenMode::Rlvr,
+        curriculum: CurriculumProfile::Hard,
+        tier_mask,
+        families: vec![FamilyId::ConstraintMultiRule, FamilyId::DrtEntityState],
+        ..GenerateConfig::default()
+    };
+    let filtered = generate_batch_with_pack(&filtered_cfg, 40, None).unwrap();
+    assert_eq!(filtered.len(), 40);
+    for s in &filtered {
+        assert!(matches!(s.difficulty_tier, DifficultyTier::Tier1 | DifficultyTier::Tier2));
+        assert!(matches!(
+            s.family,
+            FamilyId::ConstraintMultiRule | FamilyId::DrtEntityState
+        ));
+    }
 }

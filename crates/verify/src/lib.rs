@@ -13,7 +13,7 @@ pub use coach::{
 };
 pub use extract::extract_rlvr_answer;
 pub use json::{JsonVal, parse_json_bytes, write_json_str};
-pub use prm::{compute_grpo_reward, score_lexq_steps};
+pub use prm::{compute_grpo_reward, compute_grpo_reward_for_spec, score_lexq_steps};
 pub use spec::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, NliLabel, PrmResult, StepScore,
     VerifierSpec, VerifyResult,

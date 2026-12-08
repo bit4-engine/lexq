@@ -271,6 +271,7 @@ impl DifficultyTier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurriculumProfile {
+    Easy,
     Pretrain,
     Balanced,
     Hard,
@@ -280,6 +281,7 @@ impl CurriculumProfile {
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
+            CurriculumProfile::Easy => "easy",
             CurriculumProfile::Pretrain => "pretrain",
             CurriculumProfile::Balanced => "balanced",
             CurriculumProfile::Hard => "hard",
@@ -289,6 +291,7 @@ impl CurriculumProfile {
     #[inline]
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "easy" => Some(CurriculumProfile::Easy),
             "pretrain" => Some(CurriculumProfile::Pretrain),
             "balanced" => Some(CurriculumProfile::Balanced),
             "hard" => Some(CurriculumProfile::Hard),
@@ -297,49 +300,72 @@ impl CurriculumProfile {
     }
 
     #[inline]
-    pub fn sample_tier(self, roll_0_to_99: u64) -> DifficultyTier {
-        let r = roll_0_to_99 % 100;
+    pub const fn tier_weights(self) -> [u32; 5] {
         match self {
-            CurriculumProfile::Pretrain => {
-                if r < 30 {
-                    DifficultyTier::Tier1
-                } else if r < 65 {
-                    DifficultyTier::Tier2
-                } else if r < 85 {
-                    DifficultyTier::Tier3
-                } else if r < 95 {
-                    DifficultyTier::Tier4
-                } else {
-                    DifficultyTier::Tier5
-                }
+            CurriculumProfile::Easy => [55, 40, 5, 0, 0],
+            CurriculumProfile::Pretrain => [30, 35, 20, 10, 5],
+            CurriculumProfile::Balanced => [20, 30, 30, 20, 0],
+            CurriculumProfile::Hard => [0, 0, 35, 40, 25],
+        }
+    }
+
+    #[inline]
+    pub fn sample_tier(self, roll_0_to_99: u64) -> DifficultyTier {
+        self.sample_tier_masked(roll_0_to_99, 0)
+    }
+
+    #[inline]
+    pub fn sample_tier_masked(self, roll: u64, tier_mask: u8) -> DifficultyTier {
+        let base = self.tier_weights();
+        let active_mask = tier_mask & 0x1F;
+        let mut weights = [0u32; 5];
+        let mut total = 0u64;
+        for (idx, w_slot) in weights.iter_mut().enumerate() {
+            let allowed = active_mask == 0 || (active_mask & (1u8 << idx)) != 0;
+            if allowed {
+                *w_slot = base[idx];
+                total += base[idx] as u64;
             }
-            CurriculumProfile::Balanced => {
-                if r < 15 {
-                    DifficultyTier::Tier1
-                } else if r < 45 {
-                    DifficultyTier::Tier2
-                } else if r < 75 {
-                    DifficultyTier::Tier3
-                } else if r < 90 {
-                    DifficultyTier::Tier4
-                } else {
-                    DifficultyTier::Tier5
-                }
-            }
-            CurriculumProfile::Hard => {
-                if r < 5 {
-                    DifficultyTier::Tier1
-                } else if r < 20 {
-                    DifficultyTier::Tier2
-                } else if r < 50 {
-                    DifficultyTier::Tier3
-                } else if r < 80 {
-                    DifficultyTier::Tier4
-                } else {
-                    DifficultyTier::Tier5
+        }
+        if total == 0 {
+            for (idx, w_slot) in weights.iter_mut().enumerate() {
+                if active_mask == 0 || (active_mask & (1u8 << idx)) != 0 {
+                    *w_slot = 1;
+                    total += 1;
                 }
             }
         }
+        let mut r = roll % total.max(1);
+        for (idx, &w) in weights.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            if r < (w as u64) {
+                return DifficultyTier::ALL[idx];
+            }
+            r -= w as u64;
+        }
+        DifficultyTier::Tier1
+    }
+
+    pub fn parse_tier_mask_csv(csv: &str) -> Result<u8, &'static str> {
+        let trimmed = csv.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let mut mask = 0u8;
+        for part in trimmed.split(',') {
+            let t = part.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let num: u8 = t.parse().map_err(|_| "invalid tier integer")?;
+            if !(1..=5).contains(&num) {
+                return Err("tier must be in 1..=5");
+            }
+            mask |= 1u8 << (num - 1);
+        }
+        Ok(mask)
     }
 }
 

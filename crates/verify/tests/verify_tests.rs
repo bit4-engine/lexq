@@ -4,9 +4,9 @@ use lexq_core::count_words_bytes;
 use lexq_verify::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, NliLabel, TutorRewardConfig,
     VerifierSpec, VerifyScratch, coach::MAX_COACH_WORDS, compute_drill_step_reward,
-    compute_episode_reward, compute_grpo_reward, diagnose_and_coach, extract_rlvr_answer,
-    per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round, verify_response,
-    verify_with_steps,
+    compute_episode_reward, compute_grpo_reward, compute_grpo_reward_for_spec, diagnose_and_coach,
+    extract_rlvr_answer, per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round,
+    verify_response, verify_with_steps,
 };
 
 #[test]
@@ -1165,4 +1165,221 @@ fn test_redteam_audit_b1_b3_b4_b5_b6_guards() {
         .overall_score,
         0.0
     );
+}
+
+#[test]
+fn test_abstention_multiline_and_direct_output_grpo_and_concrete_coach() {
+    // 1. Multi-line AbstentionCheck with Final answer: Not stated in the provided text. must pass,
+    // while buried abstention + wrong answer still fails.
+    let abs_spec = VerifierSpec::AbstentionCheck {
+        should_abstain: true,
+        expected_answer: None,
+        aliases: vec![],
+        abstention_phrases: vec![
+            "not stated in the provided text".to_owned(),
+            "not mentioned".to_owned(),
+            "not stated".to_owned(),
+        ],
+        passage: "Mount Kilimanjaro stands in Tanzania and rises 5,895 meters.".to_owned(),
+        forbidden_leak_terms: vec!["1889".to_owned()],
+    };
+    let abs_good = verify_response(
+        "Check: search passage for Mount Kilimanjaro's founding year.\nCheck: attribute absent from passage; abstain without guessing.\nFinal answer: Not stated in the provided text.",
+        &abs_spec,
+    );
+    assert!(abs_good.outcome_ok && abs_good.format_ok);
+
+    let abs_bad = verify_response(
+        "Although it is not stated in the provided text, Final answer: Lyon",
+        &abs_spec,
+    );
+    assert!(!abs_bad.outcome_ok);
+
+    // 2. Direct-output GRPO reward parity (StrictJsonSchema + ConstraintBundle -> 1.0 with empty steps)
+    let mut exact = BTreeMap::new();
+    exact.insert("active".to_owned(), JsonExpectedVal::Bool(true));
+    let json_spec = VerifierSpec::StrictJsonSchema {
+        required_keys: vec![JsonFieldSpec {
+            name: "active".to_owned(),
+            ty: JsonFieldType::Bool,
+            min: None,
+            max: None,
+            enum_vals: None,
+        }],
+        allow_extra_keys: false,
+        exact_values: Some(exact),
+    };
+    let vr_json = verify_response("{\"active\":true}", &json_spec);
+    assert_eq!(compute_grpo_reward_for_spec(&vr_json, &json_spec, &[], &[], 0.0), 1.0);
+
+    let lbl_spec = VerifierSpec::ExactLabel {
+        expected: "Alpha".to_owned(),
+        allowed_labels: vec!["Alpha".to_owned(), "Beta".to_owned()],
+        case_sensitive: false,
+    };
+    let vr_lbl = verify_response("Final answer: Alpha", &lbl_spec);
+    assert!((compute_grpo_reward_for_spec(&vr_lbl, &lbl_spec, &[], &[], 0.0) - 0.70).abs() < 1e-9);
+
+    // 3. Concrete structural diagnostics (<= 30 words, zero answer leaks)
+    let cb_list = VerifierSpec::ConstraintBundle {
+        min_words: Some(2),
+        max_words: Some(3),
+        exact_sentences: None,
+        min_sentences: None,
+        max_sentences: None,
+        exact_items: Some(4),
+        must_include: vec!["lantern".to_owned()],
+        must_exclude: vec!["plastic".to_owned()],
+        require_acrostic: Some("STAR".to_owned()),
+        require_sorted: false,
+        ending_punct: None,
+    };
+    let cb_sorted = VerifierSpec::ConstraintBundle {
+        min_words: Some(1),
+        max_words: Some(3),
+        exact_sentences: None,
+        min_sentences: None,
+        max_sentences: None,
+        exact_items: Some(3),
+        must_include: vec![],
+        must_exclude: vec![],
+        require_acrostic: None,
+        require_sorted: true,
+        ending_punct: None,
+    };
+    let cb_prose = VerifierSpec::ConstraintBundle {
+        min_words: Some(6),
+        max_words: Some(15),
+        exact_sentences: Some(2),
+        min_sentences: None,
+        max_sentences: None,
+        exact_items: None,
+        must_include: vec!["horizon".to_owned()],
+        must_exclude: vec!["plastic".to_owned()],
+        require_acrostic: None,
+        require_sorted: false,
+        ending_punct: Some('.'),
+    };
+
+    let h_count = diagnose_and_coach("1. Sun\n2. Tide", None, &cb_list);
+    assert!(h_count.coach_prompt.contains("expected exactly 4 numbered items"));
+    assert!(h_count.coach_prompt.contains("got 2"));
+
+    let h_words = diagnose_and_coach(
+        "1. Sun\n2. Tide glows bright\n3. Anchor rests\n4. Ridge gleams",
+        None,
+        &cb_list,
+    );
+    assert!(h_words.coach_prompt.contains("item 1 has 1 words"));
+
+    let h_inc = diagnose_and_coach(
+        "1. Sun glows\n2. Tide rises\n3. Anchor rests\n4. Ridge gleams",
+        None,
+        &cb_list,
+    );
+    assert!(h_inc.coach_prompt.contains("missing required word 'lantern'"));
+
+    let h_exc = diagnose_and_coach(
+        "1. Sun lantern\n2. Tide plastic\n3. Anchor rests\n4. Ridge gleams",
+        None,
+        &cb_list,
+    );
+    assert!(h_exc.coach_prompt.contains("forbidden word 'plastic'"));
+
+    let h_acro = diagnose_and_coach(
+        "1. Sun lantern\n2. Tide glows\n3. Harbor bell\n4. Ridge gleams",
+        None,
+        &cb_list,
+    );
+    assert!(h_acro.coach_prompt.contains("expected acrostic 'STAR'"));
+
+    let h_sort = diagnose_and_coach("1. Cherry\n2. Apple\n3. Banana", None, &cb_sorted);
+    assert!(h_sort.coach_prompt.contains("items 1 and 2"));
+
+    let h_sent = diagnose_and_coach(
+        "Clear horizon stays calm while crew waits patiently outside.",
+        None,
+        &cb_prose,
+    );
+    assert!(h_sent.coach_prompt.contains("expected exactly 2 sentences"));
+
+    // SchemaViolation concrete diagnostics (never leaking exact values)
+    let mut exact_s = BTreeMap::new();
+    exact_s.insert("city".to_owned(), JsonExpectedVal::Str("Vienna".to_owned()));
+    exact_s.insert("items".to_owned(), JsonExpectedVal::ArrayStr(vec!["map".to_owned(), "pen".to_owned()]));
+    let json_schema_2 = VerifierSpec::StrictJsonSchema {
+        required_keys: vec![
+            JsonFieldSpec {
+                name: "city".to_owned(),
+                ty: JsonFieldType::Str,
+                min: None,
+                max: None,
+                enum_vals: None,
+            },
+            JsonFieldSpec {
+                name: "items".to_owned(),
+                ty: JsonFieldType::ArrayStr,
+                min: Some(2),
+                max: Some(2),
+                enum_vals: None,
+            },
+        ],
+        allow_extra_keys: false,
+        exact_values: Some(exact_s),
+    };
+    let h_miss = diagnose_and_coach("{\"city\":\"Vienna\"}", None, &json_schema_2);
+    assert!(h_miss.coach_prompt.contains("missing required JSON key 'items'"));
+    assert!(!h_miss.coach_prompt.to_ascii_lowercase().contains("vienna"));
+
+    let h_extra = diagnose_and_coach(
+        "{\"city\":\"Vienna\",\"items\":[\"map\",\"pen\"],\"extra\":1}",
+        None,
+        &json_schema_2,
+    );
+    assert!(h_extra.coach_prompt.contains("extra JSON key 'extra'"));
+
+    let h_type = diagnose_and_coach("{\"city\":123,\"items\":[\"map\",\"pen\"]}", None, &json_schema_2);
+    assert!(h_type.coach_prompt.contains("JSON key 'city' must be string"));
+
+    let h_val = diagnose_and_coach(
+        "{\"city\":\"London\",\"items\":[\"map\",\"pen\"]}",
+        None,
+        &json_schema_2,
+    );
+    assert!(h_val.coach_prompt.contains("key 'city' mismatches"));
+    assert!(!h_val.coach_prompt.to_ascii_lowercase().contains("vienna"));
+
+    // FormatViolation concrete diagnostics
+    let h_fence = diagnose_and_coach("```json\n{\"city\":\"Vienna\",\"items\":[\"map\",\"pen\"]}\n```", None, &json_schema_2);
+    assert!(h_fence.coach_prompt.contains("code fences"));
+
+    let h_multi_ans = diagnose_and_coach("Final answer: Alpha\nFinal answer: Beta", None, &lbl_spec);
+    assert!(h_multi_ans.coach_prompt.contains("'Final answer:'"));
+
+    // OrderMismatch concrete diagnostics (zero entity leak)
+    let ord_spec = VerifierSpec::OrderedList {
+        expected: vec!["Alpha".to_owned(), "Beta".to_owned(), "Gamma".to_owned()],
+        allow_alias_per_slot: vec![],
+        require_strict_order: true,
+    };
+    let h_ord_len = diagnose_and_coach("Final answer: Alpha, Beta", None, &ord_spec);
+    assert!(h_ord_len.coach_prompt.contains("expected exactly 3 ordered items, got 2"));
+
+    let h_ord_dup = diagnose_and_coach("Final answer: Alpha, Alpha, Gamma", None, &ord_spec);
+    assert!(h_ord_dup.coach_prompt.contains("duplicate item at position 2"));
+
+    let h_ord_unk = diagnose_and_coach("Final answer: Alpha, Delta, Gamma", None, &ord_spec);
+    assert!(h_ord_unk.coach_prompt.contains("unrecognized item at position 2"));
+
+    let h_ord_rel = diagnose_and_coach("Final answer: Gamma, Beta, Alpha", None, &ord_spec);
+    assert!(h_ord_rel.coach_prompt.contains("relative order"));
+
+    for h in [
+        h_count, h_words, h_inc, h_exc, h_acro, h_sort, h_sent, h_miss, h_extra, h_type, h_val,
+        h_fence, h_multi_ans, h_ord_len, h_ord_dup, h_ord_unk, h_ord_rel,
+    ] {
+        assert!(!h.answer_leaked, "leaked answer in {}", h.coach_prompt);
+        let wc = count_words_bytes(h.coach_prompt.as_bytes());
+        assert!(wc > 0 && wc <= MAX_COACH_WORDS, "word count {wc} > {MAX_COACH_WORDS}: {}", h.coach_prompt);
+    }
 }

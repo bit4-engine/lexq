@@ -1,13 +1,17 @@
 use core::fmt::Write as _;
+use std::collections::{BTreeMap, HashSet};
 
-use lexq_core::{count_words_bytes, has_forbidden_tag, is_valid_en_text};
+use lexq_core::{count_sentences_bytes, count_words_bytes, has_forbidden_tag, is_valid_en_text};
 
-use crate::json::write_json_str;
+use crate::json::{parse_json_bytes, write_json_str};
 use crate::prm::score_lexq_steps;
-use crate::spec::{JsonExpectedVal, LexqErrorKind, VerifierSpec};
-use crate::verify::{VerifyScratch, verify_with_steps};
+use crate::spec::{JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, VerifierSpec};
+use crate::verify::{
+    VerifyScratch, contains_word_bounded, parse_kv_map, parse_ordered_items, strip_list_marker,
+    strip_punct_edges, verify_with_steps,
+};
 
-pub const MAX_COACH_WORDS: usize = 35;
+pub const MAX_COACH_WORDS: usize = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoachHint {
@@ -168,7 +172,8 @@ pub fn diagnose_and_coach(
         step_err_kind.unwrap_or(LexqErrorKind::FormatViolation)
     };
 
-    let (mut diagnosis, mut rule_tip) = build_raw_guidance(err_kind, first_error_step, spec);
+    let (mut diagnosis, mut rule_tip) =
+        build_raw_guidance(response, steps, err_kind, first_error_step, spec);
     let sensitive = collect_sensitive_answers(spec);
 
     if contains_any_sensitive(&diagnosis, &sensitive)
@@ -179,7 +184,12 @@ pub fn diagnose_and_coach(
         rule_tip = safe_t.to_owned();
     }
 
-    let mut coach_prompt = clamp_words(&format!("{diagnosis} {rule_tip}"), MAX_COACH_WORDS);
+    let combined = if rule_tip.is_empty() {
+        diagnosis.clone()
+    } else {
+        format!("{diagnosis} {rule_tip}")
+    };
+    let mut coach_prompt = clamp_words(&combined, MAX_COACH_WORDS);
     if contains_any_sensitive(&coach_prompt, &sensitive) {
         let (safe_d, safe_t) = safe_fallback_guidance(err_kind);
         diagnosis = safe_d.to_owned();
@@ -215,6 +225,8 @@ fn step_prefix(first_error_step: Option<usize>) -> String {
 }
 
 fn build_raw_guidance(
+    response: &str,
+    steps: Option<&[&str]>,
     err_kind: LexqErrorKind,
     first_error_step: Option<usize>,
     spec: &VerifierSpec,
@@ -241,15 +253,9 @@ fn build_raw_guidance(
                 _ => "End cleanly with 'Final answer: <answer>' using exact unambiguous phrasing.".to_owned(),
             },
         ),
-        LexqErrorKind::FormatViolation => (
-            "Output formatting rule violated.".to_owned(),
-            match spec {
-                VerifierSpec::StrictJsonSchema { .. } => {
-                    "Output plain JSON without markdown backticks, keeping each reasoning line brief.".to_owned()
-                }
-                _ => "Keep checkpoints under 28 words and follow the exact requested ending format.".to_owned(),
-            },
-        ),
+        LexqErrorKind::FormatViolation => {
+            diagnose_format_violation(response, steps, first_error_step, spec)
+        }
         LexqErrorKind::ExactMismatch | LexqErrorKind::AliasMismatch => (
             format!("{sp} final value or label mismatches the problem constraints."),
             match spec {
@@ -265,75 +271,23 @@ fn build_raw_guidance(
                 _ => "Re-verify each clue or relation against the source text before giving the final answer.".to_owned(),
             },
         ),
-        LexqErrorKind::OrderMismatch => (
-            format!("{sp} sequence violates at least one ordering constraint."),
-            "Check each transitive relation pair and rebuild the linear Order chain from position 1.".to_owned(),
-        ),
-        LexqErrorKind::SchemaViolation => {
-            if let VerifierSpec::StrictJsonSchema { required_keys, .. } = spec {
-                let key_names: Vec<&str> = required_keys.iter().map(|k| k.name.as_str()).collect();
-                (
-                    format!("JSON schema mismatch for keys ({}).", key_names.join(", ")),
-                    "Include every required key with its exact value type, bounds, and no extra keys.".to_owned(),
-                )
-            } else {
-                (
-                    "Structured mapping or schema rule failed.".to_owned(),
-                    "Ensure all required keys and value types match the specification.".to_owned(),
-                )
-            }
-        }
-        LexqErrorKind::ConstraintViolation => {
-            if let VerifierSpec::ConstraintBundle {
-                min_words,
-                max_words,
-                exact_sentences,
-                exact_items,
-                require_acrostic,
-                require_sorted,
-                ending_punct,
+        LexqErrorKind::OrderMismatch => {
+            if let VerifierSpec::OrderedList {
+                expected,
+                allow_alias_per_slot,
                 ..
             } = spec
             {
-                let mut parts = Vec::new();
-                if let Some(n) = exact_items {
-                    parts.push(format!("exact {n} numbered items"));
-                }
-                if let (Some(mn), Some(mx)) = (min_words, max_words) {
-                    if mn == mx {
-                        parts.push(format!("exactly {mn} words"));
-                    } else {
-                        parts.push(format!("{mn} to {mx} words"));
-                    }
-                }
-                if let Some(es) = exact_sentences {
-                    parts.push(format!("{es} sentences"));
-                }
-                if require_acrostic.is_some() {
-                    parts.push("acrostic initial letters".to_owned());
-                }
-                if *require_sorted {
-                    parts.push("alphabetical order".to_owned());
-                }
-                if let Some(ep) = ending_punct {
-                    parts.push(format!("ending '{ep}'"));
-                }
-                let detail = if parts.is_empty() {
-                    "word, count, and inclusion rules".to_owned()
-                } else {
-                    parts.join(", ")
-                };
-                (
-                    format!("Constraint violated ({detail})."),
-                    "Audit item/word counts, required terms, banned terms, and ordering strictly before submitting.".to_owned(),
-                )
+                diagnose_order_mismatch(response, expected, allow_alias_per_slot)
             } else {
                 (
-                    "Formatting constraint violated.".to_owned(),
-                    "Check word count, sentence count, required terms, and forbidden terms.".to_owned(),
+                    format!("{sp} sequence violates at least one ordering constraint."),
+                    "Rebuild the linear order from position 1 checking each pair.".to_owned(),
                 )
             }
         }
+        LexqErrorKind::SchemaViolation => diagnose_schema_violation(response, spec),
+        LexqErrorKind::ConstraintViolation => diagnose_constraint_violation(response, spec),
         LexqErrorKind::UnitMismatch => {
             if let VerifierSpec::ExactQty { unit, .. } = spec
                 && !unit.is_empty()
@@ -374,6 +328,574 @@ fn build_raw_guidance(
         ),
         LexqErrorKind::None => (String::new(), String::new()),
     }
+}
+
+fn fmt_word_range(min_words: Option<usize>, max_words: Option<usize>) -> String {
+    match (min_words, max_words) {
+        (Some(mn), Some(mx)) if mn == mx => format!("exactly {mn} words"),
+        (Some(mn), Some(mx)) => format!("{mn}..{mx} words"),
+        (Some(mn), None) => format!("at least {mn} words"),
+        (None, Some(mx)) => format!("at most {mx} words"),
+        (None, None) => "valid word count".to_owned(),
+    }
+}
+
+fn collapse_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                in_ws = true;
+                out.push(' ');
+            }
+        } else {
+            in_ws = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn diagnose_constraint_violation(response: &str, spec: &VerifierSpec) -> (String, String) {
+    let VerifierSpec::ConstraintBundle {
+        min_words,
+        max_words,
+        exact_sentences,
+        min_sentences,
+        max_sentences,
+        exact_items,
+        must_include,
+        must_exclude,
+        require_acrostic,
+        require_sorted,
+        ending_punct,
+    } = spec
+    else {
+        return (
+            "ConstraintViolation: formatting constraint failed.".to_owned(),
+            "Verify word count, sentence count, and required/banned terms.".to_owned(),
+        );
+    };
+
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return (
+            "ConstraintViolation: output is empty.".to_owned(),
+            "Emit the requested constrained output directly with no intro.".to_owned(),
+        );
+    }
+
+    if let Some(target_items) = *exact_items {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() != target_items {
+            return (
+                format!(
+                    "ConstraintViolation: expected exactly {target_items} numbered items '1.'..'{target_items}.', got {}.",
+                    lines.len()
+                ),
+                "Remove any intro or outro lines.".to_owned(),
+            );
+        }
+
+        let mut stripped_items = Vec::with_capacity(target_items);
+        for (idx, line) in lines.iter().enumerate() {
+            let line_no = idx + 1;
+            let Some((marker_num, item_text)) = strip_list_marker(line) else {
+                return (
+                    format!("ConstraintViolation: line {line_no} is missing numbered prefix '{line_no}. '."),
+                    "Start every line with its exact number and period.".to_owned(),
+                );
+            };
+            if let Some(n) = marker_num
+                && n != line_no
+            {
+                return (
+                    format!("ConstraintViolation: line {line_no} starts with '{n}.' instead of '{line_no}.'."),
+                    "Number items sequentially from 1.".to_owned(),
+                );
+            }
+            let item = item_text.trim();
+            if item.is_empty() {
+                return (
+                    format!("ConstraintViolation: item {line_no} is empty after '{line_no}.'."),
+                    "Provide non-empty text for each item.".to_owned(),
+                );
+            }
+            let wc = count_words_bytes(item.as_bytes());
+            if min_words.is_some_and(|mn| wc < mn) || max_words.is_some_and(|mx| wc > mx) {
+                return (
+                    format!(
+                        "ConstraintViolation: item {line_no} has {wc} words; expected {}.",
+                        fmt_word_range(*min_words, *max_words)
+                    ),
+                    "Adjust that item's word count.".to_owned(),
+                );
+            }
+            stripped_items.push(item);
+        }
+
+        let joined_low = stripped_items.join("\n").to_ascii_lowercase();
+        for inc in must_include {
+            let inc_l = inc.trim().to_ascii_lowercase();
+            if !inc_l.is_empty() && !contains_word_bounded(&joined_low, &inc_l) {
+                return (
+                    format!("ConstraintViolation: missing required word '{inc}' in list."),
+                    "Include that exact word in at least one item.".to_owned(),
+                );
+            }
+        }
+        for exc in must_exclude {
+            let exc_l = exc.trim().to_ascii_lowercase();
+            if !exc_l.is_empty() && contains_word_bounded(&joined_low, &exc_l) {
+                return (
+                    format!("ConstraintViolation: forbidden word '{exc}' appeared in list."),
+                    "Remove that word completely.".to_owned(),
+                );
+            }
+        }
+        if *require_sorted {
+            for (i, win) in stripped_items.windows(2).enumerate() {
+                if win[0].to_ascii_lowercase() >= win[1].to_ascii_lowercase() {
+                    return (
+                        format!(
+                            "ConstraintViolation: items {} and {} are not in strict alphabetical order.",
+                            i + 1,
+                            i + 2
+                        ),
+                        "Sort items A-Z with no duplicates.".to_owned(),
+                    );
+                }
+            }
+        }
+        if let Some(acro) = require_acrostic {
+            let mut got = String::with_capacity(stripped_items.len());
+            for item in &stripped_items {
+                if let Some(c) = item.chars().find(|c| c.is_ascii_alphabetic()) {
+                    got.push(c.to_ascii_uppercase());
+                } else {
+                    got.push('?');
+                }
+            }
+            let target_acro = acro.to_ascii_uppercase();
+            if got != target_acro {
+                return (
+                    format!("ConstraintViolation: item initials spell '{got}', expected acrostic '{target_acro}'."),
+                    "Match each item's starting letter.".to_owned(),
+                );
+            }
+        }
+        if let Some(ep) = ending_punct
+            && !trimmed.ends_with(*ep)
+        {
+            return (
+                format!("ConstraintViolation: output must end with '{ep}'."),
+                "Fix the final punctuation character.".to_owned(),
+            );
+        }
+    } else {
+        let wc = count_words_bytes(trimmed.as_bytes());
+        if min_words.is_some_and(|mn| wc < mn) || max_words.is_some_and(|mx| wc > mx) {
+            return (
+                format!(
+                    "ConstraintViolation: got {wc} words; expected {}.",
+                    fmt_word_range(*min_words, *max_words)
+                ),
+                "Rewrite cleanly within the word count bounds.".to_owned(),
+            );
+        }
+        let sc = count_sentences_bytes(trimmed.as_bytes());
+        if let Some(es) = exact_sentences
+            && sc != *es
+        {
+            return (
+                format!("ConstraintViolation: got {sc} sentences; expected exactly {es} sentences."),
+                "Adjust sentence boundaries to match exactly.".to_owned(),
+            );
+        }
+        if let Some(mns) = min_sentences
+            && sc < *mns
+        {
+            return (
+                format!("ConstraintViolation: got {sc} sentences; minimum is {mns}."),
+                "Add sentences to meet the minimum.".to_owned(),
+            );
+        }
+        if let Some(mxs) = max_sentences
+            && sc > *mxs
+        {
+            return (
+                format!("ConstraintViolation: got {sc} sentences; maximum is {mxs}."),
+                "Combine sentences to stay within limit.".to_owned(),
+            );
+        }
+        let norm_low = collapse_lower(trimmed);
+        for inc in must_include {
+            let inc_l = inc.trim().to_ascii_lowercase();
+            if !inc_l.is_empty() && !contains_word_bounded(&norm_low, &inc_l) {
+                return (
+                    format!("ConstraintViolation: missing required word '{inc}' in paragraph."),
+                    "Include that exact word naturally.".to_owned(),
+                );
+            }
+        }
+        for exc in must_exclude {
+            let exc_l = exc.trim().to_ascii_lowercase();
+            if !exc_l.is_empty() && contains_word_bounded(&norm_low, &exc_l) {
+                return (
+                    format!("ConstraintViolation: forbidden word '{exc}' appeared in paragraph."),
+                    "Remove that word completely.".to_owned(),
+                );
+            }
+        }
+        if let Some(ep) = ending_punct
+            && !trimmed.ends_with(*ep)
+        {
+            return (
+                format!("ConstraintViolation: paragraph must end with '{ep}'."),
+                "Fix the final punctuation character.".to_owned(),
+            );
+        }
+    }
+
+    (
+        "ConstraintViolation: output violates a formatting constraint.".to_owned(),
+        "Check counts, required words, banned words, and punctuation.".to_owned(),
+    )
+}
+
+fn json_type_label(ty: JsonFieldType) -> &'static str {
+    match ty {
+        JsonFieldType::Str => "string",
+        JsonFieldType::Int => "integer",
+        JsonFieldType::Bool => "boolean",
+        JsonFieldType::ArrayStr => "array of strings",
+        JsonFieldType::ArrayInt => "array of integers",
+    }
+}
+
+fn diagnose_strict_json_schema(
+    response: &str,
+    required_keys: &[JsonFieldSpec],
+    allow_extra_keys: bool,
+    exact_values: Option<&BTreeMap<String, JsonExpectedVal>>,
+) -> (String, String) {
+    let trimmed = response.trim();
+    let Ok(val) = parse_json_bytes(trimmed.as_bytes()) else {
+        return (
+            "SchemaViolation: response is not a valid raw JSON object.".to_owned(),
+            "Emit only a single valid JSON object with double-quoted keys.".to_owned(),
+        );
+    };
+    let Some(obj) = val.as_object() else {
+        return (
+            "SchemaViolation: top-level JSON value must be an object '{...}'.".to_owned(),
+            "Wrap all required keys in one JSON object.".to_owned(),
+        );
+    };
+
+    for i in 0..obj.len() {
+        for j in (i + 1)..obj.len() {
+            if obj[i].0 == obj[j].0 {
+                return (
+                    format!("SchemaViolation: duplicate JSON key '{}'.", obj[i].0),
+                    "Emit each key exactly once.".to_owned(),
+                );
+            }
+        }
+    }
+
+    if !allow_extra_keys {
+        for (k, _) in obj {
+            if !required_keys.iter().any(|req| &req.name == k) {
+                return (
+                    format!("SchemaViolation: unexpected extra JSON key '{k}'."),
+                    "Remove extra keys and keep only requested keys.".to_owned(),
+                );
+            }
+        }
+    }
+
+    for field in required_keys {
+        let Some((_, v)) = obj.iter().find(|(k, _)| k == &field.name) else {
+            return (
+                format!("SchemaViolation: missing required JSON key '{}'.", field.name),
+                "Include every requested key in the JSON object.".to_owned(),
+            );
+        };
+        let type_ok = match field.ty {
+            JsonFieldType::Str => v.as_str().is_some(),
+            JsonFieldType::Int => v.as_i64().is_some(),
+            JsonFieldType::Bool => v.as_bool().is_some(),
+            JsonFieldType::ArrayStr => v
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| x.as_str().is_some())),
+            JsonFieldType::ArrayInt => v
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| x.as_i64().is_some())),
+        };
+        if !type_ok {
+            return (
+                format!(
+                    "SchemaViolation: JSON key '{}' must be {}.",
+                    field.name,
+                    json_type_label(field.ty)
+                ),
+                "Fix the value type for that key.".to_owned(),
+            );
+        }
+        match field.ty {
+            JsonFieldType::Str => {
+                if let (Some(s), Some(ev)) = (v.as_str(), &field.enum_vals)
+                    && !ev.iter().any(|allowed| allowed == s)
+                {
+                    return (
+                        format!("SchemaViolation: JSON key '{}' value is not an allowed option.", field.name),
+                        "Use the exact value requested in the prompt.".to_owned(),
+                    );
+                }
+            }
+            JsonFieldType::Int => {
+                if let Some(n) = v.as_i64()
+                    && (field.min.is_some_and(|mn| n < mn) || field.max.is_some_and(|mx| n > mx))
+                {
+                    return (
+                        format!("SchemaViolation: JSON key '{}' integer is out of allowed range.", field.name),
+                        "Check the numeric bounds in the prompt.".to_owned(),
+                    );
+                }
+            }
+            JsonFieldType::ArrayStr | JsonFieldType::ArrayInt => {
+                if let Some(arr) = v.as_array() {
+                    let len = arr.len() as i64;
+                    if field.min.is_some_and(|mn| len < mn) || field.max.is_some_and(|mx| len > mx) {
+                        return (
+                            format!(
+                                "SchemaViolation: JSON array '{}' has {len} elements, outside required length.",
+                                field.name
+                            ),
+                            "Match the exact array length from the prompt.".to_owned(),
+                        );
+                    }
+                }
+            }
+            JsonFieldType::Bool => {}
+        }
+    }
+
+    if let Some(exact_map) = exact_values {
+        for (k, exp) in exact_map {
+            let ok = val.get(k).is_some_and(|v| match exp {
+                JsonExpectedVal::Str(s) => v.as_str() == Some(s.as_str()),
+                JsonExpectedVal::Int(n) => v.as_i64() == Some(*n),
+                JsonExpectedVal::Bool(b) => v.as_bool() == Some(*b),
+                JsonExpectedVal::ArrayStr(vec) => v.as_array().is_some_and(|arr| {
+                    arr.len() == vec.len()
+                        && arr.iter().zip(vec.iter()).all(|(a, b)| a.as_str() == Some(b.as_str()))
+                }),
+                JsonExpectedVal::ArrayInt(vec) => v.as_array().is_some_and(|arr| {
+                    arr.len() == vec.len()
+                        && arr.iter().zip(vec.iter()).all(|(a, b)| a.as_i64() == Some(*b))
+                }),
+            });
+            if !ok {
+                return (
+                    format!("SchemaViolation: value for JSON key '{k}' mismatches prompt."),
+                    "Copy the exact value for that key from the prompt.".to_owned(),
+                );
+            }
+        }
+    }
+
+    let key_names: Vec<&str> = required_keys.iter().map(|k| k.name.as_str()).collect();
+    (
+        format!("SchemaViolation: JSON schema mismatch for keys ({}).", key_names.join(", ")),
+        "Match all required keys, types, and values with no extra keys.".to_owned(),
+    )
+}
+
+fn diagnose_schema_violation(response: &str, spec: &VerifierSpec) -> (String, String) {
+    match spec {
+        VerifierSpec::StrictJsonSchema {
+            required_keys,
+            allow_extra_keys,
+            exact_values,
+        } => diagnose_strict_json_schema(
+            response,
+            required_keys,
+            *allow_extra_keys,
+            exact_values.as_ref(),
+        ),
+        VerifierSpec::KeyValueMap {
+            expected,
+            require_all_keys,
+            ..
+        } => {
+            if let Ok(parsed) = parse_kv_map(response) {
+                for k in parsed.keys() {
+                    if !expected.contains_key(k) {
+                        return (
+                            format!("SchemaViolation: unexpected entity key '{k}' in final mapping."),
+                            "Use only the exact entity names from the prompt.".to_owned(),
+                        );
+                    }
+                }
+                if *require_all_keys {
+                    for k in expected.keys() {
+                        if !parsed.contains_key(k) {
+                            return (
+                                format!("SchemaViolation: missing required entity key '{k}' in final mapping."),
+                                "Report every entity in 'Final answer: key=value, ...'.".to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            (
+                "SchemaViolation: invalid or duplicate keys in final key=value mapping.".to_owned(),
+                "End with 'Final answer: key=value, ...' listing each entity once.".to_owned(),
+            )
+        }
+        _ => (
+            "SchemaViolation: structured output schema mismatch.".to_owned(),
+            "Match all required keys, types, and array elements.".to_owned(),
+        ),
+    }
+}
+
+fn diagnose_format_violation(
+    response: &str,
+    steps: Option<&[&str]>,
+    first_error_step: Option<usize>,
+    spec: &VerifierSpec,
+) -> (String, String) {
+    let trimmed = response.trim();
+    if matches!(spec, VerifierSpec::StrictJsonSchema { .. }) {
+        if trimmed.contains("```") {
+            return (
+                "FormatViolation: markdown code fences detected around JSON.".to_owned(),
+                "Remove backticks and output only a single raw JSON object.".to_owned(),
+            );
+        }
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return (
+                "FormatViolation: extra text outside JSON object.".to_owned(),
+                "Output only a raw JSON object starting with '{' and ending with '}'.".to_owned(),
+            );
+        }
+    }
+
+    if let Some(st) = steps {
+        if st.len() > 24 {
+            return (
+                format!("FormatViolation: {} reasoning steps exceed maximum of 24.", st.len()),
+                "Condense checkpoints into concise transitions.".to_owned(),
+            );
+        }
+        if let Some(idx) = first_error_step
+            && let Some(step_txt) = st.get(idx).or_else(|| st.get(idx + 1))
+        {
+            let wc = count_words_bytes(step_txt.as_bytes());
+            if wc > 28 {
+                return (
+                    format!("FormatViolation: step {} has {wc} words (max 28).", idx + 1),
+                    "Shorten each checkpoint line to 4..28 words.".to_owned(),
+                );
+            }
+            if wc < 4 {
+                return (
+                    format!("FormatViolation: step {} is too short ({wc} words).", idx + 1),
+                    "Write complete 4..28 word checkpoints.".to_owned(),
+                );
+            }
+        }
+    }
+
+    let final_anchor_lines = trimmed
+        .lines()
+        .filter(|l| {
+            let low = l.trim().to_ascii_lowercase();
+            low.starts_with("final answer:") || low.starts_with("final verdict:")
+        })
+        .count();
+    if final_anchor_lines > 1 {
+        return (
+            format!("FormatViolation: found {final_anchor_lines} 'Final answer:' lines."),
+            "End with a single 'Final answer: ...' line.".to_owned(),
+        );
+    }
+
+    match spec {
+        VerifierSpec::NliWithSpan { .. } => (
+            "FormatViolation: invalid or duplicate 'Verdict:'/'Span:' lines.".to_owned(),
+            "End with one 'Verdict:' line and one 'Span:' line.".to_owned(),
+        ),
+        VerifierSpec::ConflictPairCheck { .. } => (
+            "FormatViolation: invalid or duplicate 'Attribute:'/'Doc A:'/'Doc B:' lines.".to_owned(),
+            "End with one 'Attribute:', one 'Doc A:', and one 'Doc B:' line.".to_owned(),
+        ),
+        _ => (
+            "FormatViolation: end with a single 'Final answer: ...' line.".to_owned(),
+            "Keep checkpoints concise (4..28 words) with no conflicting answers.".to_owned(),
+        ),
+    }
+}
+
+fn diagnose_order_mismatch(
+    response: &str,
+    expected: &[String],
+    allow_alias_per_slot: &[Vec<String>],
+) -> (String, String) {
+    let exp_len = expected.len();
+    let Ok(parsed) = parse_ordered_items(response) else {
+        return (
+            format!("OrderMismatch: could not extract {exp_len} ordered items."),
+            "End with 'Final answer: item1, item2, ...' listing every entity.".to_owned(),
+        );
+    };
+
+    if parsed.len() != exp_len {
+        return (
+            format!("OrderMismatch: expected exactly {exp_len} ordered items, got {}.", parsed.len()),
+            "Include every entity from the prompt exactly once.".to_owned(),
+        );
+    }
+
+    let mut allowed_norm: HashSet<String> = HashSet::with_capacity(exp_len * 2);
+    for (idx, exp) in expected.iter().enumerate() {
+        allowed_norm.insert(collapse_lower(strip_punct_edges(exp)));
+        if let Some(als) = allow_alias_per_slot.get(idx) {
+            for a in als {
+                allowed_norm.insert(collapse_lower(strip_punct_edges(a)));
+            }
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(exp_len);
+    for (idx, item) in parsed.iter().enumerate() {
+        let norm = collapse_lower(strip_punct_edges(item));
+        if !allowed_norm.contains(&norm) {
+            return (
+                format!("OrderMismatch: unrecognized item at position {}.", idx + 1),
+                "Use only exact entity names from the prompt.".to_owned(),
+            );
+        }
+        if !seen.insert(norm) {
+            return (
+                format!("OrderMismatch: duplicate item at position {}.", idx + 1),
+                format!("List each of the {exp_len} entities exactly once."),
+            );
+        }
+    }
+
+    (
+        format!("OrderMismatch: all {exp_len} items present, but relative order violates a clue."),
+        "Re-check every before/after clue from position 1.".to_owned(),
+    )
 }
 
 fn safe_fallback_guidance(err_kind: LexqErrorKind) -> (&'static str, &'static str) {
@@ -526,21 +1048,9 @@ fn collect_sensitive_answers(spec: &VerifierSpec) -> Vec<String> {
                 }
             }
         }
-        VerifierSpec::ConstraintBundle {
-            must_include,
-            must_exclude,
-            require_acrostic,
-            ..
-        } => {
-            for s in must_include {
-                push_tok(s);
-            }
-            for s in must_exclude {
-                push_tok(s);
-            }
-            if let Some(acro) = require_acrostic {
-                push_tok(acro);
-            }
+        VerifierSpec::ConstraintBundle { .. } => {
+            // Constraint rules (must_include, must_exclude, acrostic) are stated in the prompt,
+            // not secret gold answers; keep empty so concrete structural diagnostics are never scrubbed.
         }
         VerifierSpec::ExactQty {
             expected_num,

@@ -1080,7 +1080,7 @@ fn is_meaningful_span_for_passage(span_norm: &str, passage_norm: &str) -> bool {
 fn extract_quoted_span(line: &str) -> Option<&str> {
     let start = line.find('"')?;
     let rest = &line[start + 1..];
-    let end = rest.find('"')?;
+    let end = rest.rfind('"')?;
     Some(&rest[..end])
 }
 
@@ -1132,4 +1132,23 @@ pub fn compute_grpo_reward(
     } else {
         (0.02 * effective_prm).min(0.02)
     }
+}
+
+/// Spec-aware GRPO reward wrapper: direct-output constraint/JSON specs
+/// (`StrictJsonSchema`, `ConstraintBundle`) have no separate CoT steps (`steps.is_empty()`)
+/// and earn full `1.0` when `format_ok && outcome_ok`.
+pub fn compute_grpo_reward_for_spec(
+    verify: &VerifyResult,
+    spec: &VerifierSpec,
+    steps: &[&str],
+    step_scores: &[StepScore],
+    prm_overall_score: f64,
+) -> f64 {
+    if !verify.format_ok {
+        return 0.0;
+    }
+    if spec.is_direct_output() && verify.outcome_ok && steps.is_empty() {
+        return 1.0;
+    }
+    compute_grpo_reward(verify, steps, step_scores, prm_overall_score)
 }

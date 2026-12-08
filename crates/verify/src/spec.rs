@@ -208,6 +208,16 @@ pub enum VerifierSpec {
     },
 }
 
+impl VerifierSpec {
+    #[inline]
+    pub const fn is_direct_output(&self) -> bool {
+        matches!(
+            self,
+            Self::StrictJsonSchema { .. } | Self::ConstraintBundle { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifyResult {
     pub outcome_ok: bool,

@@ -74,6 +74,8 @@ pub struct GenerateConfig {
     pub format: OutputFormat,
     pub mode: GenMode,
     pub curriculum: CurriculumProfile,
+    pub tier_mask: u8,
+    pub families: Vec<FamilyId>,
     pub compress: Compression,
     pub out_dir: PathBuf,
     pub target_tokens: u64,
@@ -91,6 +93,8 @@ impl Default for GenerateConfig {
             format: OutputFormat::Textbook,
             mode: GenMode::Pretrain,
             curriculum: CurriculumProfile::Balanced,
+            tier_mask: 0,
+            families: Vec::new(),
             compress: Compression::Zstd,
             out_dir: PathBuf::from("./data/lexq_out"),
             target_tokens: 50_000_000,
@@ -206,6 +210,52 @@ pub fn active_families_for_domain(
     }
 }
 
+fn resolve_active_families_and_weights(
+    cfg: &GenerateConfig,
+    pack: Option<&KnowledgePack>,
+) -> Result<(Vec<FamilyId>, [u32; FamilyId::COUNT]), PackError> {
+    if !cfg.families.is_empty() {
+        let mut active = Vec::with_capacity(cfg.families.len());
+        let has_custom_weights = cfg.families.iter().any(|f| cfg.family_weights[f.index()] > 0);
+        let mut weights = [0u32; FamilyId::COUNT];
+        for &f in &cfg.families {
+            match f.pillar() {
+                Pillar::Logic => {}
+                Pillar::Ling => {
+                    let Some(p) = pack else {
+                        return Err(PackError::MissingSection);
+                    };
+                    if !pack_has_m3(p) {
+                        return Err(PackError::UnsupportedInMilestone(3));
+                    }
+                }
+                Pillar::World | Pillar::Rag => {
+                    if pack.is_none() {
+                        return Err(PackError::MissingSection);
+                    }
+                }
+            }
+            if !active.contains(&f) {
+                active.push(f);
+            }
+            weights[f.index()] = if has_custom_weights {
+                cfg.family_weights[f.index()]
+            } else {
+                100
+            };
+        }
+        return Ok((active, weights));
+    }
+
+    let active = active_families_for_domain(cfg.domain, pack)?.to_vec();
+    let weights = if cfg.family_weights.iter().all(|&w| w == 0) {
+        default_weights_for_domain(cfg.domain, pack)
+    } else {
+        cfg.family_weights
+    };
+    Ok((active, weights))
+}
+
 struct ChunkItem {
     accepted: Option<SyntheticSample>,
     verify_rejects: [u32; FamilyId::COUNT],
@@ -249,6 +299,7 @@ fn generate_verified_slot(
     weights: &[u32; FamilyId::COUNT],
     frozen_mask: u32,
     curriculum: CurriculumProfile,
+    tier_mask: u8,
     mode: GenMode,
     pack: Option<&KnowledgePack>,
     pack_index: Option<&PackGenIndex>,
@@ -263,7 +314,7 @@ fn generate_verified_slot(
                 verify_rejects,
             };
         };
-        let tier = curriculum.sample_tier(rng.next_u64());
+        let tier = curriculum.sample_tier_masked(rng.next_u64(), tier_mask);
         let maybe_sample = match family.pillar() {
             Pillar::Logic => Some(generate_p1_sample(
                 slot_id,
@@ -330,12 +381,7 @@ pub fn generate_batch_with_pack(
     count: usize,
     pack: Option<&KnowledgePack>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
-    let active = active_families_for_domain(cfg.domain, pack)?;
-    let weights = if cfg.family_weights.iter().all(|&w| w == 0) {
-        default_weights_for_domain(cfg.domain, pack)
-    } else {
-        cfg.family_weights
-    };
+    let (active, weights) = resolve_active_families_and_weights(cfg, pack)?;
 
     let mut out = Vec::with_capacity(count);
     if count == 0 {
@@ -350,10 +396,11 @@ pub fn generate_batch_with_pack(
                 slot_id,
                 cfg.seed,
                 cfg.shard_id,
-                active,
+                &active,
                 &weights,
                 0,
                 cfg.curriculum,
+                cfg.tier_mask,
                 cfg.mode,
                 pack,
                 pack_index.as_ref(),
@@ -426,19 +473,14 @@ pub fn generate_stream_with_pack(
     cfg: &GenerateConfig,
     pack: Option<&KnowledgePack>,
 ) -> Result<StreamManifest, PackError> {
-    let active = active_families_for_domain(cfg.domain, pack)?;
-    let weights = if cfg.family_weights.iter().all(|&w| w == 0) {
-        default_weights_for_domain(cfg.domain, pack)
-    } else {
-        cfg.family_weights
-    };
+    let (active, weights) = resolve_active_families_and_weights(cfg, pack)?;
     let pack_index = pack.map(PackGenIndex::build);
 
     fs::create_dir_all(&cfg.out_dir)?;
 
     let start = Instant::now();
     let est_samples = (cfg.target_tokens / 120).max(16_384);
-    let mut quota = QuotaTracker::new(est_samples, active);
+    let mut quota = QuotaTracker::new(est_samples, &active);
 
     let mut total_samples: u64 = 0;
     let mut total_tokens: u64 = 0;
@@ -490,10 +532,11 @@ pub fn generate_stream_with_pack(
                     base_slot + offset,
                     cfg.seed,
                     cfg.shard_id,
-                    active,
+                    &active,
                     &weights,
                     frozen_snapshot,
                     cfg.curriculum,
+                    cfg.tier_mask,
                     cfg.mode,
                     pack,
                     pack_index.as_ref(),

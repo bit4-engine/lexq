@@ -488,8 +488,11 @@ pub fn gen_multi_rule(
             }
             let low = excerpt.to_ascii_lowercase();
             let mut inc_words: Vec<String> = Vec::new();
-            for raw in excerpt.split(|c: char| !c.is_ascii_alphabetic()) {
-                if raw.len() >= 6 && !inc_words.iter().any(|w| w.eq_ignore_ascii_case(raw)) {
+            for raw in excerpt.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if raw.len() >= 6
+                    && raw.bytes().all(|b| b.is_ascii_alphabetic())
+                    && !inc_words.iter().any(|w| w.eq_ignore_ascii_case(raw))
+                {
                     inc_words.push(raw.to_owned());
                     if inc_words.len() == 2 {
                         break;

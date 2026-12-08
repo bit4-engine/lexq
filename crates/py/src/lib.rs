@@ -17,8 +17,9 @@ use lexq_gen::{
     generate_batch_with_pack, generate_drill_with_index, generate_stream_with_pack,
 };
 use lexq_verify::{
-    JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward, diagnose_and_coach,
-    parse_json_bytes, score_lexq_steps, verify_bytes, verify_with_steps, write_json_str,
+    JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
+    diagnose_and_coach, parse_json_bytes, score_lexq_steps, verify_bytes, verify_with_steps,
+    write_json_str,
 };
 
 type CachedPackEntry = (Arc<KnowledgePack>, Arc<PackGenIndex>);
@@ -280,7 +281,7 @@ pub unsafe extern "C" fn lexq_compute_grpo_reward_json(
             } else {
                 0.0
             };
-            let rew = compute_grpo_reward(&verify, &steps, &prm.steps, prm.overall_score);
+            let rew = compute_grpo_reward_for_spec(&verify, &spec, &steps, &prm.steps, prm.overall_score);
             let ek = if let Some(idx) = prm.first_error_step {
                 prm.steps
                     .get(idx)
@@ -291,8 +292,13 @@ pub unsafe extern "C" fn lexq_compute_grpo_reward_json(
             };
             (rew, eff_prm, prm.first_error_step, ek)
         } else {
-            let rew = compute_grpo_reward(&verify, &steps, &[], 0.0);
-            (rew, 0.0, verify.first_error_step, verify.error_kind)
+            let rew = compute_grpo_reward_for_spec(&verify, &spec, &steps, &[], 0.0);
+            let eff_prm = if spec.is_direct_output() && verify.outcome_ok && steps.is_empty() {
+                1.0
+            } else {
+                0.0
+            };
+            (rew, eff_prm, verify.first_error_step, verify.error_kind)
         };
 
         let mut out = String::with_capacity(160);
@@ -314,6 +320,119 @@ pub unsafe extern "C" fn lexq_compute_grpo_reward_json(
     })
 }
 
+fn parse_families_csv(raw: &str) -> Result<Vec<FamilyId>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for tok in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(fam) = FamilyId::parse(tok) else {
+            return Err(format!("invalid family: {tok}"));
+        };
+        if !out.contains(&fam) {
+            out.push(fam);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments, unsafe_code)]
+unsafe fn generate_jsonl_inner(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    domain: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    pack_path: *const c_char,
+) -> String {
+    let dom_str = match unsafe { opt_c_str(domain) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "mixed",
+        Err(e) => return err_json(&e),
+    };
+    let mode_str = match unsafe { opt_c_str(mode) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "pretrain",
+        Err(e) => return err_json(&e),
+    };
+    let cur_str = match unsafe { opt_c_str(curriculum) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "balanced",
+        Err(e) => return err_json(&e),
+    };
+    let tiers_raw = match unsafe { opt_c_str(tiers_csv) } {
+        Ok(Some(s)) => s,
+        Ok(None) => "",
+        Err(e) => return err_json(&e),
+    };
+    let fams_raw = match unsafe { opt_c_str(families_csv) } {
+        Ok(Some(s)) => s,
+        Ok(None) => "",
+        Err(e) => return err_json(&e),
+    };
+    let ppath = match unsafe { opt_c_str(pack_path) } {
+        Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+        Ok(_) => None,
+        Err(e) => return err_json(&e),
+    };
+
+    let Some(dom) = Domain::parse(dom_str) else {
+        return err_json("invalid domain");
+    };
+    let Some(m) = GenMode::parse(mode_str) else {
+        return err_json("invalid mode");
+    };
+    let Some(cur) = CurriculumProfile::parse(cur_str) else {
+        return err_json("invalid curriculum");
+    };
+    let tier_mask = match CurriculumProfile::parse_tier_mask_csv(tiers_raw) {
+        Ok(tm) => tm,
+        Err(e) => return err_json(e),
+    };
+    let families = match parse_families_csv(fams_raw) {
+        Ok(fs) => fs,
+        Err(e) => return err_json(&e),
+    };
+
+    let cached_pack = match &ppath {
+        Some(p) => match get_cached_pack(p) {
+            Ok(arc) => Some(arc),
+            Err(e) => return pack_err_json(e),
+        },
+        None => None,
+    };
+
+    let cfg = GenerateConfig {
+        seed,
+        shard_id,
+        domain: dom,
+        mode: m,
+        curriculum: cur,
+        tier_mask,
+        families,
+        pack_path: ppath,
+        ..GenerateConfig::default()
+    };
+
+    match generate_batch_with_pack(&cfg, count, cached_pack.as_deref()) {
+        Ok(samples) => {
+            let mut out = String::with_capacity(samples.len() * 512);
+            for (i, s) in samples.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                s.write_jsonl(&mut out);
+            }
+            out
+        }
+        Err(e) => pack_err_json(e),
+    }
+}
+
 /// # Safety
 /// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
 #[allow(unsafe_code)]
@@ -326,61 +445,167 @@ pub unsafe extern "C" fn lexq_generate_jsonl(
     mode: *const c_char,
     pack_path: *const c_char,
 ) -> *mut c_char {
-    run_ffi(|| {
-        let dom_str = match unsafe { opt_c_str(domain) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "mixed",
-            Err(e) => return err_json(&e),
-        };
-        let mode_str = match unsafe { opt_c_str(mode) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "pretrain",
-            Err(e) => return err_json(&e),
-        };
-        let ppath = match unsafe { opt_c_str(pack_path) } {
-            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
-            Ok(_) => None,
-            Err(e) => return err_json(&e),
-        };
-
-        let Some(dom) = Domain::parse(dom_str) else {
-            return err_json("invalid domain");
-        };
-        let Some(m) = GenMode::parse(mode_str) else {
-            return err_json("invalid mode");
-        };
-
-        let cached_pack = match &ppath {
-            Some(p) => match get_cached_pack(p) {
-                Ok(arc) => Some(arc),
-                Err(e) => return pack_err_json(e),
-            },
-            None => None,
-        };
-
-        let cfg = GenerateConfig {
+    run_ffi(|| unsafe {
+        generate_jsonl_inner(
             seed,
             shard_id,
-            domain: dom,
-            mode: m,
-            pack_path: ppath,
-            ..GenerateConfig::default()
-        };
-
-        match generate_batch_with_pack(&cfg, count, cached_pack.as_deref()) {
-            Ok(samples) => {
-                let mut out = String::with_capacity(samples.len() * 512);
-                for (i, s) in samples.iter().enumerate() {
-                    if i > 0 {
-                        out.push('\n');
-                    }
-                    s.write_jsonl(&mut out);
-                }
-                out
-            }
-            Err(e) => pack_err_json(e),
-        }
+            count,
+            domain,
+            mode,
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            pack_path,
+        )
     })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_jsonl_ex(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    domain: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| unsafe {
+        generate_jsonl_inner(
+            seed,
+            shard_id,
+            count,
+            domain,
+            mode,
+            curriculum,
+            tiers_csv,
+            families_csv,
+            pack_path,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments, unsafe_code)]
+unsafe fn generate_stream_inner(
+    out_dir: *const c_char,
+    seed: u64,
+    start_shard_id: u32,
+    target_tokens: u64,
+    shard_tokens: u64,
+    domain: *const c_char,
+    format: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    compress: *const c_char,
+    pack_path: *const c_char,
+) -> String {
+    let Some(od) = (match unsafe { opt_c_str(out_dir) } {
+        Ok(v) => v,
+        Err(e) => return err_json(&e),
+    }) else {
+        return err_json("out_dir pointer is NULL");
+    };
+    let dom_str = match unsafe { opt_c_str(domain) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "mixed",
+        Err(e) => return err_json(&e),
+    };
+    let fmt_str = match unsafe { opt_c_str(format) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "textbook",
+        Err(e) => return err_json(&e),
+    };
+    let mode_str = match unsafe { opt_c_str(mode) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "pretrain",
+        Err(e) => return err_json(&e),
+    };
+    let cur_str = match unsafe { opt_c_str(curriculum) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "balanced",
+        Err(e) => return err_json(&e),
+    };
+    let tiers_raw = match unsafe { opt_c_str(tiers_csv) } {
+        Ok(Some(s)) => s,
+        Ok(None) => "",
+        Err(e) => return err_json(&e),
+    };
+    let fams_raw = match unsafe { opt_c_str(families_csv) } {
+        Ok(Some(s)) => s,
+        Ok(None) => "",
+        Err(e) => return err_json(&e),
+    };
+    let comp_str = match unsafe { opt_c_str(compress) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "zstd",
+        Err(e) => return err_json(&e),
+    };
+    let ppath = match unsafe { opt_c_str(pack_path) } {
+        Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+        Ok(_) => None,
+        Err(e) => return err_json(&e),
+    };
+
+    let Some(dom) = Domain::parse(dom_str) else {
+        return err_json("invalid domain");
+    };
+    let Some(fmt) = OutputFormat::parse(fmt_str) else {
+        return err_json("invalid format");
+    };
+    let Some(m) = GenMode::parse(mode_str) else {
+        return err_json("invalid mode");
+    };
+    let Some(cur) = CurriculumProfile::parse(cur_str) else {
+        return err_json("invalid curriculum");
+    };
+    let tier_mask = match CurriculumProfile::parse_tier_mask_csv(tiers_raw) {
+        Ok(tm) => tm,
+        Err(e) => return err_json(e),
+    };
+    let families = match parse_families_csv(fams_raw) {
+        Ok(fs) => fs,
+        Err(e) => return err_json(&e),
+    };
+    let Some(comp) = Compression::parse(comp_str) else {
+        return err_json("invalid compress");
+    };
+
+    let cached_pack = match &ppath {
+        Some(p) => match get_cached_pack(p) {
+            Ok(arc) => Some(arc),
+            Err(e) => return pack_err_json(e),
+        },
+        None => None,
+    };
+
+    let cfg = GenerateConfig {
+        seed,
+        shard_id: start_shard_id,
+        domain: dom,
+        format: fmt,
+        mode: m,
+        curriculum: cur,
+        tier_mask,
+        families,
+        compress: comp,
+        out_dir: PathBuf::from(od),
+        target_tokens,
+        shard_tokens,
+        pack_path: ppath,
+        ..GenerateConfig::default()
+    };
+
+    match generate_stream_with_pack(&cfg, cached_pack.as_deref()) {
+        Ok(manifest) => manifest.to_json_string(),
+        Err(e) => pack_err_json(e),
+    }
 }
 
 /// # Safety
@@ -400,87 +625,60 @@ pub unsafe extern "C" fn lexq_generate_stream_json(
     compress: *const c_char,
     pack_path: *const c_char,
 ) -> *mut c_char {
-    run_ffi(|| {
-        let Some(od) = (match unsafe { opt_c_str(out_dir) } {
-            Ok(v) => v,
-            Err(e) => return err_json(&e),
-        }) else {
-            return err_json("out_dir pointer is NULL");
-        };
-        let dom_str = match unsafe { opt_c_str(domain) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "mixed",
-            Err(e) => return err_json(&e),
-        };
-        let fmt_str = match unsafe { opt_c_str(format) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "textbook",
-            Err(e) => return err_json(&e),
-        };
-        let mode_str = match unsafe { opt_c_str(mode) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "pretrain",
-            Err(e) => return err_json(&e),
-        };
-        let cur_str = match unsafe { opt_c_str(curriculum) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "balanced",
-            Err(e) => return err_json(&e),
-        };
-        let comp_str = match unsafe { opt_c_str(compress) } {
-            Ok(Some(s)) if !s.trim().is_empty() => s,
-            Ok(_) => "zstd",
-            Err(e) => return err_json(&e),
-        };
-        let ppath = match unsafe { opt_c_str(pack_path) } {
-            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
-            Ok(_) => None,
-            Err(e) => return err_json(&e),
-        };
-
-        let Some(dom) = Domain::parse(dom_str) else {
-            return err_json("invalid domain");
-        };
-        let Some(fmt) = OutputFormat::parse(fmt_str) else {
-            return err_json("invalid format");
-        };
-        let Some(m) = GenMode::parse(mode_str) else {
-            return err_json("invalid mode");
-        };
-        let Some(cur) = CurriculumProfile::parse(cur_str) else {
-            return err_json("invalid curriculum");
-        };
-        let Some(comp) = Compression::parse(comp_str) else {
-            return err_json("invalid compress");
-        };
-
-        let cached_pack = match &ppath {
-            Some(p) => match get_cached_pack(p) {
-                Ok(arc) => Some(arc),
-                Err(e) => return pack_err_json(e),
-            },
-            None => None,
-        };
-
-        let cfg = GenerateConfig {
+    run_ffi(|| unsafe {
+        generate_stream_inner(
+            out_dir,
             seed,
-            shard_id: start_shard_id,
-            domain: dom,
-            format: fmt,
-            mode: m,
-            curriculum: cur,
-            compress: comp,
-            out_dir: PathBuf::from(od),
+            start_shard_id,
             target_tokens,
             shard_tokens,
-            pack_path: ppath,
-            ..GenerateConfig::default()
-        };
+            domain,
+            format,
+            mode,
+            curriculum,
+            core::ptr::null(),
+            core::ptr::null(),
+            compress,
+            pack_path,
+        )
+    })
+}
 
-        match generate_stream_with_pack(&cfg, cached_pack.as_deref()) {
-            Ok(manifest) => manifest.to_json_string(),
-            Err(e) => pack_err_json(e),
-        }
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_stream_json_ex(
+    out_dir: *const c_char,
+    seed: u64,
+    start_shard_id: u32,
+    target_tokens: u64,
+    shard_tokens: u64,
+    domain: *const c_char,
+    format: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    compress: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| unsafe {
+        generate_stream_inner(
+            out_dir,
+            seed,
+            start_shard_id,
+            target_tokens,
+            shard_tokens,
+            domain,
+            format,
+            mode,
+            curriculum,
+            tiers_csv,
+            families_csv,
+            compress,
+            pack_path,
+        )
     })
 }
 

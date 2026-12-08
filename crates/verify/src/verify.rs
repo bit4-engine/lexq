@@ -295,7 +295,7 @@ fn collapse_ws_into(s: &str, case_sensitive: bool, out: &mut String) {
     }
 }
 
-fn strip_punct_edges(s: &str) -> &str {
+pub(crate) fn strip_punct_edges(s: &str) -> &str {
     s.trim_matches(|c: char| {
         c.is_ascii_whitespace()
             || matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '.' | ',' | ';' | ':')
@@ -505,7 +505,7 @@ fn grade_ordered_list(
     }
 }
 
-fn parse_ordered_items(resp: &str) -> Result<Vec<String>, (bool, LexqErrorKind)> {
+pub(crate) fn parse_ordered_items(resp: &str) -> Result<Vec<String>, (bool, LexqErrorKind)> {
     // Try explicit anchor first
     let trimmed = resp.trim();
     let has_anchor = trimmed.lines().rev().any(|l| {
@@ -612,7 +612,7 @@ fn grade_key_value_map(
     Ok(())
 }
 
-fn parse_kv_map(resp: &str) -> Result<BTreeMap<String, String>, (bool, LexqErrorKind)> {
+pub(crate) fn parse_kv_map(resp: &str) -> Result<BTreeMap<String, String>, (bool, LexqErrorKind)> {
     let extracted = extract_rlvr_answer(resp, true).unwrap_or_else(|_| resp.trim().to_owned());
     let s = extracted.trim();
     if s.starts_with('{') && s.ends_with('}') {
@@ -896,7 +896,7 @@ fn has_leak_term(text: &str, terms: &[String]) -> bool {
     false
 }
 
-fn contains_word_bounded(haystack_lower: &str, needle_lower: &str) -> bool {
+pub(crate) fn contains_word_bounded(haystack_lower: &str, needle_lower: &str) -> bool {
     let h = haystack_lower.as_bytes();
     let n = needle_lower.as_bytes();
     if n.is_empty() || h.len() < n.len() {
@@ -916,6 +916,85 @@ fn contains_word_bounded(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
+fn extract_abstention_candidate(resp: &str) -> Result<String, (bool, LexqErrorKind)> {
+    let trimmed = resp.trim();
+    if trimmed.is_empty() {
+        return Err((false, LexqErrorKind::ParseFailure));
+    }
+
+    let mut seen_final_norm: Option<String> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        let lower = l.to_ascii_lowercase();
+        for strong_anchor in ["final answer:", "final verdict:"] {
+            if let Some(pos) = lower.find(strong_anchor)
+                && (pos == 0 || !l.as_bytes()[pos - 1].is_ascii_alphanumeric())
+            {
+                let after = l[pos + strong_anchor.len()..].trim();
+                if !after.is_empty() {
+                    let norm = strip_punct_edges(after).to_ascii_lowercase();
+                    if let Some(ref prev) = seen_final_norm {
+                        if prev != &norm {
+                            return Err((false, LexqErrorKind::FormatViolation));
+                        }
+                    } else {
+                        seen_final_norm = Some(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    for line in trimmed.lines().rev() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        for anchor in [
+            "final answer:",
+            "final verdict:",
+            "answer:",
+            "result:",
+            "verdict:",
+        ] {
+            if let Some(pos) = lower.find(anchor)
+                && (pos == 0 || !l.as_bytes()[pos - 1].is_ascii_alphanumeric())
+            {
+                let after = l[pos + anchor.len()..].trim();
+                if !after.is_empty() {
+                    return Ok(after.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut tail = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(trimmed);
+    let tail_low = tail.to_ascii_lowercase();
+    for pivot in [
+        "based on the passage, this is ",
+        "based on the passage,",
+        "therefore,",
+        "thus,",
+        "hence,",
+        "so,",
+    ] {
+        if tail_low.starts_with(pivot) {
+            let rest = tail[pivot.len()..].trim();
+            if !rest.is_empty() {
+                tail = rest;
+                break;
+            }
+        }
+    }
+    Ok(tail.to_owned())
+}
+
 fn grade_abstention(
     resp: &str,
     should_abstain: bool,
@@ -929,7 +1008,7 @@ fn grade_abstention(
         if has_leak_term(resp, forbidden_leak_terms) {
             return Err((true, LexqErrorKind::ParametricLeak));
         }
-        let extracted = extract_rlvr_answer(resp, false).unwrap_or_else(|_| resp.trim().to_owned());
+        let extracted = extract_abstention_candidate(resp)?;
         collapse_ws_into(strip_punct_edges(&extracted), false, &mut scratch.norm_a);
         if lexq_core::count_words_bytes(scratch.norm_a.as_bytes()) > 16 {
             return Err((true, LexqErrorKind::ExactMismatch));
@@ -1250,7 +1329,7 @@ fn grade_constraint_bundle(
     Ok(())
 }
 
-fn strip_list_marker(line: &str) -> Option<(Option<usize>, &str)> {
+pub(crate) fn strip_list_marker(line: &str) -> Option<(Option<usize>, &str)> {
     if let Some(rest) = line.strip_prefix("- ") {
         return Some((None, rest));
     }

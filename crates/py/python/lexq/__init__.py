@@ -55,6 +55,19 @@ _LIB.lexq_generate_jsonl.argtypes = [
 ]
 _LIB.lexq_generate_jsonl.restype = ctypes.c_void_p
 
+_LIB.lexq_generate_jsonl_ex.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_jsonl_ex.restype = ctypes.c_void_p
+
 _LIB.lexq_generate_stream_json.argtypes = [
     ctypes.c_char_p,
     ctypes.c_uint64,
@@ -69,6 +82,23 @@ _LIB.lexq_generate_stream_json.argtypes = [
     ctypes.c_char_p,
 ]
 _LIB.lexq_generate_stream_json.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_stream_json_ex.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+    ctypes.c_uint64,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_stream_json_ex.restype = ctypes.c_void_p
 
 _LIB.lexq_mine_hard_jsonl.argtypes = [
     ctypes.c_uint64,
@@ -182,6 +212,16 @@ def _parse_jsonl_or_error(text: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+def _seq_to_csv_bytes(val: list[Any] | tuple[Any, ...] | str | None) -> bytes | None:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        return s.encode("utf-8") if s else None
+    s = ",".join(str(x).strip() for x in val if str(x).strip())
+    return s.encode("utf-8") if s else None
+
+
 def generate_samples(
     count: int = 32,
     seed: int = 42,
@@ -189,13 +229,19 @@ def generate_samples(
     domain: str = "mixed",
     mode: str = "pretrain",
     pack_path: str | None = None,
+    curriculum: str = "balanced",
+    tiers: list[int] | tuple[int, ...] | str | None = None,
+    families: list[str] | tuple[str, ...] | str | None = None,
 ) -> list[dict[str, Any]]:
-    ptr = _LIB.lexq_generate_jsonl(
+    ptr = _LIB.lexq_generate_jsonl_ex(
         seed,
         shard_id,
         count,
         domain.encode("utf-8"),
         mode.encode("utf-8"),
+        curriculum.encode("utf-8"),
+        _seq_to_csv_bytes(tiers),
+        _seq_to_csv_bytes(families),
         _opt_bytes(pack_path),
     )
     return _parse_jsonl_or_error(_take_str(ptr))
@@ -213,8 +259,10 @@ def generate_stream(
     curriculum: str = "balanced",
     compress: str = "zstd",
     pack_path: str | None = None,
+    tiers: list[int] | tuple[int, ...] | str | None = None,
+    families: list[str] | tuple[str, ...] | str | None = None,
 ) -> dict[str, Any]:
-    ptr = _LIB.lexq_generate_stream_json(
+    ptr = _LIB.lexq_generate_stream_json_ex(
         out_dir.encode("utf-8"),
         seed,
         start_shard_id,
@@ -224,6 +272,8 @@ def generate_stream(
         format.encode("utf-8"),
         mode.encode("utf-8"),
         curriculum.encode("utf-8"),
+        _seq_to_csv_bytes(tiers),
+        _seq_to_csv_bytes(families),
         compress.encode("utf-8"),
         _opt_bytes(pack_path),
     )

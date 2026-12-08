@@ -62,7 +62,14 @@ impl SyntheticSample {
         write_json_str(out, &self.prompt);
         out.push_str(",\"response\":");
         write_json_str(out, &self.response);
-        out.push_str(",\"final_answer\":");
+        out.push_str(",\"steps\":[");
+        for (i, step) in self.steps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(out, step);
+        }
+        out.push_str("],\"final_answer\":");
         write_json_str(out, &self.final_answer);
         out.push_str(",\"verifier_spec\":");
         self.verifier_spec.write_json(out);

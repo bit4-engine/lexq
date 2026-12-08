@@ -4,7 +4,8 @@ use lexq_core::pack::schema::{
 };
 use lexq_core::{
     AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, Pillar, SplitMix64,
-    TraceStyle, count_sentences_bytes, indefinite_article, related_country_demonyms,
+    TraceStyle, count_sentences_bytes, count_words_bytes, indefinite_article,
+    related_country_demonyms,
 };
 use lexq_verify::{NliLabel, VerifierSpec};
 
@@ -238,12 +239,11 @@ pub fn has_not_mentioned_leak(
         }
     }
 
-    // 5. PropertyMetaRec.trigger_keywords check
+    // 5. PropertyMetaRec.trigger_keywords check (gate NotMentioned only; do not poison queried attribute name as leak term)
     if let Some(pm) = pack.property_meta(claim.prop_pid) {
         let kws = pack.str_at(pm.trigger_keywords);
         for kw in kws.split('|').map(str::trim).filter(|s| !s.is_empty()) {
             let kw_low = kw.to_ascii_lowercase();
-            forbidden_terms.push(kw.to_owned());
             if contains_word_bounded_ci(&low_passage, &kw_low) {
                 return (true, forbidden_terms);
             }
@@ -253,8 +253,33 @@ pub fn has_not_mentioned_leak(
     (false, forbidden_terms)
 }
 
+fn has_any_forbidden_word(text: &str, forbidden_terms: &[String]) -> bool {
+    let low = text.to_ascii_lowercase();
+    forbidden_terms.iter().any(|term| {
+        let tl = term.trim().to_ascii_lowercase();
+        !tl.is_empty() && contains_word_bounded_ci(&low, &tl)
+    })
+}
+
 fn reconstruct_passage(sents: &[&str]) -> String {
     sents.join(" ")
+}
+
+fn is_valid_minimal_span(s: &str, max_allowed: usize, passage_len: usize) -> bool {
+    if s.len() < 3 || s.len() > max_allowed {
+        return false;
+    }
+    if !s.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // Keep PRM line `Span: "{s}"` safely below the 28-word cap.
+    if count_words_bytes(s.as_bytes()) > 24 {
+        return false;
+    }
+    if passage_len < 160 && count_sentences_bytes(s.as_bytes()) > 1 {
+        return false;
+    }
+    true
 }
 
 fn minimal_span_from_sentence(sent: &str, passage_len: usize) -> Option<String> {
@@ -263,11 +288,10 @@ fn minimal_span_from_sentence(sent: &str, passage_len: usize) -> Option<String> 
     } else {
         220.min(((passage_len as f64) * 0.44).floor() as usize)
     };
-    if sent.len() <= max_allowed && count_sentences_bytes(sent.as_bytes()) <= 1 {
+    if is_valid_minimal_span(sent, max_allowed, passage_len) {
         return Some(sent.to_owned());
     }
-    // Trim cleanly at comma/semicolon or word boundary <= max_allowed
-    if max_allowed < 24 {
+    if max_allowed < 12 {
         return None;
     }
     let mut cut = max_allowed.min(sent.len());
@@ -276,13 +300,24 @@ fn minimal_span_from_sentence(sent: &str, passage_len: usize) -> Option<String> 
     }
     let prefix = &sent[..cut];
     if let Some(comma) = prefix.rfind(',')
-        && comma >= 24 {
-            return Some(prefix[..comma].trim().to_owned());
+        && comma >= 24
+    {
+        let cand = prefix[..comma].trim();
+        if is_valid_minimal_span(cand, max_allowed, passage_len) {
+            return Some(cand.to_owned());
         }
-    if let Some(sp) = prefix.rfind(' ')
-        && sp >= 24 {
-            return Some(prefix[..sp].trim().to_owned());
+    }
+    let mut bound = cut;
+    while let Some(sp) = sent[..bound].rfind(' ') {
+        let cand = sent[..sp].trim();
+        if is_valid_minimal_span(cand, max_allowed, passage_len) {
+            return Some(cand.to_owned());
         }
+        bound = sp;
+        if bound < 3 {
+            break;
+        }
+    }
     None
 }
 
@@ -533,8 +568,12 @@ fn gen_rag_claim_verify(
                     prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
                 }
                 let pl_nat = natural_prop_phrase(c.prop_pid, pl);
+                let step0 = format!("Check: scan passage for any mention of {} {pl_nat}.", possessive(doc_title));
+                if count_words_bytes(step0.as_bytes()) > 26 || has_any_forbidden_word(&step0, &forbidden) {
+                    continue;
+                }
                 let steps = vec![
-                    format!("Check: scan passage for any mention of {} {pl_nat}.", possessive(doc_title)),
+                    step0,
                     "Span: NONE — the passage omits this attribute.".to_owned(),
                 ];
                 let response = format!(
@@ -582,47 +621,48 @@ fn gen_rag_claim_verify(
             && let Some((orig, repl, _attr, _)) =
                 find_mutable_span_in_sentence(pack, index, &passage, sent, doc.entity_idx, rng)
                 && let Some(refuted_claim) = mutate_unique_span(sent, &orig, &repl) {
-                    let mut prompt = format!(
-                        "Passage:\n{passage}\n\nClaim: {refuted_claim}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
-                    );
-                    if mode == GenMode::Rlvr {
-                        prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+                    let step0 = format!("Check: passage specifies {orig}, contradicting {repl}{}", end_dot(&repl));
+                    let step1 = format!("Span: \"{gold_span}\"");
+                    if count_words_bytes(step0.as_bytes()) <= 26 && count_words_bytes(step1.as_bytes()) <= 26 {
+                        let mut prompt = format!(
+                            "Passage:\n{passage}\n\nClaim: {refuted_claim}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
+                        );
+                        if mode == GenMode::Rlvr {
+                            prompt.push_str("\nEnd with:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<minimal verbatim span or NONE>\"");
+                        }
+                        let steps = vec![step0, step1];
+                        let response = format!(
+                            "{}\nVerdict: Refuted\nSpan: \"{gold_span}\"",
+                            steps.join("\n")
+                        );
+                        let mut sample = SyntheticSample {
+                            id,
+                            pillar: Pillar::Rag,
+                            domain: Domain::Rag,
+                            family: FamilyId::RagClaimVerify,
+                            difficulty_tier: tier,
+                            style: TraceStyle::VerifyAndCite,
+                            template_id: (doc.page_id % 100) as u16,
+                            answer_style: AnswerStyle::Labeled,
+                            approx_tokens: 0,
+                            rule_tags: vec!["rag_claim_verify", "nli_span", "refuted"],
+                            prompt,
+                            response,
+                            steps,
+                            final_answer: "Refuted".to_owned(),
+                            verifier_spec: VerifierSpec::NliWithSpan {
+                                label: NliLabel::Refuted,
+                                passage,
+                                gold_spans: vec![gold_span],
+                                max_span_chars: 220,
+                                max_passage_ratio: 0.45,
+                                forbidden_leak_terms: Vec::new(),
+                            },
+                            verified: false,
+                        };
+                        sample.recompute_approx_tokens();
+                        return Some(sample);
                     }
-                    let steps = vec![
-                        format!("Check: passage specifies {orig}, contradicting {repl}{}", end_dot(&repl)),
-                        format!("Span: \"{gold_span}\""),
-                    ];
-                    let response = format!(
-                        "{}\nVerdict: Refuted\nSpan: \"{gold_span}\"",
-                        steps.join("\n")
-                    );
-                    let mut sample = SyntheticSample {
-                        id,
-                        pillar: Pillar::Rag,
-                        domain: Domain::Rag,
-                        family: FamilyId::RagClaimVerify,
-                        difficulty_tier: tier,
-                        style: TraceStyle::VerifyAndCite,
-                        template_id: (doc.page_id % 100) as u16,
-                        answer_style: AnswerStyle::Labeled,
-                        approx_tokens: 0,
-                        rule_tags: vec!["rag_claim_verify", "nli_span", "refuted"],
-                        prompt,
-                        response,
-                        steps,
-                        final_answer: "Refuted".to_owned(),
-                        verifier_spec: VerifierSpec::NliWithSpan {
-                            label: NliLabel::Refuted,
-                            passage,
-                            gold_spans: vec![gold_span],
-                            max_span_chars: 220,
-                            max_passage_ratio: 0.45,
-                            forbidden_leak_terms: Vec::new(),
-                        },
-                        verified: false,
-                    };
-                    sample.recompute_approx_tokens();
-                    return Some(sample);
                 }
 
         // Default Supported claim grounded directly on gold_span
@@ -672,6 +712,268 @@ fn gen_rag_claim_verify(
     None
 }
 
+fn find_contextual_wiki_year(
+    sents: &[&str],
+    passage: &str,
+    title: &str,
+) -> Option<(String, String)> {
+    if has_age_or_duration_cue(passage) {
+        return None;
+    }
+    let passage_low = passage.to_ascii_lowercase();
+    let title_poss = possessive(title);
+    const CUES: &[(&str, &str)] = &[
+        ("born in ", "in what year was {T} born?"),
+        ("died in ", "in what year did {T} die?"),
+        ("founded in ", "in what year was {T} founded?"),
+        ("established in ", "in what year was {T} established?"),
+        ("formed in ", "in what year was {T} formed?"),
+        ("created in ", "in what year was {T} created?"),
+        ("built in ", "in what year was {T} built?"),
+        ("opened in ", "in what year was {T} opened?"),
+        ("completed in ", "in what year was {T} completed?"),
+        ("published in ", "in what year was {T} published?"),
+        ("released in ", "in what year was {T} released?"),
+        ("premiered in ", "in what year did {T} premiere?"),
+        ("dissolved in ", "in what year was {T} dissolved?"),
+        ("launched in ", "in what year was {T} launched?"),
+        ("discovered in ", "in what year was {T} discovered?"),
+        ("invented in ", "in what year was {T} invented?"),
+    ];
+
+    for sent in sents {
+        let s_low = sent.to_ascii_lowercase();
+        for &(cue, q_tmpl) in CUES {
+            if let Some(pos) = s_low.find(cue) {
+                let after = sent[pos + cue.len()..].trim_start();
+                let yr_tok: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if yr_tok.len() == 4
+                    && let Ok(yr) = yr_tok.parse::<i32>()
+                    && (1000..=2030).contains(&yr)
+                    && is_word_bounded_unique(&passage_low, &yr_tok).is_some()
+                {
+                    let q = q_tmpl.replace("{T}", title);
+                    return Some((yr_tok, q));
+                }
+            }
+        }
+    }
+
+    let mut found_year: Option<String> = None;
+    for raw_tok in passage.split(|c: char| !c.is_ascii_digit()) {
+        if raw_tok.len() == 4
+            && let Ok(yr) = raw_tok.parse::<i32>()
+            && (1000..=2030).contains(&yr)
+        {
+            if found_year.as_deref() == Some(raw_tok) {
+                continue;
+            }
+            if found_year.is_some() {
+                return None;
+            }
+            found_year = Some(raw_tok.to_owned());
+        }
+    }
+    found_year.map(|yr| {
+        let q = format!("what year is recorded in the passage for {title_poss} timeline?");
+        (yr, q)
+    })
+}
+
+fn gen_rag_extractive_qa_from_wiki_docs(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    eff_style: AnswerStyle,
+    want_abstain: bool,
+    pack: &KnowledgePack,
+    rng: &mut SplitMix64,
+) -> Option<SyntheticSample> {
+    let docs = pack.wiki_docs();
+    if docs.is_empty() {
+        return None;
+    }
+
+    let pool_len = docs.len();
+    let probes = pool_len.min(64);
+    let random_probe = pool_len > 64;
+    let start = rng.gen_range_usize(pool_len);
+
+    if !want_abstain {
+        for off in 0..probes {
+            let d_idx = if random_probe {
+                rng.gen_range_usize(pool_len)
+            } else {
+                (start + off) % pool_len
+            };
+            let doc = &docs[d_idx];
+            let title = pack.str_at(doc.title).trim();
+            if title.is_empty() || count_words_bytes(title.as_bytes()) > 10 {
+                continue;
+            }
+            let sents: Vec<&str> = pack
+                .doc_sents(doc)
+                .iter()
+                .map(|s| pack.str_at(s.text))
+                .collect();
+            if sents.is_empty() {
+                continue;
+            }
+            let passage = reconstruct_passage(&sents);
+            let Some((yr_ans, qa_q)) = find_contextual_wiki_year(&sents, &passage, title) else {
+                continue;
+            };
+            let title_poss = possessive(title);
+            let step0 = format!("Check: locate {title_poss} year directly in the passage.");
+            let step1 = format!("Span: exact match found ({yr_ans}).");
+            if count_words_bytes(step0.as_bytes()) > 26 || count_words_bytes(step1.as_bytes()) > 26 {
+                continue;
+            }
+            let mut prompt = format!(
+                "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"
+            );
+            if mode == GenMode::Rlvr {
+                prompt.push_str("\nEnd with a final line: Final answer: <exact answer>");
+            }
+            let steps = vec![step0, step1];
+            let tail = match eff_style {
+                AnswerStyle::Natural => format!("Based on the passage, the year is {yr_ans}."),
+                _ => format!("Final answer: {yr_ans}"),
+            };
+            let mut response = steps.join("\n");
+            response.push('\n');
+            response.push_str(&tail);
+
+            let mut sample = SyntheticSample {
+                id,
+                pillar: Pillar::Rag,
+                domain: Domain::Rag,
+                family: FamilyId::RagExtractiveQa,
+                difficulty_tier: tier,
+                style: TraceStyle::VerifyAndCite,
+                template_id: (doc.page_id % 100) as u16,
+                answer_style: eff_style,
+                approx_tokens: 0,
+                rule_tags: vec!["rag_extractive_qa", "grounded_qa", "wiki_year_qa"],
+                prompt,
+                response,
+                steps,
+                final_answer: yr_ans.clone(),
+                verifier_spec: VerifierSpec::AbstentionCheck {
+                    should_abstain: false,
+                    expected_answer: Some(yr_ans),
+                    aliases: Vec::new(),
+                    abstention_phrases: Vec::new(),
+                    passage,
+                    forbidden_leak_terms: Vec::new(),
+                },
+                verified: false,
+            };
+            sample.recompute_approx_tokens();
+            return Some(sample);
+        }
+    }
+
+    const ABS_PROBES: &[(&str, &[&str])] = &[
+        ("wingspan", &["wingspan", "span", "wing"]),
+        ("atomic number", &["atomic number", "proton", "protons"]),
+        ("orbital period", &["orbital period", "orbit", "orbits", "orbital"]),
+        ("headquarters location", &["headquarters", "headquartered", "based in"]),
+        ("exact population figure", &["population", "inhabitants", "residents"]),
+        ("capital city", &["capital", "seat of government"]),
+        ("elevation above sea level", &["elevation", "altitude", "above sea level"]),
+        ("official postal code", &["postal", "zip code", "postcode"]),
+    ];
+
+    for off in 0..probes {
+        let d_idx = if random_probe {
+            rng.gen_range_usize(pool_len)
+        } else {
+            (start + off) % pool_len
+        };
+        let doc = &docs[d_idx];
+        let title = pack.str_at(doc.title).trim();
+        if title.is_empty() || count_words_bytes(title.as_bytes()) > 10 {
+            continue;
+        }
+        let sents: Vec<&str> = pack
+            .doc_sents(doc)
+            .iter()
+            .map(|s| pack.str_at(s.text))
+            .collect();
+        if sents.is_empty() {
+            continue;
+        }
+        let passage = reconstruct_passage(&sents);
+        let pass_low = passage.to_ascii_lowercase();
+        let probe_start = rng.gen_range_usize(ABS_PROBES.len());
+        for p_off in 0..ABS_PROBES.len() {
+            let (attr_phrase, keywords) = ABS_PROBES[(probe_start + p_off) % ABS_PROBES.len()];
+            if keywords.iter().any(|kw| contains_word_bounded_ci(&pass_low, kw)) {
+                continue;
+            }
+            let title_poss = possessive(title);
+            let step0 = format!("Check: search passage for {title_poss} {attr_phrase}.");
+            let step1 = "Check: attribute absent from passage; abstain without guessing.".to_owned();
+            if count_words_bytes(step0.as_bytes()) > 26 {
+                continue;
+            }
+            let mut prompt = format!(
+                "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, what is {title_poss} {attr_phrase}? If not stated, reply \"Not stated in the provided text.\""
+            );
+            if mode == GenMode::Rlvr {
+                prompt.push_str("\nEnd with a final line: Final answer: <answer or Not stated in the provided text.>");
+            }
+            let steps = vec![step0, step1];
+            let ans = "Not stated in the provided text.";
+            let tail = match eff_style {
+                AnswerStyle::Natural => format!("Based on the passage, this is {ans}"),
+                _ => format!("Final answer: {ans}"),
+            };
+            let mut response = steps.join("\n");
+            response.push('\n');
+            response.push_str(&tail);
+
+            let mut sample = SyntheticSample {
+                id,
+                pillar: Pillar::Rag,
+                domain: Domain::Rag,
+                family: FamilyId::RagExtractiveQa,
+                difficulty_tier: tier,
+                style: TraceStyle::VerifyAndCite,
+                template_id: (doc.page_id % 100) as u16,
+                answer_style: eff_style,
+                approx_tokens: 0,
+                rule_tags: vec!["rag_extractive_qa", "abstention", "wiki_abstain"],
+                prompt,
+                response,
+                steps,
+                final_answer: ans.to_owned(),
+                verifier_spec: VerifierSpec::AbstentionCheck {
+                    should_abstain: true,
+                    expected_answer: None,
+                    aliases: Vec::new(),
+                    abstention_phrases: vec![
+                        "not stated in the provided text".to_owned(),
+                        "not mentioned".to_owned(),
+                        "not stated".to_owned(),
+                    ],
+                    passage,
+                    forbidden_leak_terms: Vec::new(),
+                },
+                verified: false,
+            };
+            sample.recompute_approx_tokens();
+            return Some(sample);
+        }
+    }
+
+    None
+}
+
 fn gen_rag_extractive_qa(
     id: u64,
     tier: DifficultyTier,
@@ -682,191 +984,208 @@ fn gen_rag_extractive_qa(
     rng: &mut SplitMix64,
 ) -> Option<SyntheticSample> {
     let docs = pack.wiki_docs();
-    if index.docs_with_entity.is_empty() {
+    if docs.is_empty() {
         return None;
     }
 
     let want_abstain = rng.gen_range_usize(4) == 0; // ~25% abstention
-    let pool_len = index.docs_with_entity.len();
-    let probes = pool_len.min(64);
-    let random_probe = pool_len > 64;
-    let start = rng.gen_range_usize(pool_len);
     let eff_style = if answer_style == AnswerStyle::StrictStructured {
         AnswerStyle::Labeled
     } else {
         answer_style
     };
 
-    for off in 0..probes {
-        let d_idx = if random_probe {
-            index.docs_with_entity[rng.gen_range_usize(pool_len)]
-        } else {
-            index.docs_with_entity[(start + off) % pool_len]
-        };
-        let doc = &docs[d_idx as usize];
-        let ent = &pack.entities()[doc.entity_idx as usize];
-        let sents: Vec<&str> = pack
-            .doc_sents(doc)
-            .iter()
-            .map(|s| pack.str_at(s.text))
-            .collect();
-        if sents.is_empty() {
-            continue;
-        }
-        let passage = reconstruct_passage(&sents);
-        let ent_name = pack.str_at(ent.label);
+    if !index.docs_with_entity.is_empty() {
+        let pool_len = index.docs_with_entity.len();
+        let probes = pool_len.min(64);
+        let random_probe = pool_len > 64;
+        let start = rng.gen_range_usize(pool_len);
 
-        let claims = pack.entity_claims(ent);
-        if claims.is_empty() {
-            continue;
-        }
-        let c_start = rng.gen_range_usize(claims.len());
-        for c_off in 0..claims.len() {
-            let c = &claims[(c_start + c_off) % claims.len()];
-            let Some((val_s, aliases)) = format_claim_value(pack, c) else {
-                continue;
-            };
-            let raw_pl = pack
-                .property_meta(c.prop_pid)
-                .map(|m| pack.str_at(m.label))
-                .unwrap_or("attribute");
-            let pl = natural_prop_phrase(c.prop_pid, raw_pl);
-            let qa_q = lowercase_first(&natural_qa_question(ent_name, c.prop_pid, raw_pl));
-
-            if want_abstain {
-                let (leaked, forbidden) = has_not_mentioned_leak(pack, &passage, c, &val_s, &aliases);
-                if leaked {
-                    continue;
-                }
-                let mut prompt = format!(
-                    "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q} If not stated, reply \"Not stated in the provided text.\""
-                );
-                if mode == GenMode::Rlvr {
-                    prompt.push_str("\nEnd with a final line: Final answer: <answer or Not stated in the provided text.>");
-                }
-                let steps = vec![
-                    format!("Check: search passage for {} {pl}.", possessive(ent_name)),
-                    "Check: attribute absent from passage; abstain without guessing.".to_owned(),
-                ];
-                let ans = "Not stated in the provided text.";
-                let tail = match eff_style {
-                    AnswerStyle::Natural => format!("Based on the passage, this is {ans}"),
-                    _ => format!("Final answer: {ans}"),
-                };
-                let mut response = steps.join("\n");
-                response.push('\n');
-                response.push_str(&tail);
-
-                let mut sample = SyntheticSample {
-                    id,
-                    pillar: Pillar::Rag,
-                    domain: Domain::Rag,
-                    family: FamilyId::RagExtractiveQa,
-                    difficulty_tier: tier,
-                    style: TraceStyle::VerifyAndCite,
-                    template_id: (doc.page_id % 100) as u16,
-                    answer_style: eff_style,
-                    approx_tokens: 0,
-                    rule_tags: vec!["rag_extractive_qa", "abstention"],
-                    prompt,
-                    response,
-                    steps,
-                    final_answer: ans.to_owned(),
-                    verifier_spec: VerifierSpec::AbstentionCheck {
-                        should_abstain: true,
-                        expected_answer: None,
-                        aliases: Vec::new(),
-                        abstention_phrases: vec![
-                            "not stated in the provided text".to_owned(),
-                            "not mentioned".to_owned(),
-                            "not stated".to_owned(),
-                        ],
-                        passage,
-                        forbidden_leak_terms: forbidden,
-                    },
-                    verified: false,
-                };
-                sample.recompute_approx_tokens();
-                return Some(sample);
+        for off in 0..probes {
+            let d_idx = if random_probe {
+                index.docs_with_entity[rng.gen_range_usize(pool_len)]
             } else {
-                // Answerable only if value (or year for DateIso) appears verbatim in passage
-                let verbatim = if c.val_kind == VAL_KIND_DATE_ISO {
-                    let (yr, _, _) = ClaimRec::unpack_date_iso(c.val_a);
-                    let y_str = if yr < 0 {
-                        format!("{} BCE", -yr)
-                    } else {
-                        yr.to_string()
+                index.docs_with_entity[(start + off) % pool_len]
+            };
+            let doc = &docs[d_idx as usize];
+            let ent = &pack.entities()[doc.entity_idx as usize];
+            let sents: Vec<&str> = pack
+                .doc_sents(doc)
+                .iter()
+                .map(|s| pack.str_at(s.text))
+                .collect();
+            if sents.is_empty() {
+                continue;
+            }
+            let passage = reconstruct_passage(&sents);
+            let ent_name = pack.str_at(ent.label);
+
+            let claims = pack.entity_claims(ent);
+            if claims.is_empty() {
+                continue;
+            }
+            let c_start = rng.gen_range_usize(claims.len());
+            for c_off in 0..claims.len() {
+                let c = &claims[(c_start + c_off) % claims.len()];
+                let Some((val_s, aliases)) = format_claim_value(pack, c) else {
+                    continue;
+                };
+                let raw_pl = pack
+                    .property_meta(c.prop_pid)
+                    .map(|m| pack.str_at(m.label))
+                    .unwrap_or("attribute");
+                let pl = natural_prop_phrase(c.prop_pid, raw_pl);
+                let qa_q = lowercase_first(&natural_qa_question(ent_name, c.prop_pid, raw_pl));
+
+                if want_abstain {
+                    let (leaked, forbidden) = has_not_mentioned_leak(pack, &passage, c, &val_s, &aliases);
+                    if leaked {
+                        continue;
+                    }
+                    let step0 = format!("Check: search passage for {} {pl}.", possessive(ent_name));
+                    if count_words_bytes(step0.as_bytes()) > 26 || has_any_forbidden_word(&step0, &forbidden) {
+                        continue;
+                    }
+                    let mut prompt = format!(
+                        "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q} If not stated, reply \"Not stated in the provided text.\""
+                    );
+                    if mode == GenMode::Rlvr {
+                        prompt.push_str("\nEnd with a final line: Final answer: <answer or Not stated in the provided text.>");
+                    }
+                    let steps = vec![
+                        step0,
+                        "Check: attribute absent from passage; abstain without guessing.".to_owned(),
+                    ];
+                    let ans = "Not stated in the provided text.";
+                    let tail = match eff_style {
+                        AnswerStyle::Natural => format!("Based on the passage, this is {ans}"),
+                        _ => format!("Final answer: {ans}"),
                     };
-                    if contains_word_bounded_ci(&passage.to_ascii_lowercase(), &y_str.to_ascii_lowercase()) {
-                        Some(y_str)
+                    let mut response = steps.join("\n");
+                    response.push('\n');
+                    response.push_str(&tail);
+
+                    let mut sample = SyntheticSample {
+                        id,
+                        pillar: Pillar::Rag,
+                        domain: Domain::Rag,
+                        family: FamilyId::RagExtractiveQa,
+                        difficulty_tier: tier,
+                        style: TraceStyle::VerifyAndCite,
+                        template_id: (doc.page_id % 100) as u16,
+                        answer_style: eff_style,
+                        approx_tokens: 0,
+                        rule_tags: vec!["rag_extractive_qa", "abstention"],
+                        prompt,
+                        response,
+                        steps,
+                        final_answer: ans.to_owned(),
+                        verifier_spec: VerifierSpec::AbstentionCheck {
+                            should_abstain: true,
+                            expected_answer: None,
+                            aliases: Vec::new(),
+                            abstention_phrases: vec![
+                                "not stated in the provided text".to_owned(),
+                                "not mentioned".to_owned(),
+                                "not stated".to_owned(),
+                            ],
+                            passage,
+                            forbidden_leak_terms: forbidden,
+                        },
+                        verified: false,
+                    };
+                    sample.recompute_approx_tokens();
+                    return Some(sample);
+                } else {
+                    let verbatim = if c.val_kind == VAL_KIND_DATE_ISO {
+                        let (yr, _, _) = ClaimRec::unpack_date_iso(c.val_a);
+                        let y_str = if yr < 0 {
+                            format!("{} BCE", -yr)
+                        } else {
+                            yr.to_string()
+                        };
+                        if contains_word_bounded_ci(&passage.to_ascii_lowercase(), &y_str.to_ascii_lowercase()) {
+                            Some(y_str)
+                        } else {
+                            None
+                        }
+                    } else if contains_word_bounded_ci(
+                        &passage.to_ascii_lowercase(),
+                        &val_s.to_ascii_lowercase(),
+                    ) {
+                        Some(val_s.clone())
                     } else {
                         None
-                    }
-                } else if contains_word_bounded_ci(
-                    &passage.to_ascii_lowercase(),
-                    &val_s.to_ascii_lowercase(),
-                ) {
-                    Some(val_s.clone())
-                } else {
-                    None
-                };
+                    };
 
-                let Some(ans) = verbatim else {
-                    continue;
-                };
-                let mut prompt = format!(
-                    "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"
-                );
-                if mode == GenMode::Rlvr {
-                    prompt.push_str("\nEnd with a final line: Final answer: <exact answer>");
+                    let Some(ans) = verbatim else {
+                        continue;
+                    };
+                    let ans_low = ans.to_ascii_lowercase();
+                    if ans_low.contains(" or ") || ans_low.contains(" / ") {
+                        continue;
+                    }
+                    let ent_poss = possessive(ent_name);
+                    let step0 = format!("Check: locate {ent_poss} {pl} directly in the passage.");
+                    let step1 = format!("Span: exact match found ({ans}).");
+                    if count_words_bytes(step0.as_bytes()) > 26 || count_words_bytes(step1.as_bytes()) > 26 {
+                        continue;
+                    }
+                    let safe_style = if eff_style == AnswerStyle::Natural && ans_low.contains(" is ") {
+                        AnswerStyle::Labeled
+                    } else {
+                        eff_style
+                    };
+                    let mut prompt = format!(
+                        "Passage:\n{passage}\n\nQuestion: Based strictly on the passage, {qa_q}"
+                    );
+                    if mode == GenMode::Rlvr {
+                        prompt.push_str("\nEnd with a final line: Final answer: <exact answer>");
+                    }
+                    let steps = vec![step0, step1];
+                    let tail = match safe_style {
+                        AnswerStyle::Natural => {
+                            format!("Based on the passage, {ent_poss} {pl} is {ans}{}", end_dot(&ans))
+                        }
+                        _ => format!("Final answer: {ans}"),
+                    };
+                    let mut response = steps.join("\n");
+                    response.push('\n');
+                    response.push_str(&tail);
+
+                    let mut sample = SyntheticSample {
+                        id,
+                        pillar: Pillar::Rag,
+                        domain: Domain::Rag,
+                        family: FamilyId::RagExtractiveQa,
+                        difficulty_tier: tier,
+                        style: TraceStyle::VerifyAndCite,
+                        template_id: (doc.page_id % 100) as u16,
+                        answer_style: safe_style,
+                        approx_tokens: 0,
+                        rule_tags: vec!["rag_extractive_qa", "grounded_qa"],
+                        prompt,
+                        response,
+                        steps,
+                        final_answer: ans.clone(),
+                        verifier_spec: VerifierSpec::AbstentionCheck {
+                            should_abstain: false,
+                            expected_answer: Some(ans),
+                            aliases,
+                            abstention_phrases: Vec::new(),
+                            passage,
+                            forbidden_leak_terms: Vec::new(),
+                        },
+                        verified: false,
+                    };
+                    sample.recompute_approx_tokens();
+                    return Some(sample);
                 }
-                let ent_poss = possessive(ent_name);
-                let steps = vec![
-                    format!("Check: locate {ent_poss} {pl} directly in the passage."),
-                    format!("Span: exact match found ({ans})."),
-                ];
-                let tail = match eff_style {
-                    AnswerStyle::Natural => {
-                        format!("Based on the passage, {ent_poss} {pl} is {ans}{}", end_dot(&ans))
-                    }
-                    _ => format!("Final answer: {ans}"),
-                };
-                let mut response = steps.join("\n");
-                response.push('\n');
-                response.push_str(&tail);
-
-                let mut sample = SyntheticSample {
-                    id,
-                    pillar: Pillar::Rag,
-                    domain: Domain::Rag,
-                    family: FamilyId::RagExtractiveQa,
-                    difficulty_tier: tier,
-                    style: TraceStyle::VerifyAndCite,
-                    template_id: (doc.page_id % 100) as u16,
-                    answer_style: eff_style,
-                    approx_tokens: 0,
-                    rule_tags: vec!["rag_extractive_qa", "grounded_qa"],
-                    prompt,
-                    response,
-                    steps,
-                    final_answer: ans.clone(),
-                    verifier_spec: VerifierSpec::AbstentionCheck {
-                        should_abstain: false,
-                        expected_answer: Some(ans),
-                        aliases,
-                        abstention_phrases: Vec::new(),
-                        passage,
-                        forbidden_leak_terms: Vec::new(),
-                    },
-                    verified: false,
-                };
-                sample.recompute_approx_tokens();
-                return Some(sample);
             }
         }
     }
 
-    None
+    gen_rag_extractive_qa_from_wiki_docs(id, tier, mode, eff_style, want_abstain, pack, rng)
 }
 
 fn gen_rag_two_doc_conflict(
