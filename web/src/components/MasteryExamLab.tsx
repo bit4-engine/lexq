@@ -632,7 +632,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
                     className="rounded-md border border-[var(--amber)]/60 bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--amber)] hover:bg-[var(--amber)]/10 cursor-pointer"
                   >
                     {round < (rewardInfo?.max_remediation_rounds ?? 2)
-                      ? 'Fail Drill #1 → Round 2 Etüt'
+                      ? 'Fail Drill #1 → Round 2 Remediation'
                       : 'Fail Drill #1 → Max Rounds Cap'}
                   </button>
                 </div>

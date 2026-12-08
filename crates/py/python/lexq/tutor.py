@@ -57,7 +57,7 @@ class TurnOutcome:
 
 class MasteryExamSession:
     """
-    Stateful "Remediation + Mastery Exam (Etut Sinavi)" episode controller for Bit4 RLVR.
+    Stateful "Remediation + Mastery Exam" episode controller for Bit4 RLVR.
     States:
       INITIAL -> PASSED_CLEAN | NEEDS_TUTOR
       NEEDS_TUTOR -> FAILED_TUTOR_RETRY | MASTERY_DRILL

@@ -17,7 +17,7 @@ const crates = [
   { name: 'lexq-verify', path: 'crates/verify', unsafeMode: 'forbid', role: 'Anti-reward-hacking VerifierSpec engine (11 specs), 3-axis PRM, and zero-answer-token-leak Diagnostic Tutor (<=30w) + TutorRewardConfig' },
   { name: 'lexq-gen', path: 'crates/gen', unsafeMode: 'forbid', role: 'O(1) PackGenIndex + 18-family RLVR/Pretrain generators, Rayon sharded streaming, hard-example miner, and deduped Mastery Drill generator' },
   { name: 'lexq-wasm', path: 'crates/wasm', unsafeMode: 'allow (FFI)', role: `wasm-bindgen browser sandbox with embedded demo KnowledgePack (${wasmGzKib} KiB gzipped)` },
-  { name: 'lexq-py', path: 'crates/py', unsafeMode: 'allow (FFI)', role: 'C-ABI + Python ctypes wrapper & stateful MasteryExamSession ("Etüt Sınavı") + Context Distillation loop' },
+  { name: 'lexq-py', path: 'crates/py', unsafeMode: 'allow (FFI)', role: 'C-ABI + Python ctypes wrapper & stateful MasteryExamSession (Remediation + Mastery Exam) + Context Distillation loop' },
   { name: 'lexq-cli', path: 'crates/cli', unsafeMode: 'forbid', role: 'Unified CLI for ingest, gen, verify, prm, bench, filter, audit, pack-info, and coach subcommands' },
 ];
 
@@ -71,7 +71,7 @@ const pillarCards = [
 ];
 
 const bibtex = `@software{bit4_lexq_2026,
-  title   = {lexq: Zero-LLM Synthetic Data Factory, Microsecond RLVR/PRM Verification, and Etut Sinavi Diagnostic Tutor},
+  title   = {lexq: Zero-LLM Synthetic Data Factory, Microsecond RLVR/PRM Verification, and Mastery Exam Diagnostic Tutor},
   author  = {{Bit4 Engine Contributors}},
   year    = {2026},
   version = {0.1.0},
@@ -79,7 +79,7 @@ const bibtex = `@software{bit4_lexq_2026,
 }`;
 ---
 
-<Layout title="lexq — Zero-LLM Synthetic Data Factory, RLVR Verifier & Etüt Tutor WASM">
+<Layout title="lexq — Zero-LLM Synthetic Data Factory, RLVR Verifier & Mastery Tutor WASM">
   <!-- Top Academic Masthead -->
   <header class="sticky top-0 z-30 border-b border-[var(--border-hair)] bg-[var(--paper)]/90 backdrop-blur-md">
     <div class="mx-auto flex max-w-6xl items-center justify-between px-4 sm:px-6 py-3">
@@ -138,11 +138,11 @@ const bibtex = `@software{bit4_lexq_2026,
         </div>
 
         <h1 class="font-serif-display text-3xl sm:text-5xl font-medium tracking-tight leading-[1.12] text-[var(--ink)]">
-          <span class="italic">lexq</span>: Zero-LLM Synthetic Data Factory, RLVR/PRM Verification, and <span class="italic">Etüt</span> Diagnostic Tutoring
+          <span class="italic">lexq</span>: Zero-LLM Synthetic Data Factory, RLVR/PRM Verification, and <span class="italic">Mastery Exam</span> Tutoring
         </h1>
 
         <p class="text-base sm:text-lg leading-relaxed text-[var(--ink-muted)] max-w-3xl">
-          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> models, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, snapshot-verified reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>—replacing unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT with bounded &le;28w verifiable checkpoints, and training models via an <strong class="font-medium text-[var(--ink)]">Etüt Sınavı</strong> loop compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
+          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> models, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, snapshot-verified reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>—replacing unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT with bounded &le;28w verifiable checkpoints, and training models via a <strong class="font-medium text-[var(--ink)]">Remediation &amp; Mastery Exam</strong> loop compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
         </p>
 
         <div class="flex flex-wrap items-center gap-3 pt-1">
@@ -150,7 +150,7 @@ const bibtex = `@software{bit4_lexq_2026,
             href={`${base}/studio`}
             class="inline-flex items-center gap-2 rounded-lg bg-[var(--cobalt)] px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:opacity-90 transition-opacity"
           >
-            Open lexq Studio (Etüt Exam · Corpus · Audit) &rarr;
+            Open lexq Studio (Mastery Exam · Corpus · Audit) &rarr;
           </a>
           <a
             href="#workbench"
@@ -215,7 +215,7 @@ const bibtex = `@software{bit4_lexq_2026,
           Abstract
         </div>
         <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--ink)]">
-          Training compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires snapshot-verified English reasoning across logic, linguistics, factual arithmetic, and grounded retrieval—banning unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT bloat and <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> wrappers in favor of bounded &le;28w verifiable single-delta checkpoints (<code class="font-mono-code text-xs">Step 1:</code>, <code class="font-mono-code text-xs">Assign:</code>). <code class="font-mono-code text-xs">lexq</code> compiles five structured sources (Wikidata, Wikipedia Leads, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack (with Latin-1 + Latin Extended-A names and SI symbols <code class="font-mono-code text-xs">µ Ω ° ± ² ³</code>) and generates tasks backwards in <code class="font-mono-code text-xs">O(1)</code> time. In the budgeted <em>Diagnostic Tutor + Mastery Exam ("Etüt Sınavı")</em> loop, Turn-1 failure (−0.25) triggers a &le;30w zero-answer-token-leak structural hint, Turn-2 fix scores +0.75 (Round 2: +0.50 with no second −0.25, hard-capped at <code class="font-mono-code text-xs">max_remediation_rounds=2</code>), and <em>K=6 tutor-free drills</em> score <code class="font-mono-code text-xs">+0.05</code> pass / symmetric <code class="font-mono-code text-xs">−2×pass</code> fail (+0.80 at K=6, &le;+0.85 cap) as <strong>multi-turn RL / curriculum telemetry</strong>. Offline NLL distillation (<code class="font-mono-code text-xs">distill_records</code>) prevents tutor dependency structurally by <strong>stripping Turn-1 fails/hints</strong> and gating buffer admission on <code class="font-mono-code text-xs">PASSED_MASTERY</code>.
+          Training compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires snapshot-verified English reasoning across logic, linguistics, factual arithmetic, and grounded retrieval—banning unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT bloat and <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> wrappers in favor of bounded &le;28w verifiable single-delta checkpoints (<code class="font-mono-code text-xs">Step 1:</code>, <code class="font-mono-code text-xs">Assign:</code>). <code class="font-mono-code text-xs">lexq</code> compiles five structured sources (Wikidata, Wikipedia Leads, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack (with Latin-1 + Latin Extended-A names and SI symbols <code class="font-mono-code text-xs">µ Ω ° ± ² ³</code>) and generates tasks backwards in <code class="font-mono-code text-xs">O(1)</code> time. In the budgeted <em>Diagnostic Tutor + Mastery Exam</em> loop, Turn-1 failure (−0.25) triggers a &le;30w zero-answer-token-leak structural hint, Turn-2 fix scores +0.75 (Round 2: +0.50 with no second −0.25, hard-capped at <code class="font-mono-code text-xs">max_remediation_rounds=2</code>), and <em>K=6 tutor-free drills</em> score <code class="font-mono-code text-xs">+0.05</code> pass / symmetric <code class="font-mono-code text-xs">−2×pass</code> fail (+0.80 at K=6, &le;+0.85 cap) as <strong>multi-turn RL / curriculum telemetry</strong>. Offline NLL distillation (<code class="font-mono-code text-xs">distill_records</code>) prevents tutor dependency structurally by <strong>stripping Turn-1 fails/hints</strong> and gating buffer admission on <code class="font-mono-code text-xs">PASSED_MASTERY</code>.
         </p>
       </div>
     </section>
@@ -287,14 +287,14 @@ const bibtex = `@software{bit4_lexq_2026,
       <Workbench client:load wasmGzKib={wasmGzKib} />
     </section>
 
-    <!-- Architecture & Etut Sinavi Flow -->
+    <!-- Architecture & Mastery Exam Flow -->
     <section id="architecture" class="space-y-8">
       <div>
         <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
           System Design
         </span>
         <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
-          7-Crate Architecture &amp; Etüt Sınavı Curriculum Loop
+          7-Crate Architecture &amp; Mastery Exam Curriculum Loop
         </h2>
       </div>
 
@@ -324,13 +324,13 @@ const bibtex = `@software{bit4_lexq_2026,
           </svg>
         </div>
 
-        <!-- SVG 2: Etut Sinavi State Machine -->
+        <!-- SVG 2: Mastery Exam State Machine -->
         <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-3">
           <div class="flex items-center justify-between">
-            <h3 class="text-sm font-semibold text-[var(--ink)]">Etüt Sınavı (Mastery Exam) Reward Flow</h3>
+            <h3 class="text-sm font-semibold text-[var(--ink)]">Mastery Exam Reward Flow</h3>
             <span class="text-xs font-mono-code text-[var(--ink-muted)]">+1.00 &gt; +0.80 (cap &le;+0.85)</span>
           </div>
-          <svg viewBox="0 0 560 320" class="w-full h-auto" role="img" aria-label="Etut Sinavi remediation and mastery drill loop diagram">
+          <svg viewBox="0 0 560 320" class="w-full h-auto" role="img" aria-label="Mastery Exam remediation and drill loop diagram">
             <rect x="20" y="20" width="150" height="44" rx="6" fill="var(--surface-muted)" stroke="var(--border-hair)" />
             <text x="95" y="40" text-anchor="middle" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">Turn 1: Baseline</text>
             <text x="95" y="55" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink-muted)">No tutor hint</text>
@@ -438,7 +438,7 @@ const bibtex = `@software{bit4_lexq_2026,
 
         <article class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-5 space-y-2.5">
           <h3 class="font-serif-display text-lg font-medium text-[var(--ink)]">
-            Etüt Sınavı: Two Distinct Loops
+            Mastery Exam: Two Distinct Loops
           </h3>
           <p class="text-sm leading-relaxed text-[var(--ink-muted)]">
             <strong>(1) Multi-turn trajectory RL / curriculum telemetry:</strong> clean 1st-try <code class="font-mono-code text-xs">+1.00</code> beats tutor paths (<code class="font-mono-code text-xs">pass = min(0.05, 0.35/K)</code>, symmetric fail <code class="font-mono-code text-xs">−2×pass</code>; K=6 &rarr; +0.80, cap +0.85; Round 2 yields +0.50 fix with no 2nd −0.25 penalty, stopping at <code class="font-mono-code text-xs">max_rounds=2</code>). <strong>(2) Offline NLL distillation:</strong> <code class="font-mono-code text-xs">distill_records</code> enforce independence by stripping hints &amp; Turn-1 fails and admitting only <code class="font-mono-code text-xs">PASSED_MASTERY</code> traces.
@@ -473,7 +473,7 @@ const bibtex = `@software{bit4_lexq_2026,
             2 · Multi-Turn Trajectory vs. Offline Distillation &amp; Budget
           </div>
           <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
-            Because distilled Turn-2 outputs sample from <code class="font-mono-code text-xs">P(y | prompt, fail, hint)</code>, <code class="font-mono-code text-xs">distill_records</code> feed offline SFT/RFT via plain NLL—where tutor independence comes structurally from dropping the hint and passing unseen <code class="font-mono-code text-xs">K=6</code> drills (<code class="font-mono-code text-xs">episode_reward</code> is only for multi-turn trajectory optimization or buffer admission gating, not plain NLL weights). Gate early small-model runs with <code class="font-mono-code text-xs">curriculum="easy"</code> (<code class="font-mono-code text-xs">tiers=[1,2]</code>) and budget Etüt sampling to prevent rollout spikes.
+            Because distilled Turn-2 outputs sample from <code class="font-mono-code text-xs">P(y | prompt, fail, hint)</code>, <code class="font-mono-code text-xs">distill_records</code> feed offline SFT/RFT via plain NLL—where tutor independence comes structurally from dropping the hint and passing unseen <code class="font-mono-code text-xs">K=6</code> drills (<code class="font-mono-code text-xs">episode_reward</code> is only for multi-turn trajectory optimization or buffer admission gating, not plain NLL weights). Gate early small-model runs with <code class="font-mono-code text-xs">curriculum="easy"</code> (<code class="font-mono-code text-xs">tiers=[1,2]</code>) and budget remediation sampling to prevent rollout spikes.
           </p>
         </div>
 
@@ -570,7 +570,7 @@ const bibtex = `@software{bit4_lexq_2026,
                 <strong class="text-[var(--amber)]">Observed Cold-Start Gate:</strong> Direct Tier 3–5 P1 Logic plateaued at <strong class="font-mono-code text-[var(--ink)]">10.0%</strong> without curriculum gating, prompting <code class="font-mono-code">curriculum="easy"</code> (<code class="font-mono-code">tiers=[1,2]</code>), 100% gold-verifier parity, and 30w rule hints.
               </li>
               <li>
-                <strong class="text-[var(--cobalt)]">Planned / In Progress:</strong> Controlled OOD ablation comparing plain RLVR vs. RLVR + budgeted Etüt (offline SFT/RFT distillation) across held-out CSP and NLI benchmarks.
+                <strong class="text-[var(--cobalt)]">Planned / In Progress:</strong> Controlled OOD ablation comparing plain RLVR vs. RLVR + budgeted Mastery Exam (offline SFT/RFT distillation) across held-out CSP and NLI benchmarks.
               </li>
             </ul>
           </div>
@@ -603,7 +603,7 @@ const bibtex = `@software{bit4_lexq_2026,
             href={`${base}/studio`}
             class="text-[var(--cobalt)] hover:underline"
           >
-            Interactive Etüt Studio
+            Interactive Mastery Studio
           </a>
           <a
             href="https://github.com/bit4-engine/lexq"

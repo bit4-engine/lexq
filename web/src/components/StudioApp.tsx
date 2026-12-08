@@ -62,7 +62,7 @@ export const StudioApp: React.FC = () => {
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
               }`}
             >
-              <GraduationCap className="w-3.5 h-3.5" /> Etüt Exam Simulator
+              <GraduationCap className="w-3.5 h-3.5" /> Mastery Exam Simulator
             </button>
             <button
               type="button"

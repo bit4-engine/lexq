@@ -32,7 +32,7 @@ const hint = JSON.parse(
 console.log(hint.hint.answer_leaked, hint.hint.coach_prompt);`,
   },
   python: {
-    label: 'Python RLVR & Etüt Tutor',
+    label: 'Python RLVR & Mastery Tutor',
     lang: 'python',
     code: `import lexq
 from lexq.tutor import MasteryExamSession

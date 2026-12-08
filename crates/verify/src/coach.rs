@@ -52,7 +52,7 @@ impl CoachHint {
     }
 }
 
-/// Shared RLVR "Remediation + Mastery Exam (Etut Sinavi)" reward contract.
+/// Shared RLVR "Remediation + Mastery Exam" reward contract.
 /// Guarantee: clean first-try solve (`+1.00`) strictly dominates any tutor-assisted episode (`<= +0.85`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TutorRewardConfig {
