@@ -19,6 +19,6 @@ pub use text::{
 };
 pub use types::{
     AnswerStyle, Compression, CurriculumProfile, DateError, DifficultyTier, Domain, FamilyId,
-    GenMode, OutputFormat, PackError, Pillar, TraceStyle, UnitError,
+    GenMode, OutputFormat, PackError, PackSplit, Pillar, TraceStyle, UnitError,
 };
 pub use units::{DimVec, RationalQty};

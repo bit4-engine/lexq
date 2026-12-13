@@ -80,11 +80,16 @@ impl SyntheticSample {
 pub fn format_sample(sample: &SyntheticSample, format: OutputFormat) -> String {
     match format {
         OutputFormat::Textbook => {
-            let (q_hdr, a_hdr) = match sample.id % 4 {
+            if sample.rule_tags.contains(&"pretrain_prose") && sample.steps.is_empty() {
+                return sample.response.clone();
+            }
+            let (q_hdr, a_hdr) = match sample.id % 6 {
                 0 => ("Problem:", "Solution:"),
                 1 => ("Example.", "Derivation:"),
                 2 => ("Exercise:", "Steps:"),
-                _ => ("Task:", "Work:"),
+                3 => ("Worked Example:", "Reasoning:"),
+                4 => ("Study Problem:", "Proof:"),
+                _ => ("Practice Task:", "Work:"),
             };
             format!("{q_hdr}\n{}\n\n{a_hdr}\n{}", sample.prompt, sample.response)
         }

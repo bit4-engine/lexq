@@ -16,10 +16,7 @@ use crate::p3::generate_p3_sample;
 use crate::p4::generate_p4_sample;
 use crate::sample::SyntheticSample;
 #[cfg(feature = "native")]
-use crate::stream::{
-    GenerateConfig, P2_FAMILIES, P3_FAMILIES, P4_FAMILIES, default_weights_for_domain,
-    generate_batch_with_pack,
-};
+use crate::stream::{GenerateConfig, P2_FAMILIES, P3_FAMILIES, P4_FAMILIES, default_weights_for_domain};
 
 #[cfg(feature = "native")]
 #[derive(Debug, Clone)]
@@ -45,6 +42,16 @@ pub fn mine_hard_examples(cfg: &MineConfig) -> Result<Vec<SyntheticSample>, Pack
 pub fn mine_hard_examples_with_pack(
     cfg: &MineConfig,
     pack: Option<&KnowledgePack>,
+) -> Result<Vec<SyntheticSample>, PackError> {
+    let built = pack.map(crate::index::PackGenIndex::build);
+    mine_hard_examples_with_pack_and_index(cfg, pack, built.as_ref())
+}
+
+#[cfg(feature = "native")]
+pub fn mine_hard_examples_with_pack_and_index(
+    cfg: &MineConfig,
+    pack: Option<&KnowledgePack>,
+    pack_index: Option<&crate::index::PackGenIndex>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
     let has_pack = pack.is_some();
     let has_m3 = pack.is_some_and(pack_has_m3);
@@ -140,7 +147,7 @@ pub fn mine_hard_examples_with_pack(
         ..GenerateConfig::default()
     };
 
-    generate_batch_with_pack(&gcfg, cfg.count, pack)
+    crate::stream::generate_batch_with_pack_and_index(&gcfg, cfg.count, pack, pack_index)
 }
 
 #[derive(Debug, Clone)]

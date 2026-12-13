@@ -8,16 +8,16 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
-    PackError, Pillar, SplitMix64,
+    PackError, PackSplit, Pillar, SplitMix64, has_forbidden_tag, is_valid_en_text,
 };
 use lexq_verify::{VerifyScratch, verify_with_steps};
 
 use crate::index::PackGenIndex;
 pub use crate::index::pack_has_m3;
-use crate::p1::generate_p1_sample;
+use crate::p1::generate_p1_sample_for_split;
 use crate::p2::generate_p2_sample;
 use crate::p3::generate_p3_sample;
-use crate::p4::generate_p4_sample;
+use crate::p4::generate_p4_sample_for_split;
 use crate::quota::{
     QuotaTracker, RejectOutcome, StreamManifest, answer_style_counts_init, pillar_counts_init,
     telemetry_init, tier_counts_init, trace_style_counts_init,
@@ -81,6 +81,8 @@ pub struct GenerateConfig {
     pub target_tokens: u64,
     pub shard_tokens: u64,
     pub pack_path: Option<PathBuf>,
+    pub split: PackSplit,
+    pub emit_verify_manifest: bool,
     pub family_weights: [u32; FamilyId::COUNT],
 }
 
@@ -100,6 +102,8 @@ impl Default for GenerateConfig {
             target_tokens: 50_000_000,
             shard_tokens: 50_000_000,
             pack_path: None,
+            split: PackSplit::All,
+            emit_verify_manifest: false,
             family_weights: [0u32; FamilyId::COUNT],
         }
     }
@@ -247,9 +251,64 @@ fn resolve_active_families_and_weights(
         return Ok((active, weights));
     }
 
-    let active = active_families_for_domain(cfg.domain, pack)?.to_vec();
+    let mut active = active_families_for_domain(cfg.domain, pack)?.to_vec();
     let weights = if cfg.family_weights.iter().all(|&w| w == 0) {
-        default_weights_for_domain(cfg.domain, pack)
+        if let Some(ratios) = cfg.curriculum.stratum_ratios() {
+            const ST0: &[FamilyId] = &[
+                FamilyId::LexSenseContrast,
+                FamilyId::SyntaxIsomorphism,
+                FamilyId::WorldQuantCompare,
+            ];
+            const ST1: &[FamilyId] = &[
+                FamilyId::WorldCleanSummary,
+                FamilyId::WorldTemporalMath,
+            ];
+            const ST2: &[FamilyId] = &[
+                FamilyId::DrtTransitiveOrder,
+                FamilyId::DrtEntityState,
+                FamilyId::DrtScheduleGrid,
+                FamilyId::ConstraintNumberedList,
+                FamilyId::ConstraintStrictJson,
+                FamilyId::ConstraintMultiRule,
+            ];
+            const ST3: &[FamilyId] = &[
+                FamilyId::NatlogMonotonicity,
+                FamilyId::CommonsenseConflict,
+                FamilyId::WorldTwoHopGraph,
+                FamilyId::WorldQuantCompare,
+            ];
+            const ST4: &[FamilyId] = &[
+                FamilyId::DrtUnsolvableTrap,
+                FamilyId::RagClaimVerify,
+                FamilyId::RagExtractiveQa,
+                FamilyId::RagTwoDocConflict,
+            ];
+            let strata = [ST0, ST1, ST2, ST3, ST4];
+            let mut w = [0u32; FamilyId::COUNT];
+            for (s_idx, s_fams) in strata.iter().enumerate() {
+                let share = ratios[s_idx];
+                if share == 0 {
+                    continue;
+                }
+                let n_active = s_fams.iter().filter(|f| active.contains(f)).count() as u32;
+                if let Some(q) = (share * 100).checked_div(n_active) {
+                    let per_fam = q.max(1);
+                    for &f in *s_fams {
+                        if active.contains(&f) {
+                            w[f.index()] += per_fam;
+                        }
+                    }
+                }
+            }
+            if active.iter().any(|f| w[f.index()] > 0) {
+                active.retain(|f| w[f.index()] > 0);
+                w
+            } else {
+                default_weights_for_domain(cfg.domain, pack)
+            }
+        } else {
+            default_weights_for_domain(cfg.domain, pack)
+        }
     } else {
         cfg.family_weights
     };
@@ -301,6 +360,7 @@ fn generate_verified_slot(
     curriculum: CurriculumProfile,
     tier_mask: u8,
     mode: GenMode,
+    split: PackSplit,
     pack: Option<&KnowledgePack>,
     pack_index: Option<&PackGenIndex>,
     scratch: &mut VerifyScratch,
@@ -316,11 +376,12 @@ fn generate_verified_slot(
         };
         let tier = curriculum.sample_tier_masked(rng.next_u64(), tier_mask);
         let maybe_sample = match family.pillar() {
-            Pillar::Logic => Some(generate_p1_sample(
+            Pillar::Logic => Some(generate_p1_sample_for_split(
                 slot_id,
                 family,
                 tier,
                 mode,
+                split,
                 pack,
                 pack_index,
                 &mut rng,
@@ -332,7 +393,7 @@ fn generate_verified_slot(
                 generate_p3_sample(slot_id, family, tier, mode, p, idx, &mut rng)
             }),
             Pillar::Rag => pack.zip(pack_index).and_then(|(p, idx)| {
-                generate_p4_sample(slot_id, family, tier, mode, p, idx, &mut rng)
+                generate_p4_sample_for_split(slot_id, family, tier, mode, split, p, idx, &mut rng)
             }),
         };
 
@@ -381,13 +442,22 @@ pub fn generate_batch_with_pack(
     count: usize,
     pack: Option<&KnowledgePack>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
+    let pack_index = pack.map(|p| PackGenIndex::build_with_split(p, cfg.split));
+    generate_batch_with_pack_and_index(cfg, count, pack, pack_index.as_ref())
+}
+
+pub fn generate_batch_with_pack_and_index(
+    cfg: &GenerateConfig,
+    count: usize,
+    pack: Option<&KnowledgePack>,
+    pack_index: Option<&PackGenIndex>,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let (active, weights) = resolve_active_families_and_weights(cfg, pack)?;
 
     let mut out = Vec::with_capacity(count);
     if count == 0 {
         return Ok(out);
     }
-    let pack_index = pack.map(PackGenIndex::build);
 
     let items: Vec<ChunkItem> = (0..count as u64)
         .into_par_iter()
@@ -402,8 +472,9 @@ pub fn generate_batch_with_pack(
                 cfg.curriculum,
                 cfg.tier_mask,
                 cfg.mode,
+                cfg.split,
                 pack,
-                pack_index.as_ref(),
+                pack_index,
                 scratch,
             )
         })
@@ -473,8 +544,22 @@ pub fn generate_stream_with_pack(
     cfg: &GenerateConfig,
     pack: Option<&KnowledgePack>,
 ) -> Result<StreamManifest, PackError> {
+    let built = pack.map(|p| PackGenIndex::build_with_split(p, cfg.split));
+    generate_stream_with_pack_and_index(cfg, pack, built.as_ref())
+}
+
+pub fn generate_stream_with_pack_and_index(
+    cfg: &GenerateConfig,
+    pack: Option<&KnowledgePack>,
+    pack_index: Option<&PackGenIndex>,
+) -> Result<StreamManifest, PackError> {
     let (active, weights) = resolve_active_families_and_weights(cfg, pack)?;
-    let pack_index = pack.map(PackGenIndex::build);
+    let owned_index = if pack_index.is_none() {
+        pack.map(|p| PackGenIndex::build_with_split(p, cfg.split))
+    } else {
+        None
+    };
+    let effective_index = pack_index.or(owned_index.as_ref());
 
     fs::create_dir_all(&cfg.out_dir)?;
 
@@ -488,6 +573,7 @@ pub fn generate_stream_with_pack(
     let mut current_shard_id: u32 = cfg.shard_id;
     let mut slot_cursor: u64 = 0;
     let mut shards: Vec<String> = Vec::new();
+    let mut verify_shards: Vec<String> = Vec::new();
 
     let mut by_pillar = pillar_counts_init();
     let mut by_family: BTreeMap<String, u64> = BTreeMap::new();
@@ -502,15 +588,34 @@ pub fn generate_stream_with_pack(
         ""
     };
     let is_jsonl = cfg.format == OutputFormat::Jsonl;
+    let want_verify = !is_jsonl && (cfg.emit_verify_manifest || cfg.mode == GenMode::Pretrain);
 
-    let open_shard = |sid: u32| -> Result<(String, ShardSink), PackError> {
+    struct OpenShardPair {
+        fname: String,
+        sink: ShardSink,
+        verify: Option<(String, ShardSink)>,
+    }
+
+    let open_shard = |sid: u32| -> Result<OpenShardPair, PackError> {
         let fname = format!("shard_{sid:05}.{ext}{zext}");
         let p = cfg.out_dir.join(&fname);
         let sink = ShardSink::open(&p, cfg.compress)?;
-        Ok((fname, sink))
+        let verify = if want_verify {
+            let vfname = format!("shard_{sid:05}.verify.jsonl{zext}");
+            let vp = cfg.out_dir.join(&vfname);
+            let vsink = ShardSink::open(&vp, cfg.compress)?;
+            Some((vfname, vsink))
+        } else {
+            None
+        };
+        Ok(OpenShardPair { fname, sink, verify })
     };
 
-    let (mut cur_fname, mut cur_sink) = open_shard(current_shard_id)?;
+    let OpenShardPair {
+        fname: mut cur_fname,
+        sink: mut cur_sink,
+        verify: mut cur_verify,
+    } = open_shard(current_shard_id)?;
     let mut stopped_early = false;
     let mut stop_reason: Option<String> = None;
 
@@ -538,8 +643,9 @@ pub fn generate_stream_with_pack(
                     cfg.curriculum,
                     cfg.tier_mask,
                     cfg.mode,
+                    cfg.split,
                     pack,
-                    pack_index.as_ref(),
+                    effective_index,
                     scratch,
                 )
             })
@@ -556,7 +662,16 @@ pub fn generate_stream_with_pack(
                 && quota.try_accept(&sample) == RejectOutcome::Accepted {
                     sample.id = total_samples;
                     let rendered = format_sample(&sample, cfg.format);
+                    if !is_jsonl
+                        && (has_forbidden_tag(rendered.as_bytes())
+                            || !is_valid_en_text(rendered.as_bytes()))
+                    {
+                        continue;
+                    }
                     cur_sink.write_record(&rendered, is_jsonl)?;
+                    if let Some((_, ref mut vsink)) = cur_verify {
+                        vsink.write_record(&sample.to_jsonl_line(), true)?;
+                    }
 
                     telemetry_init(
                         &mut by_pillar,
@@ -577,11 +692,16 @@ pub fn generate_stream_with_pack(
                     if cfg.shard_tokens > 0 && shard_tokens_acc >= cfg.shard_tokens {
                         cur_sink.finish()?;
                         shards.push(cur_fname);
+                        if let Some((vfname, vsink)) = cur_verify.take() {
+                            vsink.finish()?;
+                            verify_shards.push(vfname);
+                        }
                         current_shard_id += 1;
                         shard_tokens_acc = 0;
                         let next = open_shard(current_shard_id)?;
-                        cur_fname = next.0;
-                        cur_sink = next.1;
+                        cur_fname = next.fname;
+                        cur_sink = next.sink;
+                        cur_verify = next.verify;
                     }
                 }
 
@@ -600,6 +720,12 @@ pub fn generate_stream_with_pack(
     cur_sink.finish()?;
     if shard_tokens_acc > 0 || shards.is_empty() {
         shards.push(cur_fname);
+        if let Some((vfname, vsink)) = cur_verify.take() {
+            vsink.finish()?;
+            verify_shards.push(vfname);
+        }
+    } else if let Some((_vfname, vsink)) = cur_verify.take() {
+        vsink.finish()?;
     }
 
     let elapsed = start.elapsed().as_secs_f64().max(1e-6);
@@ -646,6 +772,7 @@ pub fn generate_stream_with_pack(
         pack_version,
         pack_payload_xxh3_64,
         shards,
+        verify_shards,
         by_pillar,
         by_family,
         by_tier,

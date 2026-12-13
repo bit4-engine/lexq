@@ -37,9 +37,10 @@ pub fn extract_rlvr_answer(
                 }
             }
 
-    // Priority 1b: Reject conflicting multiple "Final answer:" / "Final verdict:" anchor lines.
-    let mut seen_final_norm: Option<String> = None;
-    for line in trimmed.lines() {
+    // Priority 1b: Reject conflicting multiple "Final answer:" / "Final verdict:" anchor lines,
+    // or a later contradictory weak anchor ("Answer:", "Result:", "Verdict:") overwriting a strong anchor.
+    let mut seen_final_norm: Option<(usize, String)> = None;
+    for (line_idx, line) in trimmed.lines().enumerate() {
         let l = line.trim();
         let lower = l.to_ascii_lowercase();
         for strong_anchor in ["final answer:", "final verdict:"] {
@@ -49,12 +50,33 @@ pub fn extract_rlvr_answer(
                 let after = l[pos + strong_anchor.len()..].trim();
                 if !after.is_empty() {
                     let norm = clean_extracted_clause(after)?.to_ascii_lowercase();
-                    if let Some(ref prev) = seen_final_norm {
+                    if let Some((_, ref prev)) = seen_final_norm {
                         if prev != &norm {
                             return Err(LexqErrorKind::FormatViolation);
                         }
                     } else {
-                        seen_final_norm = Some(norm);
+                        seen_final_norm = Some((line_idx, norm));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((strong_idx, ref strong_norm)) = seen_final_norm {
+        for line in trimmed.lines().skip(strong_idx + 1) {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let lower = l.to_ascii_lowercase();
+            for weak_anchor in ["answer:", "result:", "verdict:"] {
+                if lower.starts_with(weak_anchor) {
+                    let after = l[weak_anchor.len()..].trim();
+                    if !after.is_empty() {
+                        let norm = clean_extracted_clause(after)?.to_ascii_lowercase();
+                        if &norm != strong_norm {
+                            return Err(LexqErrorKind::FormatViolation);
+                        }
                     }
                 }
             }
@@ -69,14 +91,21 @@ pub fn extract_rlvr_answer(
         }
         let lower = l.to_ascii_lowercase();
         for anchor in EXPLICIT_ANCHORS {
-            if let Some(pos) = lower.find(anchor) {
-                // Require word/start boundary before anchor
-                let ok_left = pos == 0 || !l.as_bytes()[pos - 1].is_ascii_alphanumeric();
-                if ok_left {
-                    let after = l[pos + anchor.len()..].trim();
-                    if !after.is_empty() {
-                        return clean_extracted_clause(after);
+            let is_strong = *anchor == "final answer:" || *anchor == "final verdict:";
+            if is_strong {
+                if let Some(pos) = lower.find(anchor) {
+                    let ok_left = pos == 0 || !l.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                    if ok_left {
+                        let after = l[pos + anchor.len()..].trim();
+                        if !after.is_empty() {
+                            return clean_extracted_clause(after);
+                        }
                     }
+                }
+            } else if lower.starts_with(anchor) {
+                let after = l[anchor.len()..].trim();
+                if !after.is_empty() {
+                    return clean_extracted_clause(after);
                 }
             }
         }

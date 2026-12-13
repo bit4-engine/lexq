@@ -230,7 +230,7 @@ pub fn ingest_wordnet_dir(
             });
 
             let best = lemma_best_score.entry((l_low.clone(), s.pos)).or_insert(0);
-            if sense_freq_pct >= *best {
+            if sense_freq_pct > *best {
                 *best = sense_freq_pct;
                 lemma_lookup.insert((l_low, s.pos), s_idx as u32);
             }

@@ -2,8 +2,8 @@ use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use lexq_core::{
-    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, Pillar, SplitMix64,
-    TraceStyle, count_sentences_bytes, count_words_bytes,
+    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, PackSplit, Pillar,
+    SplitMix64, TraceStyle, count_sentences_bytes, count_words_bytes,
 };
 use lexq_verify::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, VerifierSpec, write_json_str,
@@ -110,7 +110,7 @@ const LEXICAL_ITEMS: &[(&str, &str)] = &[
     ("Rowan", "Rowan berry feeds winter birds"),
     ("Slate", "Slate roof sheds heavy rain"),
     ("Tarn", "Tarn reflects distant granite peak"),
-    ("Upland", "Upland breeze cools dry meadow"),
+    ("Umbra", "Umbra shadow cools dry meadow"),
     ("Vireo", "Vireo calls from tall cedar"),
     ("Wedge", "Wedge holds oak plank steady"),
     ("Xeric", "Xeric shrub survives desert frost"),
@@ -120,8 +120,13 @@ const LEXICAL_ITEMS: &[(&str, &str)] = &[
 
 const ACROSTIC_WORDS: &[&str] = &[
     "STAR", "WIND", "LAMP", "SHIP", "GOLD", "ROCK", "WAVE", "BARK", "COLD", "FERN", "MINT",
-    "PEAK", "SAND", "TIME", "GLOW", "CLAY", "AMBER", "CEDAR", "FLINT", "GROVE", "MAPLE", "ORBIT",
-    "PRISM", "RIDGE", "SHORE", "SPARK", "BRIDGE", "PLANET", "SIGNAL", "BEACON", "ANCHOR", "HARBOR",
+    "PEAK", "SAND", "TIME", "GLOW", "CLAY",
+    "AMBER", "CEDAR", "FLINT", "GROVE", "MAPLE", "ORBIT", "PRISM", "RIDGE", "SHORE", "SPARK",
+    "BADGE", "CLOUD", "DELTA", "FROST", "HAVEN", "QUART",
+    "BRIDGE", "PLANET", "SIGNAL", "BEACON", "ANCHOR", "HARBOR", "CASTLE", "FALCON", "GARDEN",
+    "ISLAND", "JUNGLE", "MEADOW", "SILVER", "TIMBER", "VESSEL", "WINTER",
+    "BRIGADE", "CHAPTER", "COMPASS", "GLACIER", "GRANITE", "HORIZON", "JOURNEY", "LANTERN",
+    "NETWORK", "ORCHARD", "PHANTOM", "QUARTET", "TRANSIT", "VENTURE",
 ];
 
 const BANNED_POOL: &[&str] = &[
@@ -157,7 +162,17 @@ const TIME_PHRASES: &[&str] = &[
 pub fn gen_numbered_list(
     id: u64,
     tier: DifficultyTier,
+    mode: GenMode,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    gen_numbered_list_for_split(id, tier, mode, PackSplit::All, rng)
+}
+
+pub fn gen_numbered_list_for_split(
+    id: u64,
+    tier: DifficultyTier,
     _mode: GenMode,
+    split: PackSplit,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
     let n_items = match tier {
@@ -165,7 +180,7 @@ pub fn gen_numbered_list(
         DifficultyTier::Tier2 => 4,
         DifficultyTier::Tier3 => 5,
         DifficultyTier::Tier4 => 6,
-        DifficultyTier::Tier5 => 6,
+        DifficultyTier::Tier5 => 7,
     };
 
     let use_acrostic = tier >= DifficultyTier::Tier3;
@@ -176,11 +191,19 @@ pub fn gen_numbered_list(
     let mut acrostic_str: Option<String> = None;
 
     if use_acrostic {
-        let valid_acro: Vec<&str> = ACROSTIC_WORDS
+        let mut valid_acro: Vec<&str> = ACROSTIC_WORDS
             .iter()
-            .copied()
-            .filter(|w| w.len() == n_items)
+            .enumerate()
+            .filter(|(idx, w)| w.len() == n_items && split.allows_pool_idx(*idx))
+            .map(|(_, &w)| w)
             .collect();
+        if valid_acro.is_empty() {
+            valid_acro = ACROSTIC_WORDS
+                .iter()
+                .copied()
+                .filter(|w| w.len() == n_items)
+                .collect();
+        }
         let word = if !valid_acro.is_empty() {
             valid_acro[rng.gen_range_usize(valid_acro.len())]
         } else {
@@ -279,6 +302,7 @@ pub fn gen_numbered_list(
         require_acrostic: acrostic_str,
         require_sorted,
         ending_punct: None,
+        forbid_markdown_bullets: false,
     };
 
     let mut sample = SyntheticSample {
@@ -383,17 +407,33 @@ pub fn gen_strict_json(
         );
     }
     if tier >= DifficultyTier::Tier4 {
+        let code_c = (code_b + 7) % 90 + 10;
+        let arr_len = if tier >= DifficultyTier::Tier5 { 3i64 } else { 2i64 };
         required_keys.push(JsonFieldSpec {
             name: k_arr_i.to_owned(),
             ty: JsonFieldType::ArrayInt,
-            min: Some(2),
-            max: Some(2),
+            min: Some(arr_len),
+            max: Some(arr_len),
             enum_vals: None,
         });
         exact_map.insert(
             k_arr_i.to_owned(),
-            JsonExpectedVal::ArrayInt(vec![code_a, code_b]),
+            JsonExpectedVal::ArrayInt(if tier >= DifficultyTier::Tier5 {
+                vec![code_a, code_b, code_c]
+            } else {
+                vec![code_a, code_b]
+            }),
         );
+    }
+    if tier >= DifficultyTier::Tier5 {
+        required_keys.push(JsonFieldSpec {
+            name: "location".to_owned(),
+            ty: JsonFieldType::Str,
+            min: None,
+            max: None,
+            enum_vals: Some(vec![slot.to_owned(), obj1.to_owned()]),
+        });
+        exact_map.insert("location".to_owned(), JsonExpectedVal::Str(slot.to_owned()));
     }
 
     required_keys.sort_by(|a, b| a.name.cmp(&b.name));
@@ -467,7 +507,12 @@ pub fn gen_strict_json(
         let _ = write!(prompt, ", {k_arr_s}=[\"{obj1}\", \"{obj2}\"]");
     }
     if tier >= DifficultyTier::Tier4 {
-        let _ = write!(prompt, ", {k_arr_i}=[{code_a}, {code_b}]");
+        let code_c = (code_b + 7) % 90 + 10;
+        if tier >= DifficultyTier::Tier5 {
+            let _ = write!(prompt, ", {k_arr_i}=[{code_a}, {code_b}, {code_c}], location=\"{slot}\"");
+        } else {
+            let _ = write!(prompt, ", {k_arr_i}=[{code_a}, {code_b}]");
+        }
     }
     prompt.push_str(". Keys must be sorted alphabetically with no extra keys.");
 
@@ -475,6 +520,7 @@ pub fn gen_strict_json(
         required_keys,
         allow_extra_keys: false,
         exact_values: Some(exact_map),
+        require_sorted_keys: true,
     };
 
     let mut sample = SyntheticSample {
@@ -563,7 +609,11 @@ pub fn gen_multi_rule(
             if inc_words.len() < 2 {
                 continue;
             }
-            let Some(banned) = BANNED_POOL.iter().copied().find(|b| !low.contains(b)) else {
+            let ban_start = rng.gen_range_usize(BANNED_POOL.len());
+            let Some(banned) = (0..BANNED_POOL.len())
+                .map(|off| BANNED_POOL[(ban_start + off) % BANNED_POOL.len()])
+                .find(|b| !low.contains(b))
+            else {
                 continue;
             };
             let min_w = wc.saturating_sub(4).max(12);
@@ -586,6 +636,7 @@ pub fn gen_multi_rule(
                 require_acrostic: None,
                 require_sorted: false,
                 ending_punct: Some(last_ch),
+                forbid_markdown_bullets: false,
             };
             let mut sample = SyntheticSample {
                 id,
@@ -673,13 +724,11 @@ pub fn gen_multi_rule(
     }
 
     let text_lower = text.to_ascii_lowercase();
-    let mut banned = BANNED_POOL[rng.gen_range_usize(BANNED_POOL.len())];
-    for cand in BANNED_POOL {
-        if !text_lower.contains(cand) {
-            banned = cand;
-            break;
-        }
-    }
+    let ban_start = rng.gen_range_usize(BANNED_POOL.len());
+    let banned = (0..BANNED_POOL.len())
+        .map(|off| BANNED_POOL[(ban_start + off) % BANNED_POOL.len()])
+        .find(|cand| !text_lower.contains(cand))
+        .unwrap_or(BANNED_POOL[ban_start]);
 
     let wc = count_words_bytes(text.as_bytes());
     let min_w = wc.saturating_sub(4).max(8);
@@ -716,6 +765,7 @@ pub fn gen_multi_rule(
         require_acrostic: None,
         require_sorted: false,
         ending_punct: Some(end_char),
+        forbid_markdown_bullets: tier >= DifficultyTier::Tier3,
     };
 
     let mut sample = SyntheticSample {

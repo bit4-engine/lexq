@@ -315,3 +315,71 @@ fn test_wiki_lead_utf8_multibyte_boundary_zero_panic() {
     assert!(!cleaned.contains("]]"), "dangling brackets left: {cleaned}");
     assert!(!cleaned.contains("View of"), "caption leaked: {cleaned}");
 }
+
+#[test]
+fn test_phase2_ingest_quality_and_telemetry() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("lexq_p2_ingest_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    // 1. Unclosed `<` math symbol and abbreviation preservation in wiki cleaner
+    let clean_math = lexq_ingest::wiki::clean_wiki_lead(
+        "Dr. Jane Smith showed that x < 5 holds across U.S. mountain test stations, e.g. Denver Station Alpha and Cheyenne Ridge. Further field surveys in central Ohio confirmed identical pressure behavior across multiple seasonal calibration runs.",
+    )
+    .unwrap();
+    assert!(clean_math.contains("x < 5"), "lost '< 5': {clean_math}");
+    let sents = lexq_ingest::wiki::split_sentences_for_pack(&clean_math);
+    assert_eq!(sents.len(), 2, "abbreviation split unexpectedly: {sents:?}");
+
+    // 2. Long >16 KB Infobox XML + Wikidata deprecated/functional dedup + unmapped unit drop + Kaikki form-of drop
+    let wd_path = dir.join("wd.jsonl");
+    let wd_lines = [
+        // Two functional P1082 claims (one deprecated, two normal/preferred), one unmapped unit P2046, plus duplicate QID
+        r#"{"id":"Q501","label":"Testland","entity_type":"Q3624078","sitelinks_count":50,"claims":{"P1082":[{"rank":"deprecated","mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+100","unit":"1"}}}},{"rank":"normal","mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+500","unit":"1"}}}},{"rank":"preferred","mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+750","unit":"1"}}}}],"P2046":[{"rank":"normal","mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+99","unit":"http://www.wikidata.org/entity/Q99999999"}}}}]}}"#,
+        r#"{"id":"Q501","label":"Testland","entity_type":"Q3624078","sitelinks_count":80,"claims":{"P1082":[{"rank":"preferred","mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+750","unit":"1"}}}}]}}"#,
+    ];
+    fs::write(&wd_path, wd_lines.join("\n")).unwrap();
+
+    let pad_box = format!("{{{{Infobox country\n{}\n}}}}", "| note = extra info line\n".repeat(900));
+    let xml_bz2 = dir.join("long.xml.bz2");
+    let xml_doc = format!(
+        "<mediawiki>\n  <page>\n    <title>Testland</title>\n    <ns>0</ns>\n    <id>1</id>\n    <revision>\n      <text xml:space=\"preserve\">{pad_box}\nTestland is a coastal country situated along the northern bay with mild summers and cool winters throughout every season. Its capital harbor serves regional trade routes and scientific stations across the peninsula year round.</text>\n    </revision>\n  </page>\n</mediawiki>\n"
+    );
+    {
+        let f = fs::File::create(&xml_bz2).unwrap();
+        let mut enc = bzip2::write::BzEncoder::new(f, bzip2::Compression::fast());
+        enc.write_all(xml_doc.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let kk_path = dir.join("kk.jsonl");
+    let kk_lines = [
+        r#"{"lang_code":"en","word":"cats","pos":"noun","senses":[{"tags":["form-of"],"glosses":["plural of cat"]}]}"#,
+        r#"{"lang_code":"en","word":"compass","pos":"noun","senses":[{"glosses":["Magnetic instrument showing north."]}]}"#,
+    ];
+    fs::write(&kk_path, kk_lines.join("\n")).unwrap();
+
+    let out_pack = dir.join("pack.bin");
+    let cfg = IngestConfig {
+        out_path: out_pack.clone(),
+        wikidata_path: Some(wd_path),
+        wiki_leads_path: Some(xml_bz2),
+        kaikki_path: Some(kk_path),
+        min_sitelinks: 3,
+        ..IngestConfig::default()
+    };
+    let stats = run_ingest(&cfg).unwrap();
+    assert_eq!(stats.entity_count, 1); // Q501 deduplicated
+    assert_eq!(stats.claim_count, 1); // Only preferred P1082 kept; unmapped P2046 dropped
+    assert_eq!(stats.wiki_doc_count, 1); // >16KB infobox survived
+    assert_eq!(stats.dropped_deprecated_claims, 1);
+    assert_eq!(stats.dropped_functional_dups, 1);
+    assert_eq!(stats.dropped_unmapped_units, 1);
+    assert_eq!(stats.kaikki_entry_count, 1); // form-of "cats" dropped
+    assert_eq!(stats.dropped_kaikki_form_of, 1);
+
+    let pack = KnowledgePack::open(&out_pack).unwrap();
+    assert_eq!(pack.claims()[0].val_a, 750);
+
+    let _ = fs::remove_dir_all(&dir);
+}

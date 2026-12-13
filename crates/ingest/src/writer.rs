@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytemuck::bytes_of;
@@ -237,7 +237,7 @@ pub fn write_pack_atomic(out_path: &Path, data: &PackWriteData<'_>) -> Result<u6
         reserved_tail: [0; 4],
     };
 
-    let tmp_path = out_path.with_extension("bin.tmp");
+    let tmp_path = PathBuf::from(format!("{}.{}.tmp", out_path.display(), std::process::id()));
     {
         let file = File::create(&tmp_path)?;
         let mut bw = BufWriter::with_capacity(256 * 1024, file);

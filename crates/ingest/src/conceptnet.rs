@@ -9,7 +9,7 @@ use lexq_core::pack::schema::{
     CN_FLAG_DISJOINT_SUPERSENSE, CN_REL_ANTONYM, CN_REL_AT_LOCATION, CN_REL_CAPABLE_OF,
     CN_REL_CAUSES, CN_REL_DISTINCT_FROM, CN_REL_HAS_PROPERTY, CN_REL_IS_A, CN_REL_MADE_OF,
     CN_REL_NOT_CAPABLE_OF, CN_REL_NOT_HAS_PROPERTY, CN_REL_NOT_USED_FOR, CN_REL_PART_OF,
-    CN_REL_USED_FOR, CnEdgeRec, WN_POS_NOUN, WnSynsetRec,
+    CN_REL_USED_FOR, CnEdgeRec, WN_POS_ADJ, WN_POS_NOUN, WN_POS_VERB, WnSynsetRec,
 };
 use lexq_core::{PackError, is_valid_en_text};
 
@@ -132,20 +132,24 @@ pub fn ingest_conceptnet_stream(
             continue;
         }
 
-        let key_str = format!("{rel}:{subj}:{obj}");
+        let subj_low = subj.to_ascii_lowercase();
+        let obj_low = obj.to_ascii_lowercase();
+        let key_str = format!("{rel}:{subj_low}:{obj_low}");
         let full_hash = xxh3_64(key_str.as_bytes());
         if !seen_hashes.insert(full_hash) {
             continue;
         }
 
-        let subj_wn = wn_lookup
-            .get(&(subj.to_ascii_lowercase(), WN_POS_NOUN))
-            .copied()
-            .unwrap_or(u32::MAX);
-        let obj_wn = wn_lookup
-            .get(&(obj.to_ascii_lowercase(), WN_POS_NOUN))
-            .copied()
-            .unwrap_or(u32::MAX);
+        let lookup_any_pos = |w_low: String| -> u32 {
+            wn_lookup
+                .get(&(w_low.clone(), WN_POS_NOUN))
+                .or_else(|| wn_lookup.get(&(w_low.clone(), WN_POS_VERB)))
+                .or_else(|| wn_lookup.get(&(w_low, WN_POS_ADJ)))
+                .copied()
+                .unwrap_or(u32::MAX)
+        };
+        let subj_wn = lookup_any_pos(subj_low);
+        let obj_wn = lookup_any_pos(obj_low);
 
         let mut flags = 0u8;
         if subj_wn != u32::MAX && obj_wn != u32::MAX

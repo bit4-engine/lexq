@@ -1,7 +1,9 @@
 pub mod constraints;
 pub mod drt;
 
-use lexq_core::{AnswerStyle, DifficultyTier, FamilyId, GenMode, KnowledgePack, SplitMix64};
+use lexq_core::{
+    AnswerStyle, DifficultyTier, FamilyId, GenMode, KnowledgePack, PackSplit, SplitMix64,
+};
 
 use crate::index::PackGenIndex;
 use crate::sample::SyntheticSample;
@@ -51,16 +53,38 @@ pub fn generate_p1_sample(
     pack_index: Option<&PackGenIndex>,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
+    generate_p1_sample_for_split(id, family, tier, mode, PackSplit::All, pack, pack_index, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_p1_sample_for_split(
+    id: u64,
+    family: FamilyId,
+    tier: DifficultyTier,
+    mode: GenMode,
+    split: PackSplit,
+    pack: Option<&KnowledgePack>,
+    pack_index: Option<&PackGenIndex>,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
     let style_roll = rng.next_u64();
     let answer_style = choose_answer_style(family, mode, style_roll);
     match family {
         FamilyId::DrtTransitiveOrder => {
-            drt::gen_transitive_order(id, tier, mode, answer_style, rng)
+            drt::gen_transitive_order_for_split(id, tier, mode, answer_style, split, rng)
         }
-        FamilyId::DrtEntityState => drt::gen_entity_state(id, tier, mode, answer_style, rng),
-        FamilyId::DrtScheduleGrid => drt::gen_schedule_grid(id, tier, mode, answer_style, rng),
-        FamilyId::DrtUnsolvableTrap => drt::gen_unsolvable_trap(id, tier, mode, answer_style, rng),
-        FamilyId::ConstraintNumberedList => constraints::gen_numbered_list(id, tier, mode, rng),
+        FamilyId::DrtEntityState => {
+            drt::gen_entity_state_for_split(id, tier, mode, answer_style, split, rng)
+        }
+        FamilyId::DrtScheduleGrid => {
+            drt::gen_schedule_grid_for_split(id, tier, mode, answer_style, split, rng)
+        }
+        FamilyId::DrtUnsolvableTrap => {
+            drt::gen_unsolvable_trap_for_split(id, tier, mode, answer_style, split, rng)
+        }
+        FamilyId::ConstraintNumberedList => {
+            constraints::gen_numbered_list_for_split(id, tier, mode, split, rng)
+        }
         FamilyId::ConstraintStrictJson => constraints::gen_strict_json(id, tier, mode, rng),
         FamilyId::ConstraintMultiRule => {
             constraints::gen_multi_rule(id, tier, mode, pack, pack_index, rng)

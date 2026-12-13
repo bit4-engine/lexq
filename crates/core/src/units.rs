@@ -11,10 +11,16 @@ impl DimVec {
     pub const VOLUME: DimVec = DimVec([0, 3, 0, 0, 0, 0, 0]);
     pub const TIME: DimVec = DimVec([0, 0, 1, 0, 0, 0, 0]);
     pub const TEMP: DimVec = DimVec([0, 0, 0, 0, 1, 0, 0]);
+    pub const CURRENT: DimVec = DimVec([0, 0, 0, 1, 0, 0, 0]);
+    pub const AMOUNT: DimVec = DimVec([0, 0, 0, 0, 0, 1, 0]);
+    pub const LUMINOUS: DimVec = DimVec([0, 0, 0, 0, 0, 0, 1]);
+    pub const FREQUENCY: DimVec = DimVec([0, 0, -1, 0, 0, 0, 0]);
     pub const SPEED: DimVec = DimVec([0, 1, -1, 0, 0, 0, 0]);
     pub const PRESSURE: DimVec = DimVec([1, -1, -2, 0, 0, 0, 0]);
     pub const ENERGY: DimVec = DimVec([1, 2, -2, 0, 0, 0, 0]);
     pub const POWER: DimVec = DimVec([1, 2, -3, 0, 0, 0, 0]);
+    pub const RESISTANCE: DimVec = DimVec([1, 2, -3, -2, 0, 0, 0]);
+    pub const VOLTAGE: DimVec = DimVec([1, 2, -3, -1, 0, 0, 0]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,17 +214,21 @@ pub const UNIT_REGISTRY: &[UnitDef] = &[
     udef(20, "ly", DimVec::LENGTH, 9_460_730_472_580_800, 1),
     udef(21, "pc", DimVec::LENGTH, 30_856_775_814_913_673, 1),
     udef(22, "um", DimVec::LENGTH, 1, 1_000_000),
-    // Area (25..=28)
+    // Area (25..=29, 68)
     udef(25, "m^2", DimVec::AREA, 1, 1),
     udef(26, "km^2", DimVec::AREA, 1_000_000, 1),
     udef(27, "ha", DimVec::AREA, 10_000, 1),
     udef(28, "acre", DimVec::AREA, 40_468_564_224, 10_000_000),
-    // Volume (30..=34)
+    udef(29, "cm^2", DimVec::AREA, 1, 10_000),
+    udef(68, "mm^2", DimVec::AREA, 1, 1_000_000),
+    // Volume (30..=35, 69)
     udef(30, "m^3", DimVec::VOLUME, 1, 1),
     udef(31, "L", DimVec::VOLUME, 1, 1_000),
     udef(32, "mL", DimVec::VOLUME, 1, 1_000_000),
     udef(33, "gal", DimVec::VOLUME, 3_785_411_784, 1_000_000_000_000),
     udef(34, "imp_gal", DimVec::VOLUME, 454_609, 100_000_000),
+    udef(35, "cm^3", DimVec::VOLUME, 1, 1_000_000),
+    udef(69, "mm^3", DimVec::VOLUME, 1, 1_000_000_000),
     // Time (39..=44)
     udef(39, "ms", DimVec::TIME, 1, 1_000),
     udef(40, "s", DimVec::TIME, 1, 1),
@@ -269,6 +279,30 @@ pub const UNIT_REGISTRY: &[UnitDef] = &[
         offset_num: 45_967,
         offset_den: 180,
     },
+    // Electrical Resistance (70..=73)
+    udef(70, "Ω", DimVec::RESISTANCE, 1, 1),
+    udef(71, "kΩ", DimVec::RESISTANCE, 1_000, 1),
+    udef(72, "MΩ", DimVec::RESISTANCE, 1_000_000, 1),
+    udef(73, "mΩ", DimVec::RESISTANCE, 1, 1_000),
+    // Electric Current (74..=77)
+    udef(74, "A", DimVec::CURRENT, 1, 1),
+    udef(75, "mA", DimVec::CURRENT, 1, 1_000),
+    udef(76, "uA", DimVec::CURRENT, 1, 1_000_000),
+    udef(77, "kA", DimVec::CURRENT, 1_000, 1),
+    // Amount of substance (78..=79)
+    udef(78, "mol", DimVec::AMOUNT, 1, 1),
+    udef(79, "mmol", DimVec::AMOUNT, 1, 1_000),
+    // Luminous intensity (80)
+    udef(80, "cd", DimVec::LUMINOUS, 1, 1),
+    // Frequency (81..=84)
+    udef(81, "Hz", DimVec::FREQUENCY, 1, 1),
+    udef(82, "kHz", DimVec::FREQUENCY, 1_000, 1),
+    udef(83, "MHz", DimVec::FREQUENCY, 1_000_000, 1),
+    udef(84, "GHz", DimVec::FREQUENCY, 1_000_000_000, 1),
+    // Voltage (85..=87)
+    udef(85, "V", DimVec::VOLTAGE, 1, 1),
+    udef(86, "mV", DimVec::VOLTAGE, 1, 1_000),
+    udef(87, "kV", DimVec::VOLTAGE, 1_000, 1),
 ];
 
 pub fn unit_by_id(id: u16) -> Option<UnitDef> {
@@ -307,11 +341,15 @@ pub fn parse_unit(sym: &str) -> Result<UnitDef, UnitError> {
         "km^2" | "km2" | "km²" => 26,
         "ha" => 27,
         "acre" | "acres" => 28,
+        "cm^2" | "cm2" | "cm²" => 29,
+        "mm^2" | "mm2" | "mm²" => 68,
         "m^3" | "m3" | "m³" => 30,
         "L" | "l" => 31,
         "mL" | "ml" => 32,
         "gal" | "us_gal" => 33,
         "imp_gal" | "uk_gal" => 34,
+        "cm^3" | "cm3" | "cm³" | "cc" => 35,
+        "mm^3" | "mm3" | "mm³" => 69,
         "ms" => 39,
         "s" | "sec" => 40,
         "min" => 41,
@@ -322,24 +360,42 @@ pub fn parse_unit(sym: &str) -> Result<UnitDef, UnitError> {
         "km/h" | "kph" => 46,
         "mph" => 47,
         "knots" | "knot" | "kn" => 48,
-        "Pa" => 50,
-        "kPa" => 51,
+        "Pa" | "pa" => 50,
+        "kPa" | "kpa" => 51,
         "bar" => 52,
         "atm" => 53,
         "psi" => 54,
         "J" => 55,
-        "kJ" => 56,
-        "kWh" => 57,
+        "kJ" | "kj" => 56,
+        "kWh" | "kwh" => 57,
         "cal" => 58,
         "kcal" => 59,
         "MJ" => 66,
         "W" => 60,
-        "kW" => 61,
+        "kW" | "kw" => 61,
         "MW" => 62,
         "hp" => 67,
-        "K" => 63,
-        "°C" | "C" | "degC" | "celsius" => 64,
-        "°F" | "F" | "degF" | "fahrenheit" => 65,
+        "K" | "kelvin" => 63,
+        "°C" | "C" | "degC" | "degc" | "celsius" => 64,
+        "°F" | "F" | "degF" | "degf" | "fahrenheit" => 65,
+        "Ω" | "Ω" | "ohm" | "ohms" | "Ohm" | "Ohms" => 70,
+        "kΩ" | "kΩ" | "kohm" | "kOhm" | "kohms" | "kOhms" => 71,
+        "MΩ" | "MΩ" | "Mohm" | "MOhm" | "Mohms" | "MOhms" => 72,
+        "mΩ" | "mΩ" | "mohm" | "mohms" => 73,
+        "A" | "amp" | "amps" | "ampere" | "amperes" => 74,
+        "mA" => 75,
+        "uA" | "µA" | "μA" => 76,
+        "kA" => 77,
+        "mol" | "mole" | "moles" => 78,
+        "mmol" => 79,
+        "cd" | "candela" => 80,
+        "Hz" | "hz" => 81,
+        "kHz" | "khz" => 82,
+        "MHz" | "mhz" => 83,
+        "GHz" | "ghz" => 84,
+        "V" | "volt" | "volts" => 85,
+        "mV" => 86,
+        "kV" => 87,
         _ => return Err(UnitError::UnknownUnit),
     };
     unit_by_id(id).ok_or(UnitError::UnknownUnit)
@@ -391,23 +447,65 @@ fn parse_decimal_no_slash(s: &str) -> Result<(i128, u128), UnitError> {
         return Err(UnitError::InvalidNumber);
     }
 
+    // Split optional exponent (`e` or `E`)
+    let (mant_str, exp10): (&str, i32) = if let Some(epos) = bytes[i..]
+        .iter()
+        .position(|&b| b == b'e' || b == b'E')
+    {
+        let abs_pos = i + epos;
+        let exp_part = &s[abs_pos + 1..];
+        if exp_part.is_empty()
+            || !exp_part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'+')
+        {
+            return Err(UnitError::InvalidNumber);
+        }
+        let exp_val = exp_part
+            .parse::<i32>()
+            .map_err(|_| UnitError::InvalidNumber)?;
+        if !(-30..=30).contains(&exp_val) {
+            return Err(UnitError::Overflow);
+        }
+        (&s[i..abs_pos], exp_val)
+    } else {
+        (&s[i..], 0)
+    };
+
+    if mant_str.is_empty() {
+        return Err(UnitError::InvalidNumber);
+    }
+
+    let (int_part, frac_part) = match mant_str.split_once('.') {
+        Some((ip, fp)) => {
+            if fp.contains('.') || fp.contains(',') {
+                return Err(UnitError::InvalidNumber);
+            }
+            (ip, Some(fp))
+        }
+        None => (mant_str, None),
+    };
+
+    // Validate thousands commas in int_part if present
+    if int_part.contains(',') {
+        let mut groups = int_part.split(',');
+        let first = groups.next().unwrap_or("");
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(UnitError::InvalidNumber);
+        }
+        for grp in groups {
+            if grp.len() != 3 || !grp.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(UnitError::InvalidNumber);
+            }
+        }
+    }
+
     let mut mantissa: u128 = 0;
-    let mut seen_dot = false;
     let mut frac_digits: u32 = 0;
     let mut any_digit = false;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    for b in int_part.bytes() {
         if b == b',' {
-            i += 1;
-            continue;
-        }
-        if b == b'.' {
-            if seen_dot {
-                return Err(UnitError::InvalidNumber);
-            }
-            seen_dot = true;
-            i += 1;
             continue;
         }
         if !b.is_ascii_digit() {
@@ -418,22 +516,54 @@ fn parse_decimal_no_slash(s: &str) -> Result<(i128, u128), UnitError> {
             .checked_mul(10)
             .and_then(|v| v.checked_add((b - b'0') as u128))
             .ok_or(UnitError::Overflow)?;
-        if seen_dot {
+    }
+    if let Some(fp) = frac_part {
+        for b in fp.bytes() {
+            if !b.is_ascii_digit() {
+                return Err(UnitError::InvalidNumber);
+            }
+            any_digit = true;
+            mantissa = mantissa
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u128))
+                .ok_or(UnitError::Overflow)?;
             frac_digits += 1;
         }
-        i += 1;
     }
 
     if !any_digit {
         return Err(UnitError::InvalidNumber);
     }
 
-    let den = 10u128.checked_pow(frac_digits).ok_or(UnitError::Overflow)?;
-    let g = gcd_u128(mantissa, den);
-    let num_u = mantissa / g;
-    let den_u = den / g;
+    let net_exp = exp10 - (frac_digits as i32);
+    let (num_scaled, den_scaled) = if net_exp >= 0 {
+        let pow = 10u128
+            .checked_pow(net_exp as u32)
+            .ok_or(UnitError::Overflow)?;
+        let n = mantissa.checked_mul(pow).ok_or(UnitError::Overflow)?;
+        (n, 1u128)
+    } else {
+        let den = 10u128
+            .checked_pow((-net_exp) as u32)
+            .ok_or(UnitError::Overflow)?;
+        (mantissa, den)
+    };
+
+    let g = gcd_u128(num_scaled, den_scaled);
+    let num_u = num_scaled / g;
+    let den_u = den_scaled / g;
     let num_i = i128::try_from(num_u).map_err(|_| UnitError::Overflow)?;
     Ok((if neg { -num_i } else { num_i }, den_u))
+}
+
+/// Converts a value in `unit` to SI scale ONLY (ignoring affine offsets such as `degC`/`degF` +273.15 K).
+/// Used for unit tolerances and deltas (`1 degC` diff == `1 K` diff; `1 degF` diff == `5/9 K` diff).
+pub fn scale_only_to_si_rational(num: i128, den: u128, unit: UnitDef) -> Result<RationalQty, UnitError> {
+    if den == 0 {
+        return Err(UnitError::DivisionByZero);
+    }
+    RationalQty::new(num, den, unit.dim)?
+        .mul_scalar_ratio(unit.scale_num.unsigned_abs(), unit.scale_den)
 }
 
 pub fn to_si_rational(num: i128, den: u128, unit: UnitDef) -> Result<RationalQty, UnitError> {

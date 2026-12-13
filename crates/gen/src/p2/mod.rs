@@ -149,30 +149,48 @@ fn gen_natlog_monotonicity(
     ];
     let pred = predicates[rng.gen_range_usize(predicates.len())];
 
-    // Choose quantifier polarity pattern cleanly
-    let case_idx = rng.gen_range_usize(4);
+    // Choose quantifier polarity pattern cleanly and scale surface complexity by tier
+    let eff_pred = if tier >= DifficultyTier::Tier3 {
+        let mods = ["that morning", "without delay", "before dusk", "under observation"];
+        format!("{pred} {}", mods[rng.gen_range_usize(mods.len())])
+    } else {
+        pred.to_owned()
+    };
+    let case_idx = rng.gen_range_usize(6);
     let (premise, hypothesis, expected, rule_desc) = match case_idx {
         0 => (
-            format!("Every {sup} {pred}."),
-            format!("Every {sub} {pred}."),
+            format!("Every {sub} {eff_pred}."),
+            format!("Every {sup} {eff_pred}."),
+            "Neutral",
+            format!("Rule: 'Every' is upward on the right; widening {sub} -> {sup} in subject is not valid -> Neutral."),
+        ),
+        1 => (
+            format!("Every {sup} {eff_pred}."),
+            format!("Every {sub} {eff_pred}."),
             "Entails",
             format!("Rule: 'Every' is downward monotone in its subject; {sub} is a hyponym of {sup} -> Entails."),
         ),
-        1 => (
-            format!("No {sup} {pred}."),
-            format!("No {sub} {pred}."),
+        2 => (
+            format!("No {sup} {eff_pred}."),
+            format!("No {sub} {eff_pred}."),
             "Entails",
             format!("Rule: 'No' is downward monotone in its subject; {sub} is a hyponym of {sup} -> Entails."),
         ),
-        2 => (
-            format!("Some {sup} {pred}."),
-            format!("Some {sub} {pred}."),
+        3 => (
+            format!("Some {sup} {eff_pred}."),
+            format!("Some {sub} {eff_pred}."),
             "Neutral",
             format!("Rule: 'Some' is upward monotone in its subject; {sup} -> {sub} narrows the set -> Neutral."),
         ),
+        4 => (
+            format!("Some {sub} {eff_pred}."),
+            format!("Some {sup} {eff_pred}."),
+            "Entails",
+            format!("Rule: 'Some' is upward monotone in its subject; taxonomy subset {sub} -> {sup} preserves truth -> Entails."),
+        ),
         _ => (
-            format!("No {sup} {pred}."),
-            format!("At least one {sub} {pred}."),
+            format!("No {sup} {eff_pred}."),
+            format!("At least one {sub} {eff_pred}."),
             "Contradicts",
             format!("Rule: 'No {sup}' excludes every {sub}; 'At least one {sub}' is incompatible -> Contradicts."),
         ),
@@ -194,11 +212,19 @@ fn gen_natlog_monotonicity(
         prompt.push_str(" End with a final line: Final answer: <Entails|Contradicts|Neutral>");
     }
 
-    let rule0 = match rng.gen_range_usize(4) {
-        0 => format!("Rule: verify taxonomy relation {sub} subset {sup}."),
-        1 => format!("Rule: check monotone taxonomy link ({sub} is hyponym of {sup})."),
-        2 => format!("Rule: resolve quantifier polarity via taxonomy subset {sub} <= {sup}."),
-        _ => format!("Rule: evaluate upward/downward entailment over taxonomy {sub} -> {sup}."),
+    let rule0 = if mode == GenMode::Pretrain {
+        match rng.gen_range_usize(3) {
+            0 => format!("Rule: upward/downward monotonicity over taxonomy {sub} <= {sup} rules out invalid shifts."),
+            1 => format!("Rule: check monotone taxonomy {sub} subset {sup} while ruling out unsupported inversions."),
+            _ => format!("Rule: verify quantifier polarity along {sub} -> {sup} (contrast opposite case)."),
+        }
+    } else {
+        match rng.gen_range_usize(4) {
+            0 => format!("Rule: verify taxonomy relation {sub} subset {sup}."),
+            1 => format!("Rule: check monotone taxonomy link ({sub} is hyponym of {sup})."),
+            2 => format!("Rule: resolve quantifier polarity via taxonomy subset {sub} <= {sup}."),
+            _ => format!("Rule: evaluate upward/downward entailment over taxonomy {sub} -> {sup}."),
+        }
     };
     let steps = vec![rule0, rule_desc];
     let eff_style = if answer_style == AnswerStyle::StrictStructured {
@@ -266,8 +292,68 @@ pub fn conjugate_action_verb(base: &str) -> (String, String) {
         "choose" => ("chose".to_owned(), "chosen".to_owned()),
         "steal" => ("stole".to_owned(), "stolen".to_owned()),
         "break" => ("broke".to_owned(), "broken".to_owned()),
+        "bring" => ("brought".to_owned(), "brought".to_owned()),
+        "buy" => ("bought".to_owned(), "bought".to_owned()),
+        "catch" => ("caught".to_owned(), "caught".to_owned()),
+        "teach" => ("taught".to_owned(), "taught".to_owned()),
+        "think" => ("thought".to_owned(), "thought".to_owned()),
+        "fight" => ("fought".to_owned(), "fought".to_owned()),
+        "seek" => ("sought".to_owned(), "sought".to_owned()),
+        "speak" => ("spoke".to_owned(), "spoken".to_owned()),
+        "weave" => ("wove".to_owned(), "woven".to_owned()),
+        "throw" => ("threw".to_owned(), "thrown".to_owned()),
+        "know" => ("knew".to_owned(), "known".to_owned()),
+        "grow" => ("grew".to_owned(), "grown".to_owned()),
+        "blow" => ("blew".to_owned(), "blown".to_owned()),
+        "fly" => ("flew".to_owned(), "flown".to_owned()),
+        "show" => ("showed".to_owned(), "shown".to_owned()),
+        "sing" => ("sang".to_owned(), "sung".to_owned()),
+        "ring" => ("rang".to_owned(), "rung".to_owned()),
+        "begin" => ("began".to_owned(), "begun".to_owned()),
+        "swim" => ("swam".to_owned(), "swum".to_owned()),
+        "drink" => ("drank".to_owned(), "drunk".to_owned()),
+        "find" => ("found".to_owned(), "found".to_owned()),
+        "bind" => ("bound".to_owned(), "bound".to_owned()),
+        "wind" => ("wound".to_owned(), "wound".to_owned()),
+        "sell" => ("sold".to_owned(), "sold".to_owned()),
+        "tell" => ("told".to_owned(), "told".to_owned()),
+        "lose" => ("lost".to_owned(), "lost".to_owned()),
+        "shoot" => ("shot".to_owned(), "shot".to_owned()),
+        "meet" => ("met".to_owned(), "met".to_owned()),
+        "lead" => ("led".to_owned(), "led".to_owned()),
+        "feed" => ("fed".to_owned(), "fed".to_owned()),
+        "spend" => ("spent".to_owned(), "spent".to_owned()),
+        "bend" => ("bent".to_owned(), "bent".to_owned()),
+        "lend" => ("lent".to_owned(), "lent".to_owned()),
+        "hit" => ("hit".to_owned(), "hit".to_owned()),
+        "let" => ("let".to_owned(), "let".to_owned()),
+        "shut" => ("shut".to_owned(), "shut".to_owned()),
+        "split" => ("split".to_owned(), "split".to_owned()),
+        "spread" => ("spread".to_owned(), "spread".to_owned()),
+        "wear" => ("wore".to_owned(), "worn".to_owned()),
+        "tear" => ("tore".to_owned(), "torn".to_owned()),
+        "bear" => ("bore".to_owned(), "born".to_owned()),
+        "shake" => ("shook".to_owned(), "shaken".to_owned()),
+        "wake" => ("woke".to_owned(), "woken".to_owned()),
+        "hide" => ("hid".to_owned(), "hidden".to_owned()),
+        "bite" => ("bit".to_owned(), "bitten".to_owned()),
+        "ride" => ("rode".to_owned(), "ridden".to_owned()),
+        "rise" => ("rose".to_owned(), "risen".to_owned()),
+        "run" => ("ran".to_owned(), "run".to_owned()),
+        "come" => ("came".to_owned(), "come".to_owned()),
+        "become" => ("became".to_owned(), "become".to_owned()),
+        "get" => ("got".to_owned(), "gotten".to_owned()),
+        "forget" => ("forgot".to_owned(), "forgotten".to_owned()),
+        "win" => ("won".to_owned(), "won".to_owned()),
+        "dig" => ("dug".to_owned(), "dug".to_owned()),
+        "hang" => ("hung".to_owned(), "hung".to_owned()),
+        "swing" => ("swung".to_owned(), "swung".to_owned()),
+        "stick" => ("stuck".to_owned(), "stuck".to_owned()),
+        "strike" => ("struck".to_owned(), "struck".to_owned()),
         // Short-vowel CVC consonant doubling
-        "log" | "map" | "plan" | "scan" | "ship" | "tag" | "trim" | "wrap" => {
+        "log" | "map" | "plan" | "scan" | "ship" | "tag" | "trim" | "wrap" | "stop" | "drop"
+        | "skip" | "flip" | "drag" | "grab" | "snap" | "trip" | "step" | "slip" | "chop"
+        | "clip" | "pin" | "rub" | "scrub" | "plug" | "swap" => {
             let last = low.as_bytes()[low.len() - 1] as char;
             let p = format!("{low}{last}ed");
             (p.clone(), p)
@@ -551,11 +637,19 @@ fn gen_lex_sense_contrast(
         prompt.push_str(" End with a final line: Final answer: <option>");
     }
 
-    let step0 = match rng.gen_range_usize(4) {
-        0 => "Rule: align definition semantics while excluding unrelated candidates.".to_string(),
-        1 => "Rule: match exact lexical gloss against candidate meanings.".to_string(),
-        2 => "Rule: identify the term whose dictionary definition fits the gloss.".to_string(),
-        _ => "Rule: contrast semantic gloss cues and filter out distractors.".to_string(),
+    let step0 = if mode == GenMode::Pretrain {
+        match rng.gen_range_usize(3) {
+            0 => "Rule: align definition semantics and rule out mismatched lexical distractors.".to_string(),
+            1 => "Rule: contrast gloss definition against candidate meanings to isolate exact term.".to_string(),
+            _ => "Rule: verify lexical sense cues while excluding non-matching choices.".to_string(),
+        }
+    } else {
+        match rng.gen_range_usize(4) {
+            0 => "Rule: align definition semantics while excluding unrelated candidates.".to_string(),
+            1 => "Rule: match exact lexical gloss against candidate meanings.".to_string(),
+            2 => "Rule: identify the term whose dictionary definition fits the gloss.".to_string(),
+            _ => "Rule: contrast semantic gloss cues and filter out distractors.".to_string(),
+        }
     };
     let steps = vec![
         step0,
@@ -613,23 +707,24 @@ fn gen_commonsense_conflict(
     let edges = pack.cn_edges();
     let synsets = pack.wn_synsets();
 
-    let (claim_text, expected, rule_trace) = if !want_implausible {
+    let (claim_text, expected, rule_trace, sub_tmpl) = if !want_implausible {
         if !index.cn_pos_edges.is_empty() {
             let e_idx = index.cn_pos_edges[rng.gen_range_usize(index.cn_pos_edges.len())];
             let e = &edges[e_idx as usize];
             let subj = pack.str_at(e.subj);
             let obj = pack.str_at(e.obj);
             let art = indefinite_article(subj, None);
-            let txt = match e.rel {
-                CN_REL_CAPABLE_OF => format!("{art} {subj} is capable of {obj}."),
-                CN_REL_USED_FOR => format!("{art} {subj} is used for {obj}."),
-                CN_REL_AT_LOCATION => format!("{art} {subj} can be found at {obj}."),
-                _ => format!("{art} {subj} is made of {obj}."),
+            let (txt, sub_id) = match e.rel {
+                CN_REL_CAPABLE_OF => (format!("{art} {subj} is capable of {obj}."), 0u16),
+                CN_REL_USED_FOR => (format!("{art} {subj} is used for {obj}."), 1u16),
+                CN_REL_AT_LOCATION => (format!("{art} {subj} can be found at {obj}."), 2u16),
+                _ => (format!("{art} {subj} is made of {obj}."), 3u16),
             };
             (
                 capitalize_first(&txt),
                 "Plausible",
                 format!("Rule: ConceptNet verifies positive physical/functional relation ({subj} -> {obj})."),
+                sub_id,
             )
         } else {
             return None;
@@ -640,16 +735,18 @@ fn gen_commonsense_conflict(
         let subj = pack.str_at(e.subj);
         let obj = pack.str_at(e.obj);
         let art = indefinite_article(subj, None);
-        let txt = match e.rel {
-            CN_REL_NOT_CAPABLE_OF => format!("{art} {subj} is naturally capable of {obj}."),
-            CN_REL_NOT_USED_FOR => format!("{art} {subj} is normally used for {obj}."),
-            CN_REL_NOT_HAS_PROPERTY => format!("{art} {subj} inherently has the property {obj}."),
-            _ => format!("{art} {subj} is identical to {obj}."),
+        // Use identical neutral syntax as positive claims so classifiers cannot shortcut on adverb cues
+        let (txt, sub_id) = match e.rel {
+            CN_REL_NOT_CAPABLE_OF => (format!("{art} {subj} is capable of {obj}."), 4u16),
+            CN_REL_NOT_USED_FOR => (format!("{art} {subj} is used for {obj}."), 5u16),
+            CN_REL_NOT_HAS_PROPERTY => (format!("{art} {subj} has the property {obj}."), 6u16),
+            _ => (format!("{art} {subj} can be found at {obj}."), 7u16),
         };
         (
             capitalize_first(&txt),
             "Implausible",
             format!("Rule: explicit negative ConceptNet constraint excludes ({subj} -> {obj})."),
+            sub_id,
         )
     } else if !index.wn_artifacts_or_substances.is_empty()
         && (index.wn_feelings.is_empty() || rng.gen_bool())
@@ -658,7 +755,8 @@ fn gen_commonsense_conflict(
             [rng.gen_range_usize(index.wn_artifacts_or_substances.len())];
         let art_noun = dominant_concrete_lemma(pack, &synsets[art_idx as usize])?;
         let ind = indefinite_article(art_noun, None);
-        let stmt = match rng.gen_range_usize(5) {
+        let k = rng.gen_range_usize(5);
+        let stmt = match k {
             0 => format!("A hungry hiker ate {ind} {art_noun} for breakfast."),
             1 => format!("The chef sliced and tasted {ind} {art_noun} for lunch."),
             2 => format!("Tired travelers chewed {ind} {art_noun} for quick energy."),
@@ -669,11 +767,13 @@ fn gen_commonsense_conflict(
             stmt,
             "Implausible",
             format!("Rule: consumption verb rejects '{art_noun}' (disjoint non-food supersense)."),
+            (8 + k) as u16,
         )
     } else if !index.wn_feelings.is_empty() && !index.wn_foods.is_empty() {
         let feel_idx = index.wn_feelings[rng.gen_range_usize(index.wn_feelings.len())];
         let feel = best_lemma_for_synset(pack, &synsets[feel_idx as usize])?;
-        let stmt = match rng.gen_range_usize(5) {
+        let k = rng.gen_range_usize(5);
+        let stmt = match k {
             0 => format!("The engineer bolted {feel} onto the steel bridge."),
             1 => format!("Workers packed {feel} inside heavy wooden shipping crates."),
             2 => format!("A carpenter painted {feel} with two coats of varnish."),
@@ -684,6 +784,7 @@ fn gen_commonsense_conflict(
             stmt,
             "Implausible",
             format!("Rule: physical manipulation verb rejects abstract noun '{feel}' (noun.feeling)."),
+            (13 + k) as u16,
         )
     } else {
         return None;
@@ -730,7 +831,7 @@ fn gen_commonsense_conflict(
         family: FamilyId::CommonsenseConflict,
         difficulty_tier: tier,
         style: TraceStyle::VerifyAndCite,
-        template_id: u16::from(want_implausible),
+        template_id: sub_tmpl,
         answer_style: eff_style,
         approx_tokens: 0,
         rule_tags: vec!["commonsense_conflict", "supersense_guard"],

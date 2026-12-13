@@ -173,6 +173,7 @@ pub enum VerifierSpec {
         required_keys: Vec<JsonFieldSpec>,
         allow_extra_keys: bool,
         exact_values: Option<BTreeMap<String, JsonExpectedVal>>,
+        require_sorted_keys: bool,
     },
     ConstraintBundle {
         min_words: Option<usize>,
@@ -186,6 +187,7 @@ pub enum VerifierSpec {
         require_acrostic: Option<String>,
         require_sorted: bool,
         ending_punct: Option<char>,
+        forbid_markdown_bullets: bool,
     },
     ExactQty {
         expected_num: i128,
@@ -398,6 +400,7 @@ impl VerifierSpec {
                     required_keys,
                     allow_extra_keys: opt_bool(val, "allow_extra_keys", false),
                     exact_values,
+                    require_sorted_keys: opt_bool(val, "require_sorted_keys", false),
                 })
             }
             "ConstraintBundle" => {
@@ -415,6 +418,7 @@ impl VerifierSpec {
                     require_acrostic: opt_str(val, "require_acrostic"),
                     require_sorted: opt_bool(val, "require_sorted", false),
                     ending_punct,
+                    forbid_markdown_bullets: opt_bool(val, "forbid_markdown_bullets", false),
                 })
             }
             "ExactQty" => {
@@ -573,6 +577,7 @@ impl VerifierSpec {
                 required_keys,
                 allow_extra_keys,
                 exact_values,
+                require_sorted_keys,
             } => {
                 out.push_str("\"kind\":\"StrictJsonSchema\",\"required_keys\":[");
                 for (i, f) in required_keys.iter().enumerate() {
@@ -594,7 +599,10 @@ impl VerifierSpec {
                     }
                     out.push('}');
                 }
-                let _ = write!(out, "],\"allow_extra_keys\":{allow_extra_keys},\"exact_values\":");
+                let _ = write!(
+                    out,
+                    "],\"allow_extra_keys\":{allow_extra_keys},\"require_sorted_keys\":{require_sorted_keys},\"exact_values\":"
+                );
                 match exact_values {
                     None => out.push_str("null"),
                     Some(map) => {
@@ -623,6 +631,7 @@ impl VerifierSpec {
                 require_acrostic,
                 require_sorted,
                 ending_punct,
+                forbid_markdown_bullets,
             } => {
                 out.push_str("\"kind\":\"ConstraintBundle\",\"min_words\":");
                 write_opt_usize(out, *min_words);
@@ -645,7 +654,10 @@ impl VerifierSpec {
                     Some(s) => write_json_str(out, s),
                     None => out.push_str("null"),
                 }
-                let _ = write!(out, ",\"require_sorted\":{require_sorted},\"ending_punct\":");
+                let _ = write!(
+                    out,
+                    ",\"require_sorted\":{require_sorted},\"forbid_markdown_bullets\":{forbid_markdown_bullets},\"ending_punct\":"
+                );
                 match ending_punct {
                     Some(c) => {
                         let mut buf = [0u8; 4];

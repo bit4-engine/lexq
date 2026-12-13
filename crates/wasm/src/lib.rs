@@ -8,9 +8,9 @@ use lexq_core::{
 use lexq_gen::{DrillConfig, PackGenIndex, generate_drill_with_index};
 use lexq_verify::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, TutorRewardConfig, VerifierSpec, VerifyScratch,
-    compute_episode_reward, compute_grpo_reward, diagnose_and_coach, per_drill_fail_penalty,
-    per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round, verify_with_steps,
-    write_json_str,
+    compute_episode_reward, compute_grpo_reward_for_spec, diagnose_and_coach,
+    per_drill_fail_penalty, per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round,
+    verify_with_steps, write_json_str,
 };
 use wasm_bindgen::prelude::*;
 
@@ -242,17 +242,25 @@ pub fn wasm_verify_response(response: &str, steps_joined: &str, spec_json: &str)
     } else {
         Some(score_lexq_steps(&steps, Some(&spec)))
     };
-    let grpo = if let Some(ref p) = prm {
-        compute_grpo_reward(&vr, &steps, &p.steps, p.overall_score)
+    let (effective_prm, grpo) = if let Some(ref p) = prm {
+        let rew = compute_grpo_reward_for_spec(&vr, &spec, &steps, &p.steps, p.overall_score);
+        let eff = if steps.len() >= 2 { vr.prm_score } else { 0.0 };
+        (eff, rew)
     } else {
-        compute_grpo_reward(&vr, &[], &[], 0.0)
+        let rew = compute_grpo_reward_for_spec(&vr, &spec, &steps, &[], 0.0);
+        let eff = if spec.is_direct_output() && vr.outcome_ok && vr.format_ok && steps.is_empty() {
+            1.0
+        } else {
+            0.0
+        };
+        (eff, rew)
     };
 
     let mut out = String::with_capacity(512);
     let _ = write!(
         out,
         "{{\"ok\":true,\"outcome_ok\":{},\"format_ok\":{},\"prm_score\":{:.4},\"grpo_reward\":{:.4},\"error_kind\":",
-        vr.outcome_ok, vr.format_ok, vr.prm_score, grpo
+        vr.outcome_ok, vr.format_ok, effective_prm, grpo
     );
     write_json_str(&mut out, vr.error_kind.as_str());
     out.push_str(",\"first_error_step\":");
@@ -356,6 +364,7 @@ pub fn wasm_bench_verify(iterations: usize) -> String {
                 }],
                 allow_extra_keys: false,
                 exact_values: Some(json_exact),
+                require_sorted_keys: false,
             },
         ),
         (
@@ -458,5 +467,18 @@ mod tests {
 
         let rew = wasm_tutor_reward_summary(false, 0.80, 6);
         assert!(rew.contains("\"episode_reward\":0.8000"));
+
+        // Direct-output parity: StrictJsonSchema & ConstraintBundle score 1.0000 in WASM
+        let json_spec = r#"{"kind":"StrictJsonSchema","required_keys":[{"name":"city","ty":"Str","min":null,"max":null,"enum_vals":null}],"allow_extra_keys":false,"exact_values":{"city":{"ty":"Str","val":"Vienna"}}}"#;
+        let json_res = wasm_verify_response(r#"{"city":"Vienna"}"#, "", json_spec);
+        assert!(json_res.contains("\"outcome_ok\":true"), "{json_res}");
+        assert!(json_res.contains("\"prm_score\":1.0000"), "{json_res}");
+        assert!(json_res.contains("\"grpo_reward\":1.0000"), "{json_res}");
+
+        let cb_spec = r#"{"kind":"ConstraintBundle","min_words":2,"max_words":6,"exact_sentences":1,"min_sentences":null,"max_sentences":null,"exact_items":null,"must_include":["oak"],"must_exclude":[],"require_acrostic":null,"require_sorted":false,"ending_punct":"."}"#;
+        let cb_res = wasm_verify_response("Bright oak stands.", "", cb_spec);
+        assert!(cb_res.contains("\"outcome_ok\":true"), "{cb_res}");
+        assert!(cb_res.contains("\"prm_score\":1.0000"), "{cb_res}");
+        assert!(cb_res.contains("\"grpo_reward\":1.0000"), "{cb_res}");
     }
 }

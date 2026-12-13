@@ -1,5 +1,5 @@
 use lexq_core::pack::ClaimRec;
-use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
+use lexq_core::units::{parse_decimal_rational, parse_unit, scale_only_to_si_rational, to_si_rational};
 use lexq_core::{
     DateError, SplitMix64, completed_years, contains_word_bounded_folded,
     contains_word_bounded_str, count_sentences_bytes, count_words_bytes, days_from_civil,
@@ -137,7 +137,7 @@ fn test_latin_extended_a_folding_boundaries_and_anti_swamp() {
         assert!(is_valid_en_text(si.as_bytes()), "failed SI unit text: {si}");
     }
 
-    // 2. Dense non-English paragraphs (>12% non-ASCII Latin with >= 48 letters) & non-Latin scripts fail
+    // 2. Dense non-English paragraphs (>16% non-ASCII Latin with >= 64 letters) & non-Latin scripts fail
     let dense_pl = "Łódź i Wrocław są dużymi miastami gdzie żółć źdźbła łączy się z gęśą jaźnią w każdej części.";
     assert!(!is_valid_en_text(dense_pl.as_bytes()));
     let dense_tr = "İstanbul, Erdoğan ve Çığlık ile Öğün Şölen Güneş Bütün Düşünce Özgürlük Çeşitleri Oluşturur.";
@@ -168,4 +168,59 @@ fn test_latin_extended_a_folding_boundaries_and_anti_swamp() {
     assert_eq!(norm_xxh3_64("Łódź"), norm_xxh3_64("Lodz"));
     assert_eq!(norm_xxh3_64("Zürich"), norm_xxh3_64("Zurich"));
     assert_eq!(norm_xxh3_64("Dvořák"), norm_xxh3_64("dvorak"));
+}
+
+#[test]
+fn test_phase1_core_units_text_and_decimals() {
+    // Latin Extended-A U+017F and extended HTML/Wiki artifact filtering
+    assert!(is_valid_en_text("ſingle".as_bytes()));
+    assert_eq!(fold_latin_to_ascii_lower("ſingle"), "single");
+    for bad in [
+        "1815&ndash;1852",
+        "Wait&mdash;what",
+        "x &lt; y",
+        "'''bold'''",
+        "Fact <ref name=\"a\">x</ref>",
+        "{| class=\"wikitable\"",
+    ] {
+        assert!(!is_valid_en_text(bad.as_bytes()), "should reject wiki/html leak: {bad}");
+    }
+
+    // Expanded SI units (Omega, A, mol, cd, Hz, V, cm^2, mm^2, cm^3, mm^3)
+    for (u_str, expected_canon) in [
+        ("Ω", "Ω"),
+        ("Ω", "Ω"),
+        ("ohm", "Ω"),
+        ("kΩ", "kΩ"),
+        ("A", "A"),
+        ("mA", "mA"),
+        ("mol", "mol"),
+        ("cd", "cd"),
+        ("Hz", "Hz"),
+        ("MHz", "MHz"),
+        ("V", "V"),
+        ("cm²", "cm^2"),
+        ("mm²", "mm^2"),
+        ("cm³", "cm^3"),
+        ("mm³", "mm^3"),
+    ] {
+        let u = parse_unit(u_str).unwrap_or_else(|e| panic!("failed parsing unit {u_str}: {e:?}"));
+        assert_eq!(u.canonical, expected_canon);
+    }
+
+    // scale_only_to_si_rational does NOT add +273.15 K offset for degC/degF tolerances
+    let deg_c = parse_unit("degC").unwrap();
+    let tol_c = scale_only_to_si_rational(1, 1, deg_c).unwrap();
+    assert_eq!((tol_c.num, tol_c.den), (1, 1));
+    let deg_f = parse_unit("degF").unwrap();
+    let tol_f = scale_only_to_si_rational(9, 1, deg_f).unwrap();
+    assert_eq!((tol_f.num, tol_f.den), (5, 1));
+
+    // Scientific notation and strict thousands-comma validation
+    assert_eq!(parse_decimal_rational("1.5e6").unwrap(), (1_500_000, 1));
+    assert_eq!(parse_decimal_rational("2.5E-3").unwrap(), (1, 400));
+    assert_eq!(parse_decimal_rational("1,250.5").unwrap(), (2501, 2));
+    assert!(parse_decimal_rational("1,2,3").is_err());
+    assert!(parse_decimal_rational(",500").is_err());
+    assert!(parse_decimal_rational("1.2,3").is_err());
 }

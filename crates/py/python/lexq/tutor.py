@@ -3,7 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import diagnose_and_coach, generate_drill, prompt_fingerprint
+from . import compute_grpo_reward, diagnose_and_coach, generate_drill, prompt_fingerprint
+
+
+def _is_direct_spec(spec: dict[str, Any]) -> bool:
+    return "ConstraintBundle" in spec or "StrictJsonSchema" in spec
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,9 @@ class DistillRecord:
     family: str
     tier: int
     source: str  # "clean_first_try" | "tutor_distilled_turn2" | "tutor_free_drill"
+    steps: list[str] = field(default_factory=list)
+    verifier_spec: dict[str, Any] | None = None
+    answer_style: str = "labeled"
 
 
 @dataclass
@@ -86,6 +93,7 @@ class MasteryExamSession:
         self._answered_drill_indices: set[int] = set()
         self.seen_fps: set[int] = {prompt_fingerprint(str(item["prompt"]))}
         self.distill_records: list[DistillRecord] = []
+        self._pending_distill: list[DistillRecord] = []
 
     @property
     def episode_reward(self) -> float:
@@ -99,8 +107,53 @@ class MasteryExamSession:
         spec: dict[str, Any],
         steps: list[str] | None,
     ) -> tuple[bool, dict[str, Any]]:
+        rew = compute_grpo_reward(response, spec, steps)
         hint = diagnose_and_coach(response, spec, steps)
-        return (not hint["needs_coaching"]), hint
+        is_direct = _is_direct_spec(spec)
+        prm_ok = is_direct or (
+            steps is not None
+            and len(steps) >= 2
+            and float(rew.get("prm_score", 0.0)) >= 0.90
+        )
+        ok = (
+            not hint.get("needs_coaching", False)
+            and bool(rew.get("outcome_ok", False))
+            and bool(rew.get("format_ok", False))
+            and prm_ok
+        )
+        if not ok and not hint.get("needs_coaching", False):
+            err_kind = str(rew.get("error_kind", "LowPrmScore"))
+            if not prm_ok and err_kind == "None":
+                err_kind = "LowPrmScore"
+            hint = {
+                **hint,
+                "needs_coaching": True,
+                "error_kind": err_kind,
+                "first_error_step": rew.get("first_error_step"),
+                "coach_prompt": (
+                    hint.get("coach_prompt")
+                    or "Provide at least 2 verified reasoning steps (prm_score >= 0.90) matching your final answer."
+                ),
+            }
+        return ok, hint
+
+    def _make_distill_record(
+        self,
+        item: dict[str, Any],
+        response: str,
+        steps: list[str] | None,
+        source: str,
+    ) -> DistillRecord:
+        return DistillRecord(
+            prompt=str(item["prompt"]),
+            response=response,
+            family=self.family,
+            tier=self.tier,
+            source=source,
+            steps=list(steps) if steps is not None else [],
+            verifier_spec=item.get("verifier_spec"),
+            answer_style=str(item.get("answer_style", "labeled")),
+        )
 
     def _build_retry_prompt(self, prompt: str, coach_prompt: str) -> str:
         return (
@@ -141,12 +194,8 @@ class MasteryExamSession:
             self.raw_reward = self.cfg.clean_first_try_reward
             self.status = "PASSED_CLEAN"
             self.distill_records.append(
-                DistillRecord(
-                    prompt=str(self.active_item["prompt"]),
-                    response=response,
-                    family=self.family,
-                    tier=self.tier,
-                    source="clean_first_try",
+                self._make_distill_record(
+                    self.active_item, response, steps, "clean_first_try"
                 )
             )
             return TurnOutcome(
@@ -180,6 +229,7 @@ class MasteryExamSession:
             response, self.active_item["verifier_spec"], steps
         )
         if not ok:
+            self._pending_distill.clear()
             self.raw_reward += self.cfg.tutor_fix_fail_penalty
             self.status = "FAILED_TUTOR_RETRY"
             return TurnOutcome(
@@ -196,28 +246,25 @@ class MasteryExamSession:
             if self.round <= 1
             else self.cfg.tutor_fix_round2_reward
         )
-        self.raw_reward += fix_rew
-
-        # Context Distillation: keep (question, clean Turn-2 solution) and discard Turn-1 fail + hint
-        self.distill_records.append(
-            DistillRecord(
-                prompt=str(self.active_item["prompt"]),
-                response=response,
-                family=self.family,
-                tier=self.tier,
-                source="tutor_distilled_turn2",
-            )
-        )
-
         drills = self._spawn_drill()
         if not drills:
-            self.status = "PASSED_MASTERY"
+            self._pending_distill.clear()
+            self.raw_reward += fix_rew
+            self.status = "FAILED_NO_DRILLS"
             return TurnOutcome(
                 status=self.status,
                 step_reward=fix_rew,
                 episode_reward=self.episode_reward,
                 drill_questions=[],
             )
+
+        self.raw_reward += fix_rew
+        # Context Distillation: stage (question, clean Turn-2 solution) and commit only on PASSED_MASTERY.
+        self._pending_distill.append(
+            self._make_distill_record(
+                self.active_item, response, steps, "tutor_distilled_turn2"
+            )
+        )
 
         self.status = "MASTERY_DRILL"
         return TurnOutcome(
@@ -236,10 +283,11 @@ class MasteryExamSession:
             raise IndexError(f"drill_idx {drill_idx} out of range")
         if drill_idx in self._answered_drill_indices:
             raise ValueError(f"drill_idx {drill_idx} already answered")
-        self._answered_drill_indices.add(drill_idx)
 
         q = self.drill_questions[drill_idx]
         ok, hint = self._evaluate_with_prm(response, q["verifier_spec"], steps)
+        self._answered_drill_indices.add(drill_idx)
+
         actual_k = len(self.drill_questions)
         step_rew = (
             self.cfg.per_drill_pass(actual_k) if ok else self.cfg.per_drill_fail(actual_k)
@@ -248,14 +296,8 @@ class MasteryExamSession:
         self.drill_results.append((q, ok, hint))
 
         if ok:
-            self.distill_records.append(
-                DistillRecord(
-                    prompt=str(q["prompt"]),
-                    response=response,
-                    family=self.family,
-                    tier=self.tier,
-                    source="tutor_free_drill",
-                )
+            self._pending_distill.append(
+                self._make_distill_record(q, response, steps, "tutor_free_drill")
             )
 
         if len(self.drill_results) < actual_k:
@@ -273,6 +315,8 @@ class MasteryExamSession:
             if not passed
         ]
         if not failed_pairs:
+            self.distill_records.extend(self._pending_distill)
+            self._pending_distill.clear()
             self.status = "PASSED_MASTERY"
             return TurnOutcome(
                 status=self.status,
@@ -297,6 +341,7 @@ class MasteryExamSession:
                 ),
             )
 
+        self._pending_distill.clear()
         self.status = "FAILED_MAX_ROUNDS"
         return TurnOutcome(
             status=self.status,

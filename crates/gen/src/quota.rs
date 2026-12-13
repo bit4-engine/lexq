@@ -32,6 +32,7 @@ pub struct StreamManifest {
     pub pack_version: Option<u32>,
     pub pack_payload_xxh3_64: Option<String>,
     pub shards: Vec<String>,
+    pub verify_shards: Vec<String>,
     pub by_pillar: BTreeMap<String, u64>,
     pub by_family: BTreeMap<String, u64>,
     pub by_tier: BTreeMap<String, u64>,
@@ -84,6 +85,13 @@ impl StreamManifest {
         }
         out.push_str(",\n  \"shards\": [");
         for (i, s) in self.shards.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_json_str(&mut out, s);
+        }
+        out.push_str("],\n  \"verify_shards\": [");
+        for (i, s) in self.verify_shards.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }

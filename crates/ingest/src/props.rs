@@ -81,17 +81,21 @@ pub fn find_prop(pid: u32) -> Option<&'static PropDef> {
 /// Map common Wikidata `P31` instance-of QIDs or explicit `entity_type` string labels to `type_mask`.
 pub fn map_type_from_str(s: &str) -> u32 {
     match s.trim().to_ascii_lowercase().as_str() {
-        "person" | "human" | "q5" => TYPE_PERSON,
-        "city" | "q515" | "q486972" => TYPE_PLACE | SUBTYPE_CITY,
-        "country" | "q6256" => TYPE_PLACE | SUBTYPE_COUNTRY,
+        "person" | "human" | "q5" | "q483501" | "q82955" | "q36180" => TYPE_PERSON,
+        "city" | "q515" | "q486972" | "q1549591" | "q5119" | "q3957" | "q532" => {
+            TYPE_PLACE | SUBTYPE_CITY
+        }
+        "country" | "q6256" | "q3624078" | "q7275" => TYPE_PLACE | SUBTYPE_COUNTRY,
         "continent" | "q5107" => TYPE_PLACE | SUBTYPE_CONTINENT,
-        "building" | "structure" | "q41176" => TYPE_PLACE | SUBTYPE_STRUCTURE,
-        "river" | "mountain" | "q4022" | "q8502" => TYPE_PLACE | SUBTYPE_NATURAL_GEO,
-        "place" => TYPE_PLACE,
+        "building" | "structure" | "q41176" | "q12280" => TYPE_PLACE | SUBTYPE_STRUCTURE,
+        "river" | "mountain" | "q4022" | "q8502" | "q23442" | "q165" | "q23397" => {
+            TYPE_PLACE | SUBTYPE_NATURAL_GEO
+        }
+        "place" | "q82794" => TYPE_PLACE,
         "org" | "organization" | "institution" | "university" | "company" | "q43229"
-        | "q3918" | "q4830453" | "q783794" => TYPE_ORG,
+        | "q3918" | "q4830453" | "q783794" | "q215380" | "q7278" => TYPE_ORG,
         "work" | "book" | "film" | "novel" | "album" | "painting" | "q571" | "q11424"
-        | "q7725634" | "q482994" => TYPE_WORK,
+        | "q7725634" | "q482994" | "q134556" | "q7889" => TYPE_WORK,
         "event" | "war" | "battle" | "expedition" | "q1190554" | "q198" | "q178561" => TYPE_EVENT,
         "taxon" | "species" | "q16521" | "q7432" => TYPE_TAXON,
         "chemical" | "element" | "compound" | "q11344" | "q11173" => TYPE_CHEMICAL,
@@ -101,17 +105,17 @@ pub fn map_type_from_str(s: &str) -> u32 {
         "language" | "q34770" | "q33742" => TYPE_LANGUAGE,
         "award" | "prize" | "q618779" | "q7191" => TYPE_AWARD,
         "sport_team" | "q476028" => TYPE_SPORT_TEAM,
-        "product" | "software" | "vehicle" | "q2424752" | "q7397" => TYPE_PRODUCT,
+        "product" | "software" | "vehicle" | "q2424752" | "q7397" | "q17155032" => TYPE_PRODUCT,
         _ => 0,
     }
 }
 
-/// Map Wikidata unit URI/QID or unit symbol to `lexq-core::units` `unit_id` (`0..=67`).
+/// Map Wikidata unit URI/QID or unit symbol to `lexq-core::units` `unit_id`.
 pub fn map_wikidata_unit_id(raw: &str) -> u16 {
     let trimmed = raw.trim();
     let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
     match tail {
-        "1" | "" => 0,
+        "1" | "" | "Q199" => 0,
         "Q11570" => 1,   // kg
         "Q41803" => 2,   // g
         "Q191118" => 3,  // tonne
@@ -127,8 +131,11 @@ pub fn map_wikidata_unit_id(raw: &str) -> u16 {
         "Q25343" => 25,  // m^2
         "Q712226" => 26, // km^2
         "Q35852" => 27,  // ha
+        "Q2489298" => 29, // cm^2
         "Q25517" => 30,  // m^3
         "Q11582" => 31,  // L
+        "Q2332346" => 32, // mL
+        "Q1022113" => 35, // cm^3
         "Q11574" => 40,  // s
         "Q7727" => 41,   // min
         "Q25235" => 42,  // hour
@@ -136,9 +143,23 @@ pub fn map_wikidata_unit_id(raw: &str) -> u16 {
         "Q577" => 44,    // year
         "Q182429" => 45, // m/s
         "Q180154" => 46, // km/h
+        "Q128822" => 48, // knots
+        "Q44395" => 50,  // Pa
+        "Q212924" => 52, // bar
+        "Q2072578" => 53, // atm
+        "Q626299" => 54, // psi
+        "Q25269" => 55,  // J
+        "Q25236" => 60,  // W
+        "Q21061369" => 61, // kW
         "Q11579" => 63,  // K
         "Q25267" => 64,  // degC
         "Q42289" => 65,  // degF
+        "Q47083" => 70,  // Ω
+        "Q25406" => 74,  // A
+        "Q41509" => 78,  // mol
+        "Q83216" => 80,  // cd
+        "Q39369" => 81,  // Hz
+        "Q25250" => 85,  // V
         other => parse_unit(other).map(|u| u.id).unwrap_or(0),
     }
 }

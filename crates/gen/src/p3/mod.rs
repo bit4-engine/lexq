@@ -60,10 +60,24 @@ pub fn format_claim_value(pack: &KnowledgePack, c: &ClaimRec) -> Option<(String,
             if c.val_b <= 0 {
                 Some((c.val_a.to_string(), Vec::new()))
             } else {
-                let scale = 10i64.checked_pow(c.val_b as u32)?;
-                let whole = c.val_a / scale;
-                let frac = (c.val_a % scale).abs();
-                Some((format!("{whole}.{frac}"), Vec::new()))
+                let width = c.val_b as usize;
+                let scale = 10i128.checked_pow(c.val_b as u32)?;
+                let abs_v = (c.val_a as i128).abs();
+                let whole = abs_v / scale;
+                let frac = abs_v % scale;
+                let sign = if c.val_a < 0 && abs_v > 0 { "-" } else { "" };
+                if frac == 0 {
+                    Some((format!("{sign}{whole}"), Vec::new()))
+                } else {
+                    let mut s = format!("{sign}{whole}.{frac:0width$}");
+                    while s.ends_with('0') {
+                        s.pop();
+                    }
+                    if s.ends_with('.') {
+                        s.pop();
+                    }
+                    Some((s, Vec::new()))
+                }
             }
         }
         VAL_KIND_DATE_ISO => {
@@ -83,19 +97,11 @@ pub fn format_claim_value(pack: &KnowledgePack, c: &ClaimRec) -> Option<(String,
         }
         VAL_KIND_QTY => {
             let u = unit_by_id(c.unit_id)?;
-            let val_str = if c.val_b <= 1 {
-                if u.canonical.is_empty() {
-                    c.val_a.to_string()
-                } else {
-                    format!("{} {}", c.val_a, u.canonical)
-                }
+            let num_str = format_clean_qty_number(c.val_a as i128, c.val_b.max(1) as u128);
+            let val_str = if u.canonical.is_empty() {
+                num_str
             } else {
-                let f = (c.val_a as f64) / (c.val_b as f64);
-                if u.canonical.is_empty() {
-                    format!("{f}")
-                } else {
-                    format!("{f} {}", u.canonical)
-                }
+                format!("{num_str} {}", u.canonical)
             };
             Some((val_str, Vec::new()))
         }
@@ -194,7 +200,11 @@ fn gen_world_clean_summary(
                 template_id: (doc.page_id % 100) as u16,
                 answer_style: AnswerStyle::Natural,
                 approx_tokens: 0,
-                rule_tags: vec!["world_clean_summary", "wiki_lead_prose"],
+                rule_tags: if mode == GenMode::Pretrain {
+                    vec!["world_clean_summary", "wiki_lead_prose", "pretrain_prose"]
+                } else {
+                    vec!["world_clean_summary", "wiki_lead_prose"]
+                },
                 prompt,
                 response: response.clone(),
                 steps: Vec::new(),
@@ -211,6 +221,7 @@ fn gen_world_clean_summary(
                     require_acrostic: None,
                     require_sorted: false,
                     ending_punct: None,
+                    forbid_markdown_bullets: false,
                 },
                 verified: false,
             };
@@ -678,37 +689,42 @@ fn gen_world_quant_compare(
                 if let Some(au) = alt_u
                     && let Ok(conv) = sb.mul_scalar_ratio(au.scale_den, au.scale_num.unsigned_abs())
                 {
-                    (format_ratio(conv.num, conv.den), au.canonical)
+                    (format_clean_qty_number(conv.num, conv.den), au.canonical)
                 } else {
-                    (format_ratio(b.num, b.den), ub.canonical)
+                    (format_clean_qty_number(b.num, b.den), ub.canonical)
                 }
             } else {
-                (format_ratio(b.num, b.den), ub.canonical)
+                (format_clean_qty_number(b.num, b.den), ub.canonical)
             };
+            let a_disp_val = format_clean_qty_number(a.num, a.den);
 
             let mut prompt = match rng.gen_range_usize(4) {
                 0 => format!(
-                    "Comparing verified quantities for `{pl}`: {a_name} has {} {} and {b_name} has {b_disp_val} {b_disp_unit}. Which entity has the larger {pl}?",
-                    format_ratio(a.num, a.den), ua.canonical,
+                    "Comparing verified quantities for `{pl}`: {a_name} has {a_disp_val} {} and {b_name} has {b_disp_val} {b_disp_unit}. Which entity has the larger {pl}?",
+                    ua.canonical,
                 ),
                 1 => format!(
-                    "Unit Comparison (`{pl}`): {a_name} measures {} {}, whereas {b_name} measures {b_disp_val} {b_disp_unit}. Which one is greater?",
-                    format_ratio(a.num, a.den), ua.canonical,
+                    "Unit Comparison (`{pl}`): {a_name} measures {a_disp_val} {}, whereas {b_name} measures {b_disp_val} {b_disp_unit}. Which one is greater?",
+                    ua.canonical,
                 ),
                 2 => format!(
-                    "Normalize units for `{pl}` and determine the larger value: {a_name} ({} {}) vs {b_name} ({b_disp_val} {b_disp_unit}).",
-                    format_ratio(a.num, a.den), ua.canonical,
+                    "Normalize units for `{pl}` and determine the larger value: {a_name} ({a_disp_val} {}) vs {b_name} ({b_disp_val} {b_disp_unit}).",
+                    ua.canonical,
                 ),
                 _ => format!(
-                    "Between {a_name} ({} {}) and {b_name} ({b_disp_val} {b_disp_unit}), which has the greater `{pl}`?",
-                    format_ratio(a.num, a.den), ua.canonical,
+                    "Between {a_name} ({a_disp_val} {}) and {b_name} ({b_disp_val} {b_disp_unit}), which has the greater `{pl}`?",
+                    ua.canonical,
                 ),
             };
             if mode == GenMode::Rlvr {
                 prompt.push_str(" End with a final line: Final answer: <entity>");
             }
             let steps = vec![
-                format!("Unit: convert {a_name} ({} {}) and {b_name} ({b_disp_val} {b_disp_unit}) to common SI base.", format_ratio(a.num, a.den), ua.canonical),
+                format!(
+                    "Unit: {} {a_disp_val} {} and {b_disp_val} {b_disp_unit} to SI base.",
+                    if mode == GenMode::Pretrain { "scale ratio converts" } else { "convert" },
+                    ua.canonical
+                ),
                 format!("Unit: {winner} holds the greater {pl}."),
             ];
             let tail = match eff_style {
@@ -751,42 +767,29 @@ fn gen_world_quant_compare(
             .iter()
             .find(|u| u.dim == ua.dim && !u.is_affine() && u.scale_num == 1 && u.scale_den == 1)?;
 
-        let ans_str = if diff_si.den == 1 {
-            if base_unit.canonical.is_empty() {
-                diff_si.num.to_string()
-            } else {
-                format!("{} {}", diff_si.num, base_unit.canonical)
-            }
-        } else {
-            let f = (diff_si.num as f64) / (diff_si.den as f64);
-            if base_unit.canonical.is_empty() {
-                format!("{f:.4}")
-            } else {
-                format!("{f:.4} {}", base_unit.canonical)
-            }
-        };
+        let diff_num = format_clean_qty_number(diff_si.num, diff_si.den);
         let exact_ans = if base_unit.canonical.is_empty() {
-            format!("{}/{}", diff_si.num, diff_si.den)
-        } else if diff_si.den == 1 {
-            format!("{} {}", diff_si.num, base_unit.canonical)
+            diff_num
         } else {
-            format!("{}/{} {}", diff_si.num, diff_si.den, base_unit.canonical)
+            format!("{diff_num} {}", base_unit.canonical)
         };
+        let a_disp = format_clean_qty_number(a.num, a.den);
+        let b_disp = format_clean_qty_number(b.num, b.den);
 
         let mut prompt = match rng.gen_range_usize(3) {
             0 => format!(
-                "Compute the absolute difference in `{pl}` between {a_name} ({} {}) and {b_name} ({} {}) expressed in {}.",
-                format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical,
+                "Compute the absolute difference in `{pl}` between {a_name} ({a_disp} {}) and {b_name} ({b_disp} {}) expressed in {}.",
+                ua.canonical, ub.canonical,
                 if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical }
             ),
             1 => format!(
-                "Unit Arithmetic (`{pl}`): Find |{a_name} - {b_name}| in {} given {a_name} = {} {} and {b_name} = {} {}.",
+                "Unit Arithmetic (`{pl}`): Find |{a_name} - {b_name}| in {} given {a_name} = {a_disp} {} and {b_name} = {b_disp} {}.",
                 if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical },
-                format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical,
+                ua.canonical, ub.canonical,
             ),
             _ => format!(
-                "Convert both `{pl}` measurements ({a_name}: {} {}; {b_name}: {} {}) into {} and report their positive difference.",
-                format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical,
+                "Convert both `{pl}` measurements ({a_name}: {a_disp} {}; {b_name}: {b_disp} {}) into {} and report their positive difference.",
+                ua.canonical, ub.canonical,
                 if base_unit.canonical.is_empty() { "dimensionless count" } else { base_unit.canonical }
             ),
         };
@@ -794,7 +797,7 @@ fn gen_world_quant_compare(
             prompt.push_str(" End with a final line: Final answer: <number unit>");
         }
         let steps = vec![
-            format!("Unit: normalize {} {} and {} {} to SI.", format_ratio(a.num, a.den), ua.canonical, format_ratio(b.num, b.den), ub.canonical),
+            format!("Unit: normalize {a_disp} {} and {b_disp} {} to SI.", ua.canonical, ub.canonical),
             format!("Unit: exact absolute difference is {exact_ans}."),
         ];
         let tail = match eff_style {
@@ -804,7 +807,6 @@ fn gen_world_quant_compare(
         let mut response = steps.join("\n");
         response.push('\n');
         response.push_str(&tail);
-        let _ = ans_str;
 
         let mut sample = SyntheticSample {
             id,
@@ -843,7 +845,13 @@ fn gen_world_quant_compare(
     let src_u = unit_by_id(qf.unit_id)?;
     let alts: Vec<_> = UNIT_REGISTRY
         .iter()
-        .filter(|u| u.dim == src_u.dim && u.id != src_u.id && !u.is_affine() && !src_u.is_affine())
+        .filter(|u| {
+            u.dim == src_u.dim
+                && u.id != src_u.id
+                && !u.is_affine()
+                && !src_u.is_affine()
+                && !u.canonical.is_empty()
+        })
         .collect();
     if alts.is_empty() {
         return None;
@@ -855,31 +863,29 @@ fn gen_world_quant_compare(
         .ok()?;
     let ent_name = pack.str_at(ents[qf.ent_idx as usize].label);
     let pl = prop_label(pack, qf.pid);
-    let exact_ans = if in_dst.den == 1 {
-        format!("{} {}", in_dst.num, dst_u.canonical)
-    } else {
-        format!("{}/{} {}", in_dst.num, in_dst.den, dst_u.canonical)
-    };
+    let qf_disp = format_clean_qty_number(qf.num, qf.den);
+    let dst_disp = format_clean_qty_number(in_dst.num, in_dst.den);
+    let exact_ans = format!("{dst_disp} {}", dst_u.canonical);
 
     let mut prompt = match rng.gen_range_usize(3) {
         0 => format!(
-            "Convert {} {pl} from {} {} into {}.",
-            possessive(ent_name), format_ratio(qf.num, qf.den), src_u.canonical, dst_u.canonical
+            "Convert {} {pl} from {qf_disp} {} into {}.",
+            possessive(ent_name), src_u.canonical, dst_u.canonical
         ),
         1 => format!(
-            "SI Unit Conversion: Express {} {pl} ({} {}) in {}.",
-            possessive(ent_name), format_ratio(qf.num, qf.den), src_u.canonical, dst_u.canonical
+            "SI Unit Conversion: Express {} {pl} ({qf_disp} {}) in {}.",
+            possessive(ent_name), src_u.canonical, dst_u.canonical
         ),
         _ => format!(
-            "Given {} {pl} equals {} {}, convert this measurement to {}.",
-            possessive(ent_name), format_ratio(qf.num, qf.den), src_u.canonical, dst_u.canonical
+            "Given {} {pl} equals {qf_disp} {}, convert this measurement to {}.",
+            possessive(ent_name), src_u.canonical, dst_u.canonical
         ),
     };
     if mode == GenMode::Rlvr {
         prompt.push_str(" End with a final line: Final answer: <value unit>");
     }
     let steps = vec![
-        format!("Unit: source value is {} {}.", format_ratio(qf.num, qf.den), src_u.canonical),
+        format!("Unit: source value is {qf_disp} {}.", src_u.canonical),
         format!("Unit: converting to {} gives {exact_ans}.", dst_u.canonical),
     ];
     let tail = match eff_style {
@@ -909,19 +915,14 @@ fn gen_world_quant_compare(
         steps,
         final_answer: exact_ans,
         verifier_spec: VerifierSpec::ExactQty {
-            expected_num: si.num,
-            expected_den: si.den,
-            unit: UNIT_REGISTRY
-                .iter()
-                .find(|u| u.dim == src_u.dim && !u.is_affine() && u.scale_num == 1 && u.scale_den == 1)
-                .map(|u| u.canonical)
-                .unwrap_or("")
-                .to_owned(),
+            expected_num: in_dst.num,
+            expected_den: in_dst.den,
+            unit: dst_u.canonical.to_owned(),
             rel_tol_num: 1,
             rel_tol_den: 10_000,
             abs_tol_num: 0,
             abs_tol_den: 1,
-            allow_equivalent_units: true,
+            allow_equivalent_units: false,
         },
         verified: false,
     };
@@ -929,6 +930,81 @@ fn gen_world_quant_compare(
     Some(sample)
 }
 
+/// Formats `num / den` into a clean decimal string (exact for terminating
+/// decimals up to 8 fractional digits, otherwise rounded to at least 5
+/// significant fractional digits with trailing zeros trimmed).
+pub(crate) fn format_clean_qty_number(num: i128, den: u128) -> String {
+    if den == 0 || num == 0 {
+        return "0".to_owned();
+    }
+    let sign = if num < 0 { "-" } else { "" };
+    let abs_n = num.unsigned_abs();
+    let mut int_part = abs_n / den;
+    let mut rem = abs_n % den;
+    if rem == 0 {
+        return format!("{sign}{int_part}");
+    }
+
+    let mut digits: Vec<u8> = Vec::with_capacity(12);
+    let mut sig_seen = int_part > 0;
+    let mut sig_count = 0usize;
+    while rem != 0 && digits.len() < 12 {
+        let next_d = if let Some(m) = rem.checked_mul(10) {
+            rem = m % den;
+            (m / den) as u8
+        } else {
+            let q = ((rem as f64) * 10.0 / (den as f64)).floor().clamp(0.0, 9.0) as u8;
+            rem = rem.saturating_mul(10) % den;
+            q
+        };
+        if next_d != 0 {
+            sig_seen = true;
+        }
+        if sig_seen {
+            sig_count += 1;
+        }
+        digits.push(next_d);
+        if sig_seen && digits.len() >= 6 && sig_count >= 5 && rem != 0 {
+            break;
+        }
+    }
+
+    if rem != 0 {
+        let next_d = if let Some(m) = rem.checked_mul(10) {
+            (m / den) as u8
+        } else {
+            (((rem as f64) * 10.0) / (den as f64)).floor() as u8
+        };
+        if next_d >= 5 {
+            let mut carry = 1u8;
+            for d in digits.iter_mut().rev() {
+                let s = *d + carry;
+                if s >= 10 {
+                    *d = s - 10;
+                    carry = 1;
+                } else {
+                    *d = s;
+                    carry = 0;
+                    break;
+                }
+            }
+            if carry > 0 {
+                int_part += 1;
+            }
+        }
+    }
+
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        return format!("{sign}{int_part}");
+    }
+    let frac_str: String = digits.iter().map(|d| (b'0' + *d) as char).collect();
+    format!("{sign}{int_part}.{frac_str}")
+}
+
+#[allow(dead_code)]
 fn format_ratio(n: i128, d: u128) -> String {
     if d == 1 {
         n.to_string()

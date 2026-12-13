@@ -32,7 +32,7 @@ class RLVRCurriculumLoop:
 
     def record_outcomes(self, items: list[RolloutItem]) -> None:
         for item in items:
-            if item.verifier_spec is not None and item.response:
+            if item.verifier_spec is not None:
                 rew = compute_grpo_reward(item.response, item.verifier_spec, item.steps)
                 failed = not rew["outcome_ok"] or not rew["format_ok"]
             else:
@@ -41,6 +41,15 @@ class RLVRCurriculumLoop:
             if failed:
                 self.failed_rules[item.family] += 1
                 self.failed_domains[item.domain] += 1
+
+        # Bounded window decay so stale early errors do not overwhelm recent curriculum shifts.
+        if any(v > 512 for v in self.failed_rules.values()):
+            self.failed_rules = Counter(
+                {k: max(1, v // 2) for k, v in self.failed_rules.items() if v > 1}
+            )
+            self.failed_domains = Counter(
+                {k: max(1, v // 2) for k, v in self.failed_domains.items() if v > 1}
+            )
 
     def sample_hard_batch(self, shard_id: int = 0) -> list[dict[str, Any]]:
         return mine_hard_examples(

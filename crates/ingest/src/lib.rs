@@ -19,10 +19,12 @@ use lexq_core::pack::schema::{
 };
 
 use crate::conceptnet::ingest_conceptnet_stream;
-use crate::kaikki::ingest_kaikki_stream;
+use crate::kaikki::ingest_kaikki_stream_with_telemetry;
 use crate::props::CURATED_PROPERTIES;
 use crate::wiki::ingest_wiki_leads_stream;
-use crate::wikidata::{finalize_wikidata_tables, ingest_wikidata_stream};
+use crate::wikidata::{
+    WikidataTelemetry, finalize_wikidata_tables, ingest_wikidata_stream_with_telemetry,
+};
 use crate::wordnet::{WordNetBuild, ingest_wordnet_dir};
 use crate::writer::{PackWriteData, StringArenaBuilder, write_pack_atomic};
 
@@ -65,12 +67,16 @@ pub struct IngestStats {
     pub cn_edge_count: u64,
     pub string_arena_bytes: u64,
     pub payload_xxh3_64: u64,
+    pub dropped_deprecated_claims: u64,
+    pub dropped_unmapped_units: u64,
+    pub dropped_functional_dups: u64,
+    pub dropped_kaikki_form_of: u64,
 }
 
 impl IngestStats {
     pub fn to_json_string(&self) -> String {
         format!(
-            "{{\n  \"entity_count\": {},\n  \"alias_count\": {},\n  \"claim_count\": {},\n  \"wiki_doc_count\": {},\n  \"wiki_sent_count\": {},\n  \"wn_synset_count\": {},\n  \"kaikki_entry_count\": {},\n  \"cn_edge_count\": {},\n  \"string_arena_bytes\": {},\n  \"payload_xxh3_64\": \"{:016x}\"\n}}\n",
+            "{{\n  \"entity_count\": {},\n  \"alias_count\": {},\n  \"claim_count\": {},\n  \"wiki_doc_count\": {},\n  \"wiki_sent_count\": {},\n  \"wn_synset_count\": {},\n  \"kaikki_entry_count\": {},\n  \"cn_edge_count\": {},\n  \"string_arena_bytes\": {},\n  \"dropped_deprecated_claims\": {},\n  \"dropped_unmapped_units\": {},\n  \"dropped_functional_dups\": {},\n  \"dropped_kaikki_form_of\": {},\n  \"payload_xxh3_64\": \"{:016x}\"\n}}\n",
             self.entity_count,
             self.alias_count,
             self.claim_count,
@@ -80,6 +86,10 @@ impl IngestStats {
             self.kaikki_entry_count,
             self.cn_edge_count,
             self.string_arena_bytes,
+            self.dropped_deprecated_claims,
+            self.dropped_unmapped_units,
+            self.dropped_functional_dups,
+            self.dropped_kaikki_form_of,
             self.payload_xxh3_64
         )
     }
@@ -103,11 +113,11 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
         });
     }
 
-    let staged_entities = if let Some(ref wd_path) = cfg.wikidata_path {
+    let (staged_entities, wd_telem) = if let Some(ref wd_path) = cfg.wikidata_path {
         flags |= FLAG_WIKIDATA;
-        ingest_wikidata_stream(wd_path, cfg.min_sitelinks, cfg.max_entities)?
+        ingest_wikidata_stream_with_telemetry(wd_path, cfg.min_sitelinks, cfg.max_entities)?
     } else {
-        Vec::new()
+        (Vec::new(), WikidataTelemetry::default())
     };
 
     let (entities, aliases, claims, qid_to_idx) = if !staged_entities.is_empty() {
@@ -135,12 +145,13 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
         }
     };
 
-    let (kaikki_entries, kaikki_senses) = if let Some(ref kk_path) = cfg.kaikki_path {
-        flags |= FLAG_KAIKKI;
-        ingest_kaikki_stream(kk_path, &wn_build.lemma_lookup, &mut arena)?
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (kaikki_entries, kaikki_senses, dropped_kaikki_form_of) =
+        if let Some(ref kk_path) = cfg.kaikki_path {
+            flags |= FLAG_KAIKKI;
+            ingest_kaikki_stream_with_telemetry(kk_path, &wn_build.lemma_lookup, &mut arena)?
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
 
     let cn_edges = if let Some(ref cn_path) = cfg.conceptnet_path {
         flags |= FLAG_CONCEPTNET;
@@ -178,6 +189,10 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
         cn_edge_count: cn_edges.len() as u64,
         string_arena_bytes: arena.bytes().len() as u64,
         payload_xxh3_64,
+        dropped_deprecated_claims: wd_telem.dropped_deprecated_claims,
+        dropped_unmapped_units: wd_telem.dropped_unmapped_units,
+        dropped_functional_dups: wd_telem.dropped_functional_dups,
+        dropped_kaikki_form_of,
     };
 
     let stats_path = cfg.out_path.with_file_name("pack_stats.json");

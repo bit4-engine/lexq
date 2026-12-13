@@ -1,3 +1,5 @@
+use lexq_core::{PackSplit, SplitMix64};
+
 #[derive(Debug, Clone, Copy)]
 pub struct DomainSkin {
     pub id: &'static str,
@@ -535,3 +537,20 @@ pub const SKINS: &[DomainSkin] = &[
         ],
     },
 ];
+
+pub fn pick_skin_for_split(rng: &mut SplitMix64, split: PackSplit) -> (&'static DomainSkin, u16) {
+    let mut allowed = [0usize; 32];
+    let mut count = 0usize;
+    for i in 0..SKINS.len() {
+        if split.allows_pool_idx(i) && count < allowed.len() {
+            allowed[count] = i;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        let idx = rng.gen_range_usize(SKINS.len());
+        return (&SKINS[idx], idx as u16);
+    }
+    let pick = allowed[rng.gen_range_usize(count)];
+    (&SKINS[pick], pick as u16)
+}

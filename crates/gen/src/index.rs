@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use lexq_core::KnowledgePack;
+use lexq_core::{KnowledgePack, PackSplit};
 use lexq_core::pack::schema::{
     CN_REL_ANTONYM, CN_REL_AT_LOCATION, CN_REL_CAPABLE_OF, CN_REL_DISTINCT_FROM,
     CN_REL_MADE_OF, CN_REL_NOT_CAPABLE_OF, CN_REL_NOT_HAS_PROPERTY, CN_REL_NOT_USED_FOR,
@@ -82,6 +82,10 @@ pub(crate) fn pos_bucket_idx(pos: u8) -> usize {
 
 impl PackGenIndex {
     pub fn build(pack: &KnowledgePack) -> Self {
+        Self::build_with_split(pack, PackSplit::All)
+    }
+
+    pub fn build_with_split(pack: &KnowledgePack, split: PackSplit) -> Self {
         let mut wn_chains = Vec::new();
         let mut wn_persons = Vec::new();
         let mut wn_artifacts = Vec::new();
@@ -169,6 +173,12 @@ impl PackGenIndex {
 
         // Pillar 3 & Pillar 4 single pass over entities
         let ents = pack.entities();
+        let ent_len = ents.len();
+        let ent_allowed = |idx: usize| -> bool {
+            ents.get(idx)
+                .is_some_and(|e| split.allows_entity_qid(e.qid_num, ent_len))
+        };
+        let strict_subgraph = ent_len >= 5_000;
         let mut summary_entities = Vec::new();
         let mut date_facts = Vec::new();
         let mut two_hop_chains = Vec::new();
@@ -178,6 +188,9 @@ impl PackGenIndex {
         let mut siblings_by_type: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
 
         for (a_idx, ent) in ents.iter().enumerate() {
+            if !split.allows_entity_qid(ent.qid_num, ent_len) {
+                continue;
+            }
             let ent_u32 = a_idx as u32;
             let coarse = ent.type_mask & COARSE_TYPE_MASK;
             let sub = ent.type_mask & SUBTYPE_MASK;
@@ -232,7 +245,11 @@ impl PackGenIndex {
                         .property_meta(c.prop_pid)
                         .is_some_and(|m| m.is_functional == 1);
                     let b_idx = c.val_a as usize;
-                    if p1_func && b_idx != a_idx && b_idx < ents.len() {
+                    if p1_func
+                        && b_idx != a_idx
+                        && b_idx < ent_len
+                        && (!strict_subgraph || ent_allowed(b_idx))
+                    {
                         let b_ent = &ents[b_idx];
                         for c2 in pack.entity_claims(b_ent) {
                             if c2.val_kind != VAL_KIND_ENTITY_IDX {
@@ -242,7 +259,12 @@ impl PackGenIndex {
                                 .property_meta(c2.prop_pid)
                                 .is_some_and(|m| m.is_functional == 1);
                             let c_idx = c2.val_a as usize;
-                            if p2_func && c_idx != b_idx && c_idx != a_idx && c_idx < ents.len() {
+                            if p2_func
+                                && c_idx != b_idx
+                                && c_idx != a_idx
+                                && c_idx < ent_len
+                                && (!strict_subgraph || ent_allowed(c_idx))
+                            {
                                 two_hop_chains.push((
                                     ent_u32,
                                     c.prop_pid,
@@ -293,8 +315,17 @@ impl PackGenIndex {
 
         let mut docs_with_entity = Vec::new();
         let mut wiki_lead_docs = Vec::new();
-        let ent_len = ents.len();
-        for (doc_idx, doc) in pack.wiki_docs().iter().enumerate() {
+        let all_docs = pack.wiki_docs();
+        let doc_len = all_docs.len();
+        for (doc_idx, doc) in all_docs.iter().enumerate() {
+            let doc_allowed = if (doc.entity_idx as usize) < ent_len {
+                split.allows_entity_qid(ents[doc.entity_idx as usize].qid_num, ent_len)
+            } else {
+                split.allows_doc_id(doc.page_id, doc_len)
+            };
+            if !doc_allowed {
+                continue;
+            }
             if (doc.entity_idx as usize) < ent_len && doc.sent_len > 0 {
                 docs_with_entity.push(doc_idx as u32);
             }

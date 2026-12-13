@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
-use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
+use lexq_core::units::{parse_decimal_rational, parse_unit, scale_only_to_si_rational, to_si_rational};
 use lexq_core::{
     RationalQty, contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
-    count_words_bytes, fold_latin_to_ascii_lower, fold_latin_to_ascii_lower_into,
+    count_words_bytes, fold_latin_char, fold_latin_to_ascii_lower, fold_latin_to_ascii_lower_into,
     has_forbidden_tag, is_valid_en_text,
 };
 
@@ -80,9 +80,24 @@ pub fn verify_with_steps(
                         res.outcome_ok = false;
                         res.error_kind = sc.error_kind;
                     }
+        } else if !spec.is_direct_output() {
+            res.prm_score = 0.0;
         }
+    } else if !spec.is_direct_output() {
+        res.prm_score = 0.0;
     }
     res
+}
+
+fn json_val_has_forbidden_tag(val: &JsonVal) -> bool {
+    match val {
+        JsonVal::Str(s) => has_forbidden_tag(s.as_bytes()),
+        JsonVal::Array(arr) => arr.iter().any(json_val_has_forbidden_tag),
+        JsonVal::Object(entries) => entries
+            .iter()
+            .any(|(k, v)| has_forbidden_tag(k.as_bytes()) || json_val_has_forbidden_tag(v)),
+        _ => false,
+    }
 }
 
 pub fn verify_bytes(
@@ -166,7 +181,14 @@ pub fn verify_bytes(
             required_keys,
             allow_extra_keys,
             exact_values,
-        } => grade_strict_json(resp_str, required_keys, *allow_extra_keys, exact_values.as_ref()),
+            require_sorted_keys,
+        } => grade_strict_json(
+            resp_str,
+            required_keys,
+            *allow_extra_keys,
+            exact_values.as_ref(),
+            *require_sorted_keys,
+        ),
         VerifierSpec::ConstraintBundle {
             min_words,
             max_words,
@@ -179,6 +201,7 @@ pub fn verify_bytes(
             require_acrostic,
             require_sorted,
             ending_punct,
+            forbid_markdown_bullets,
         } => grade_constraint_bundle(
             resp_str,
             *min_words,
@@ -192,6 +215,7 @@ pub fn verify_bytes(
             require_acrostic.as_deref(),
             *require_sorted,
             *ending_punct,
+            *forbid_markdown_bullets,
             scratch,
         ),
         VerifierSpec::ExactQty {
@@ -633,10 +657,17 @@ fn grade_key_value_map(
 }
 
 pub(crate) fn parse_kv_map(resp: &str) -> Result<BTreeMap<String, String>, (bool, LexqErrorKind)> {
-    let extracted = extract_rlvr_answer(resp, true).unwrap_or_else(|_| resp.trim().to_owned());
+    let extracted = match extract_rlvr_answer(resp, true) {
+        Ok(s) => s,
+        Err(LexqErrorKind::ParseFailure) => resp.trim().to_owned(),
+        Err(k) => return Err((false, k)),
+    };
     let s = extracted.trim();
     if s.starts_with('{') && s.ends_with('}') {
         let val = parse_json_bytes(s.as_bytes()).map_err(|_| (false, LexqErrorKind::ParseFailure))?;
+        if json_val_has_forbidden_tag(&val) {
+            return Err((false, LexqErrorKind::ForbiddenTag));
+        }
         let obj = val.as_object().ok_or((false, LexqErrorKind::SchemaViolation))?;
         let mut map = BTreeMap::new();
         for (k, v) in obj {
@@ -679,12 +710,15 @@ pub(crate) fn parse_kv_map(resp: &str) -> Result<BTreeMap<String, String>, (bool
         if let Some((k, v)) = seg.split_once('=').or_else(|| seg.split_once(':')) {
             let kt = k.trim();
             let vt = v.trim();
-            if !kt.is_empty() && !vt.is_empty() {
-                if map.contains_key(kt) {
-                    return Err((false, LexqErrorKind::SchemaViolation));
-                }
-                map.insert(kt.to_owned(), vt.to_owned());
+            if kt.is_empty() || vt.is_empty() {
+                return Err((false, LexqErrorKind::ParseFailure));
             }
+            if map.contains_key(kt) {
+                return Err((false, LexqErrorKind::SchemaViolation));
+            }
+            map.insert(kt.to_owned(), vt.to_owned());
+        } else if extracted.contains('=') || extracted.contains(':') {
+            return Err((false, LexqErrorKind::ParseFailure));
         }
     }
 
@@ -737,8 +771,12 @@ fn grade_nli_with_span(
     let p_len = passage.len();
     let s_len = span.len();
     if p_len < 160 {
-        // Ratio bypassed for short passages; must satisfy char cap and <= 1 sentence
-        if s_len > p_len.min(max_span_chars) || count_sentences_bytes(span.as_bytes()) > 1 {
+        // Ratio bypassed for single-sentence short passages; multi-sentence passages still enforce ratio cap
+        if s_len > p_len.min(max_span_chars)
+            || count_sentences_bytes(span.as_bytes()) > 1
+            || (count_sentences_bytes(passage.as_bytes()) >= 2
+                && (s_len as f64) / (p_len as f64) > max_passage_ratio.max(0.85))
+        {
             return Err((true, LexqErrorKind::SpanTooLong));
         }
     } else {
@@ -765,6 +803,7 @@ fn grade_nli_with_span(
     }
 
     // Check containment or >= 0.80 normalized token overlap against at least one gold_span
+    // (critical negation and multi-digit year/numeric tokens from gold must not be dropped).
     tokenize_norm_into(span, &mut scratch.tokens_a);
     for g in gold_spans {
         collapse_ws_into(g, false, &mut scratch.norm_b);
@@ -772,7 +811,9 @@ fn grade_nli_with_span(
             return Ok(());
         }
         tokenize_norm_into(g, &mut scratch.tokens_b);
-        if token_overlap_ratio(&scratch.tokens_a, &scratch.tokens_b) >= 0.80 {
+        if token_overlap_ratio(&scratch.tokens_a, &scratch.tokens_b) >= 0.80
+            && preserves_critical_span_tokens(&scratch.tokens_a, &scratch.tokens_b)
+        {
             return Ok(());
         }
     }
@@ -780,21 +821,38 @@ fn grade_nli_with_span(
     Err((true, LexqErrorKind::SpanNotGrounded))
 }
 
+fn preserves_critical_span_tokens(got: &[String], gold: &[String]) -> bool {
+    const NEGATIONS: &[&str] = &["not", "no", "never", "neither", "nor", "cannot", "without"];
+    for g in gold {
+        let is_crit = NEGATIONS.contains(&g.as_str())
+            || (g.len() >= 2 && g.bytes().all(|b| b.is_ascii_digit()));
+        if is_crit && !got.iter().any(|x| x == g) {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_nli_and_span(resp: &str) -> Result<(NliLabel, String), (bool, LexqErrorKind)> {
     let trimmed = resp.trim();
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-            && let Ok(val) = parse_json_bytes(&trimmed.as_bytes()[start..=end])
-                && let Some(v_str) = val.get("verdict").and_then(|x| x.as_str()) {
-                    let lbl = NliLabel::parse_wire(v_str)
-                        .ok_or((false, LexqErrorKind::ParseFailure))?;
-                    let sp = val
-                        .get("span")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    return Ok((lbl, sp));
-                }
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && let Ok(val) = parse_json_bytes(trimmed.as_bytes())
+    {
+        if json_val_has_forbidden_tag(&val) {
+            return Err((false, LexqErrorKind::ForbiddenTag));
+        }
+        if let Some(v_str) = val.get("verdict").and_then(|x| x.as_str()) {
+            let lbl = NliLabel::parse_wire(v_str)
+                .ok_or((false, LexqErrorKind::ParseFailure))?;
+            let sp = val
+                .get("span")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned();
+            return Ok((lbl, sp));
+        }
+    }
 
     let mut found_verdict: Option<NliLabel> = None;
     let mut found_span: Option<String> = None;
@@ -803,6 +861,36 @@ fn parse_nli_and_span(resp: &str) -> Result<(NliLabel, String), (bool, LexqError
         let l = line.trim();
         if l.is_empty() {
             continue;
+        }
+        if l.starts_with('{')
+            && l.ends_with('}')
+            && let Ok(val) = parse_json_bytes(l.as_bytes())
+        {
+            if json_val_has_forbidden_tag(&val) {
+                return Err((false, LexqErrorKind::ForbiddenTag));
+            }
+            if let Some(v_str) = val.get("verdict").and_then(|x| x.as_str()) {
+                let lbl = NliLabel::parse_wire(v_str)
+                    .ok_or((false, LexqErrorKind::ParseFailure))?;
+                if let Some(prev) = found_verdict
+                    && prev != lbl
+                {
+                    return Err((false, LexqErrorKind::FormatViolation));
+                }
+                found_verdict = Some(lbl);
+                let sp = val
+                    .get("span")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(ref prev_sp) = found_span
+                    && strip_outer_span_quotes(prev_sp) != strip_outer_span_quotes(&sp)
+                {
+                    return Err((false, LexqErrorKind::FormatViolation));
+                }
+                found_span = Some(sp);
+                continue;
+            }
         }
         // Check `<Label> | Span: "..."`
         if let Some((left, right)) = l.split_once('|') {
@@ -820,7 +908,13 @@ fn parse_nli_and_span(resp: &str) -> Result<(NliLabel, String), (bool, LexqError
                 .or_else(|| r_low.strip_prefix("evidence:"))
             {
                 let offset = right.trim().len() - rest.len();
-                found_span = Some(right.trim()[offset..].trim().to_owned());
+                let new_sp = right.trim()[offset..].trim().to_owned();
+                if let Some(ref prev_sp) = found_span
+                    && strip_outer_span_quotes(prev_sp) != strip_outer_span_quotes(&new_sp)
+                {
+                    return Err((false, LexqErrorKind::FormatViolation));
+                }
+                found_span = Some(new_sp);
             }
             continue;
         }
@@ -841,7 +935,13 @@ fn parse_nli_and_span(resp: &str) -> Result<(NliLabel, String), (bool, LexqError
         }
         for sp_prefix in ["span:", "evidence:"] {
             if low.starts_with(sp_prefix) {
-                found_span = Some(l[sp_prefix.len()..].trim().to_owned());
+                let new_sp = l[sp_prefix.len()..].trim().to_owned();
+                if let Some(ref prev_sp) = found_span
+                    && strip_outer_span_quotes(prev_sp) != strip_outer_span_quotes(&new_sp)
+                {
+                    return Err((false, LexqErrorKind::FormatViolation));
+                }
+                found_span = Some(new_sp);
             }
         }
     }
@@ -945,7 +1045,7 @@ fn extract_abstention_candidate(resp: &str) -> Result<String, (bool, LexqErrorKi
             {
                 let after = l[pos + strong_anchor.len()..].trim();
                 if !after.is_empty() {
-                    let norm = strip_punct_edges(after).to_ascii_lowercase();
+                    let norm = fold_latin_to_ascii_lower(strip_punct_edges(after));
                     if let Some(ref prev) = seen_final_norm {
                         if prev != &norm {
                             return Err((false, LexqErrorKind::FormatViolation));
@@ -1037,12 +1137,12 @@ fn grade_abstention(
         let matched = if abstention_phrases.is_empty() {
             default_phrases
                 .iter()
-                .any(|p| scratch.norm_a.contains(p))
+                .any(|p| is_clean_abstention_match(&extracted, &scratch.norm_a, p))
         } else {
             abstention_phrases.iter().any(|p| {
                 let mut tmp = String::new();
                 collapse_ws_into(strip_punct_edges(p), false, &mut tmp);
-                !tmp.is_empty() && scratch.norm_a.contains(&tmp)
+                !tmp.is_empty() && is_clean_abstention_match(&extracted, &scratch.norm_a, &tmp)
             })
         };
         if matched {
@@ -1056,11 +1156,56 @@ fn grade_abstention(
     }
 }
 
+fn is_clean_abstention_match(raw_extracted: &str, norm_a: &str, phrase: &str) -> bool {
+    let Some(pos) = norm_a.find(phrase) else {
+        return false;
+    };
+    let wc = lexq_core::count_words_bytes(norm_a.as_bytes());
+    if norm_a == phrase || norm_a.starts_with(phrase) {
+        return wc <= 14;
+    }
+    let prefix = norm_a[..pos].trim();
+    const SAFE_LEAD_INS: &[&str] = &[
+        "the passage",
+        "the provided",
+        "this",
+        "it",
+        "answer",
+        "based on",
+        "there is no",
+        "no information",
+        "cannot",
+        "the conclusion is",
+    ];
+    let has_safe_lead = SAFE_LEAD_INS.iter().any(|lead| prefix.starts_with(lead));
+    if !has_safe_lead || wc > 14 {
+        return false;
+    }
+    // Reject if the prefix right before the abstention phrase introduces digits or a capitalized named entity claim
+    let raw_trimmed = raw_extracted.trim();
+    if let Some(raw_pos) = raw_trimmed.to_ascii_lowercase().find(phrase) {
+        let raw_pref = raw_trimmed[..raw_pos].trim();
+        for tok in raw_pref.split_whitespace().skip(1) {
+            let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
+            if clean.bytes().any(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            if let Some(fc) = clean.chars().next()
+                && fc.is_uppercase()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn grade_strict_json(
     resp: &str,
     required_keys: &[crate::spec::JsonFieldSpec],
     allow_extra_keys: bool,
     exact_values: Option<&BTreeMap<String, JsonExpectedVal>>,
+    require_sorted_keys: bool,
 ) -> Result<(), (bool, LexqErrorKind)> {
     let trimmed = resp.trim();
     if trimmed.contains("```") || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
@@ -1068,6 +1213,9 @@ fn grade_strict_json(
     }
 
     let val = parse_json_bytes(trimmed.as_bytes()).map_err(|_| (false, LexqErrorKind::ParseFailure))?;
+    if json_val_has_forbidden_tag(&val) {
+        return Err((false, LexqErrorKind::ForbiddenTag));
+    }
     let obj = val
         .as_object()
         .ok_or((false, LexqErrorKind::SchemaViolation))?;
@@ -1183,6 +1331,10 @@ fn grade_strict_json(
         }
     }
 
+    if require_sorted_keys && !obj.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err((false, LexqErrorKind::SchemaViolation));
+    }
+
     Ok(())
 }
 
@@ -1200,10 +1352,14 @@ fn grade_constraint_bundle(
     require_acrostic: Option<&str>,
     require_sorted: bool,
     ending_punct: Option<char>,
+    forbid_markdown_bullets: bool,
     scratch: &mut VerifyScratch,
 ) -> Result<(), (bool, LexqErrorKind)> {
     let trimmed = resp.trim();
     if trimmed.is_empty() {
+        return Err((false, LexqErrorKind::ConstraintViolation));
+    }
+    if forbid_markdown_bullets && contains_markdown_or_bullet(trimmed) {
         return Err((false, LexqErrorKind::ConstraintViolation));
     }
 
@@ -1248,18 +1404,17 @@ fn grade_constraint_bundle(
             if i > 0 {
                 scratch.norm_a.push('\n');
             }
-            for ch in item.chars() {
-                scratch.norm_a.push(ch.to_ascii_lowercase());
-            }
+            fold_latin_to_ascii_lower_into(item, true, &mut scratch.norm_b);
+            scratch.norm_a.push_str(&scratch.norm_b);
         }
         for inc in must_include {
-            let inc_l = inc.trim().to_ascii_lowercase();
+            let inc_l = fold_latin_to_ascii_lower(inc.trim());
             if !inc_l.is_empty() && !contains_word_bounded(&scratch.norm_a, &inc_l) {
                 return Err((false, LexqErrorKind::ConstraintViolation));
             }
         }
         for exc in must_exclude {
-            let exc_l = exc.trim().to_ascii_lowercase();
+            let exc_l = fold_latin_to_ascii_lower(exc.trim());
             if !exc_l.is_empty() && contains_word_bounded(&scratch.norm_a, &exc_l) {
                 return Err((false, LexqErrorKind::ConstraintViolation));
             }
@@ -1267,7 +1422,9 @@ fn grade_constraint_bundle(
 
         if require_sorted {
             for win in stripped_items.windows(2) {
-                if win[0].to_ascii_lowercase() >= win[1].to_ascii_lowercase() {
+                let a = fold_latin_to_ascii_lower(win[0]);
+                let b = fold_latin_to_ascii_lower(win[1]);
+                if a >= b {
                     return Err((false, LexqErrorKind::ConstraintViolation));
                 }
             }
@@ -1276,13 +1433,16 @@ fn grade_constraint_bundle(
         if let Some(acro) = require_acrostic {
             let mut got = String::with_capacity(stripped_items.len());
             for item in &stripped_items {
-                if let Some(c) = item.chars().find(|c| c.is_ascii_alphabetic()) {
-                    got.push(c.to_ascii_uppercase());
+                if let Some(c) = item.chars().find(|c| c.is_alphabetic()) {
+                    let folded = fold_latin_char(c)
+                        .and_then(|s| s.chars().next())
+                        .unwrap_or(c);
+                    got.push(folded.to_ascii_uppercase());
                 } else {
                     return Err((false, LexqErrorKind::ConstraintViolation));
                 }
             }
-            if got != acro.to_ascii_uppercase() {
+            if got != fold_latin_to_ascii_lower(acro).to_ascii_uppercase() {
                 return Err((false, LexqErrorKind::ConstraintViolation));
             }
         }
@@ -1320,15 +1480,15 @@ fn grade_constraint_bundle(
             return Err((false, LexqErrorKind::ConstraintViolation));
         }
 
-    collapse_ws_into(trimmed, false, &mut scratch.norm_a);
+    fold_latin_to_ascii_lower_into(trimmed, true, &mut scratch.norm_a);
     for inc in must_include {
-        let inc_l = inc.trim().to_ascii_lowercase();
+        let inc_l = fold_latin_to_ascii_lower(inc.trim());
         if !inc_l.is_empty() && !contains_word_bounded(&scratch.norm_a, &inc_l) {
             return Err((false, LexqErrorKind::ConstraintViolation));
         }
     }
     for exc in must_exclude {
-        let exc_l = exc.trim().to_ascii_lowercase();
+        let exc_l = fold_latin_to_ascii_lower(exc.trim());
         if !exc_l.is_empty() && contains_word_bounded(&scratch.norm_a, &exc_l) {
             return Err((false, LexqErrorKind::ConstraintViolation));
         }
@@ -1342,10 +1502,26 @@ fn grade_constraint_bundle(
     Ok(())
 }
 
-pub(crate) fn strip_list_marker(line: &str) -> Option<(Option<usize>, &str)> {
-    if let Some(rest) = line.strip_prefix("- ") {
-        return Some((None, rest));
+fn contains_markdown_or_bullet(s: &str) -> bool {
+    if s.contains("```") || s.contains("**") || s.contains("__") || s.contains('`') {
+        return true;
     }
+    for line in s.lines() {
+        let t = line.trim_start();
+        if t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("• ")
+            || t.starts_with("# ")
+            || t.starts_with("## ")
+            || t.starts_with("### ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn strip_list_marker(line: &str) -> Option<(Option<usize>, &str)> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -1400,7 +1576,7 @@ fn grade_exact_qty(
         .and_then(|q| q.abs())
         .map_err(|_| (true, LexqErrorKind::ExactMismatch))?;
 
-    let abs_tol_si = to_si_rational(abs_tol_num as i128, abs_tol_den.max(1) as u128, exp_unit)
+    let abs_tol_si = scale_only_to_si_rational(abs_tol_num as i128, abs_tol_den.max(1) as u128, exp_unit)
         .unwrap_or(RationalQty {
             num: 0,
             den: 1,
@@ -1430,10 +1606,30 @@ fn split_number_and_unit(s: &str) -> (&str, &str) {
     if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
         i += 1;
     }
+    let mut saw_digit = false;
+    let mut saw_exp = false;
     while i < b.len() {
         let c = b[i];
-        if c.is_ascii_digit() || c == b'.' || c == b',' || c == b'/' {
+        if c.is_ascii_digit() {
+            saw_digit = true;
             i += 1;
+        } else if c == b'.' || c == b',' || c == b'/' {
+            i += 1;
+        } else if !saw_exp && saw_digit && (c == b'e' || c == b'E') {
+            let next_is_exp = b.get(i + 1).is_some_and(|n| {
+                n.is_ascii_digit()
+                    || ((*n == b'-' || *n == b'+')
+                        && b.get(i + 2).is_some_and(|d| d.is_ascii_digit()))
+            });
+            if next_is_exp {
+                saw_exp = true;
+                i += 1;
+                if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -1458,25 +1654,37 @@ fn grade_conflict_pair(
     let mut got_b: Option<String> = None;
 
     let trimmed = resp.trim();
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-            && let Ok(val) = parse_json_bytes(&trimmed.as_bytes()[start..=end]) {
-                got_attr = val
-                    .get("conflict_attr")
-                    .or_else(|| val.get("attribute"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-                got_a = val
-                    .get("claim_a")
-                    .or_else(|| val.get("doc_a"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-                got_b = val
-                    .get("claim_b")
-                    .or_else(|| val.get("doc_b"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-            }
+    let json_candidate = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        Some(trimmed)
+    } else {
+        trimmed
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| l.starts_with('{') && l.ends_with('}'))
+    };
+    if let Some(jc) = json_candidate
+        && let Ok(val) = parse_json_bytes(jc.as_bytes())
+    {
+        if json_val_has_forbidden_tag(&val) {
+            return Err((false, LexqErrorKind::ForbiddenTag));
+        }
+        got_attr = val
+            .get("conflict_attr")
+            .or_else(|| val.get("attribute"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        got_a = val
+            .get("claim_a")
+            .or_else(|| val.get("doc_a"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        got_b = val
+            .get("claim_b")
+            .or_else(|| val.get("doc_b"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+    }
 
     if got_attr.is_none() || got_a.is_none() || got_b.is_none() {
         let set_if_unique = |slot: &mut Option<String>, val: String| -> Result<(), (bool, LexqErrorKind)> {

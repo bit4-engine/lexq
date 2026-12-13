@@ -12,16 +12,18 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
-    PackError, approx_tokens, prompt_fingerprint,
+    PackError, PackSplit, approx_tokens, prompt_fingerprint,
 };
 use lexq_gen::{
-    AuditConfig, FilterConfig, GenerateConfig, audit_dataset, filter_dataset, format_sample,
-    generate_batch_with_pack, generate_stream_with_pack,
+    AuditConfig, FilterConfig, GenerateConfig, PackGenIndex, audit_dataset_with_mode,
+    collect_prompt_fingerprints, filter_dataset, format_sample, generate_batch_with_pack,
+    generate_batch_with_pack_and_index, generate_stream_with_pack,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
-    VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec, diagnose_and_coach, parse_json_bytes,
-    score_lexq_steps, verify_bytes, verify_with_steps, write_json_str,
+    LexqErrorKind, NliLabel, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
+    diagnose_and_coach, parse_json_bytes, score_lexq_steps, verify_bytes, verify_with_steps,
+    write_json_str,
 };
 
 fn main() -> ExitCode {
@@ -83,7 +85,26 @@ fn pack_err_exit(err: PackError) -> ExitCode {
     }
 }
 
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+fn check_subcommand_help(args: &[String], usage: &str) -> Option<ExitCode> {
+    if has_help_flag(args) {
+        eprintln!("{usage}");
+        Some(ExitCode::from(0))
+    } else {
+        None
+    }
+}
+
 fn cmd_gen(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli gen [--count N] [--out-dir DIR] [--domain logic|ling|world|rag|mixed] [--mode sft|rlvr|pretrain] [--curriculum easy|pretrain|balanced|hard] [--tiers 1,2,...] [--families f1,f2] [--format jsonl|chatml|textbook] [--compress zstd|none] [--pack PATH] [--seed N] [--shard N] [--target-tokens N] [--shard-tokens N]",
+    ) {
+        return rc;
+    }
     let mut count: Option<usize> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut cfg = GenerateConfig::default();
@@ -141,11 +162,23 @@ fn cmd_gen(args: &[String]) -> ExitCode {
             }
             "--curriculum" => {
                 let Some(c) = args.get(i + 1).and_then(|s| CurriculumProfile::parse(s)) else {
-                    eprintln!("invalid --curriculum (expected easy|pretrain|balanced|hard)");
+                    eprintln!("invalid --curriculum (expected easy|pretrain|balanced|hard|stage0..stage4)");
                     return ExitCode::from(2);
                 };
                 cfg.curriculum = c;
                 i += 2;
+            }
+            "--split" => {
+                let Some(sp) = args.get(i + 1).and_then(|s| PackSplit::parse(s)) else {
+                    eprintln!("invalid --split (expected all|train|eval)");
+                    return ExitCode::from(2);
+                };
+                cfg.split = sp;
+                i += 2;
+            }
+            "--verify-manifest" => {
+                cfg.emit_verify_manifest = true;
+                i += 1;
             }
             "--tiers" => {
                 let Some(raw) = args.get(i + 1) else {
@@ -263,6 +296,12 @@ fn cmd_gen(args: &[String]) -> ExitCode {
 }
 
 fn cmd_verify(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli verify --spec-json JSON --response TEXT | --jsonl PATH",
+    ) {
+        return rc;
+    }
     let mut spec_json: Option<String> = None;
     let mut response: Option<String> = None;
     let mut jsonl_path: Option<PathBuf> = None;
@@ -356,6 +395,12 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 }
 
 fn cmd_prm(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli prm '<step1> || <step2> ...' [--spec-json JSON]",
+    ) {
+        return rc;
+    }
     let mut steps_arg: Option<String> = None;
     let mut spec_json: Option<String> = None;
 
@@ -403,6 +448,12 @@ fn cmd_prm(args: &[String]) -> ExitCode {
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli bench [--samples N] [--target-tokens N] [--pack PATH]",
+    ) {
+        return rc;
+    }
     let mut samples: usize = 100_000;
     let mut target_tokens: u64 = 50_000_000;
     let mut pack_path: Option<PathBuf> = None;
@@ -542,6 +593,12 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 }
 
 fn cmd_ingest(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli ingest [--out PATH] [--wikidata PATH] [--wiki-leads PATH] [--wordnet DIR] [--kaikki PATH] [--conceptnet PATH] [--min-sitelinks N] [--max-entities N]",
+    ) {
+        return rc;
+    }
     let mut cfg = IngestConfig::default();
     let mut i = 0usize;
     while i < args.len() {
@@ -604,6 +661,9 @@ fn cmd_ingest(args: &[String]) -> ExitCode {
 }
 
 fn cmd_pack_info(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(args, "Usage: lexq-cli pack-info <lexq_pack.bin>") {
+        return rc;
+    }
     let Some(path) = args.first() else {
         eprintln!("pack-info requires <lexq_pack.bin>");
         return ExitCode::from(2);
@@ -618,6 +678,12 @@ fn cmd_pack_info(args: &[String]) -> ExitCode {
 }
 
 fn cmd_filter(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli filter --input PATH --out-pass PATH [--out-reject PATH] [--min-prm F64] [--reject-first-error] [--max-records N]",
+    ) {
+        return rc;
+    }
     let mut input_path: Option<PathBuf> = None;
     let mut out_pass: Option<PathBuf> = None;
     let mut out_reject: Option<PathBuf> = None;
@@ -695,14 +761,34 @@ fn cmd_filter(args: &[String]) -> ExitCode {
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli audit --input PATH [--mode pretrain|sft|rlvr] [--verify-manifest PATH] [--max-records N]",
+    ) {
+        return rc;
+    }
     let mut input_path: Option<PathBuf> = None;
     let mut max_records: Option<usize> = None;
+    let mut mode: Option<GenMode> = None;
+    let mut verify_manifest: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--input" => {
                 input_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--mode" => {
+                let Some(m) = args.get(i + 1).and_then(|s| GenMode::parse(s)) else {
+                    eprintln!("invalid --mode (expected pretrain|sft|rlvr)");
+                    return ExitCode::from(2);
+                };
+                mode = Some(m);
+                i += 2;
+            }
+            "--verify-manifest" => {
+                verify_manifest = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
             "--max-records" => {
@@ -721,7 +807,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     }
 
     let Some(inp) = input_path else {
-        eprintln!("audit requires --input <file.jsonl|file.jsonl.zst>");
+        eprintln!("audit requires --input <file.jsonl|file.txt.zst>");
         return ExitCode::from(2);
     };
 
@@ -730,12 +816,13 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         max_records,
     };
 
-    match audit_dataset(&cfg) {
+    match audit_dataset_with_mode(&cfg, mode, verify_manifest.as_deref()) {
         Ok(report) => {
             println!("{}", report.to_json_string());
             if report.failed_records == 0
                 && report.forbidden_tag_count == 0
                 && report.non_en_count == 0
+                && report.duplicate_prompt_count == 0
             {
                 ExitCode::from(0)
             } else {
@@ -747,6 +834,12 @@ fn cmd_audit(args: &[String]) -> ExitCode {
 }
 
 fn cmd_coach(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli coach --response TEXT --spec JSON [--steps 's1 || s2']",
+    ) {
+        return rc;
+    }
     let mut response: Option<String> = None;
     let mut spec_json: Option<String> = None;
     let mut steps_raw: Option<String> = None;
@@ -812,13 +905,21 @@ fn cmd_coach(args: &[String]) -> ExitCode {
 }
 
 fn cmd_eval_set(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli eval-set --out PATH [--domain logic|ling|world|rag|mixed] [--per-family N] [--tiers 1,2,3,4,5] [--families f1,f2] [--split all|train|eval] [--pack PATH] [--exclude-fps PATH] [--seed N]",
+    ) {
+        return rc;
+    }
     let mut out_path: Option<PathBuf> = None;
     let mut seed: u64 = 900_001;
     let mut per_family: usize = 20;
     let mut domain = Domain::Logic;
     let mut tier_mask: u8 = 0b0001_1111;
     let mut explicit_families: Vec<FamilyId> = Vec::new();
+    let mut split = PackSplit::All;
     let mut pack_path: Option<PathBuf> = None;
+    let mut exclude_fps_path: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -881,8 +982,20 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--split" => {
+                let Some(sp) = args.get(i + 1).and_then(|s| PackSplit::parse(s)) else {
+                    eprintln!("invalid --split (expected all|train|eval)");
+                    return ExitCode::from(2);
+                };
+                split = sp;
+                i += 2;
+            }
             "--pack" => {
                 pack_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--exclude-fps" => {
+                exclude_fps_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
             other => {
@@ -905,6 +1018,18 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
         None => None,
     };
 
+    if pack.is_none()
+        && (domain != Domain::Logic
+            || explicit_families
+                .iter()
+                .any(|f| f.pillar().domain() != Domain::Logic))
+    {
+        eprintln!(
+            "eval-set for domain '{domain:?}' or non-logic families requires --pack <lexq_pack.bin>"
+        );
+        return ExitCode::from(2);
+    }
+
     let families: Vec<FamilyId> = if !explicit_families.is_empty() {
         explicit_families
     } else {
@@ -923,35 +1048,163 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let enabled_tiers: Vec<u8> = (1u8..=5)
+        .filter(|&t| (tier_mask & (1u8 << (t - 1))) != 0)
+        .collect();
+    if enabled_tiers.is_empty() {
+        eprintln!("no tiers selected");
+        return ExitCode::from(2);
+    }
+
+    let mut seen_fps: HashSet<u64> = if let Some(ref exc_path) = exclude_fps_path {
+        match collect_prompt_fingerprints(exc_path) {
+            Ok(fps) => fps,
+            Err(e) => {
+                eprintln!("failed reading --exclude-fps {}: {e:?}", exc_path.display());
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        HashSet::new()
+    };
+
     let Ok(file) = fs::File::create(&out) else {
         eprintln!("failed to create {}", out.display());
         return ExitCode::from(3);
     };
     let mut writer = BufWriter::new(file);
-    let mut seen_fps: HashSet<u64> = HashSet::new();
+    let pack_index = pack.as_ref().map(|p| PackGenIndex::build_with_split(p, split));
     let mut next_id: u64 = 1;
     let mut family_names: Vec<&'static str> = Vec::new();
+    let mut by_tier: BTreeMap<String, usize> = BTreeMap::new();
 
     for (f_idx, &fam) in families.iter().enumerate() {
         let mut weights = [0u32; FamilyId::COUNT];
         weights[fam.index()] = 100;
         let mut collected = 0usize;
+        let mut round_seed_step = 0u64;
+
+        let write_sample = |s: lexq_gen::SyntheticSample,
+                            id_num: u64,
+                            writer: &mut BufWriter<fs::File>,
+                            by_tier: &mut BTreeMap<String, usize>|
+         -> bool {
+            let mut line = String::with_capacity(512);
+            let _ = write!(line, "{{\"id\":{},\"pillar\":", id_num);
+            write_json_str(&mut line, s.pillar.as_wire());
+            line.push_str(",\"family\":");
+            write_json_str(&mut line, s.family.as_str());
+            let _ = write!(line, ",\"difficulty_tier\":{},\"prompt\":", s.difficulty_tier.as_u8());
+            write_json_str(&mut line, &s.prompt);
+            line.push_str(",\"gold_response\":");
+            write_json_str(&mut line, &s.response);
+            line.push_str(",\"gold_steps\":[");
+            for (si, st) in s.steps.iter().enumerate() {
+                if si > 0 {
+                    line.push(',');
+                }
+                write_json_str(&mut line, st);
+            }
+            line.push_str("],\"verifier_spec\":");
+            s.verifier_spec.write_json(&mut line);
+            line.push('}');
+            if writeln!(writer, "{line}").is_err() {
+                return false;
+            }
+            *by_tier
+                .entry(format!("tier_{}", s.difficulty_tier.as_u8()))
+                .or_default() += 1;
+            true
+        };
+
+        // Distribute per_family evenly across all enabled tiers (ensuring Tier 5 representation)
+        let n_tiers = enabled_tiers.len();
+        let base_q = per_family / n_tiers;
+        let rem_q = per_family % n_tiers;
+        for (t_idx, &t) in enabled_tiers.iter().enumerate() {
+            let tier_quota = base_q + usize::from(t_idx < rem_q);
+            if tier_quota == 0 {
+                continue;
+            }
+            let single_mask = 1u8 << (t - 1);
+            let prof = if t >= 4 {
+                CurriculumProfile::Hard
+            } else if t == 3 {
+                CurriculumProfile::Balanced
+            } else {
+                CurriculumProfile::Easy
+            };
+            let mut tier_got = 0usize;
+            let mut attempt = 0u64;
+            while tier_got < tier_quota && attempt < 4 {
+                let need = (tier_quota - tier_got) * 2;
+                let cfg = GenerateConfig {
+                    seed: seed.wrapping_add((f_idx as u64) * 10_007 + round_seed_step * 997),
+                    shard_id: attempt as u32,
+                    domain: fam.pillar().domain(),
+                    mode: GenMode::Rlvr,
+                    curriculum: prof,
+                    tier_mask: single_mask,
+                    families: vec![fam],
+                    family_weights: weights,
+                    pack_path: pack_path.clone(),
+                    split,
+                    ..GenerateConfig::default()
+                };
+                round_seed_step += 1;
+                let batch = match generate_batch_with_pack_and_index(
+                    &cfg,
+                    need.max(8),
+                    pack.as_ref(),
+                    pack_index.as_ref(),
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return pack_err_exit(e),
+                };
+                for s in batch {
+                    if tier_got >= tier_quota || collected >= per_family {
+                        break;
+                    }
+                    let fp = prompt_fingerprint(&s.prompt);
+                    if !seen_fps.insert(fp) {
+                        continue;
+                    }
+                    if !write_sample(s, next_id, &mut writer, &mut by_tier) {
+                        eprintln!("failed writing {}", out.display());
+                        return ExitCode::from(3);
+                    }
+                    next_id += 1;
+                    tier_got += 1;
+                    collected += 1;
+                }
+                attempt += 1;
+            }
+        }
+
+        // Top up any shortfall across the full tier_mask
         let mut attempt = 0u64;
-        while collected < per_family && attempt < 8 {
+        while collected < per_family && attempt < 6 {
             let need = (per_family - collected) * 2;
             let cfg = GenerateConfig {
-                seed: seed.wrapping_add((f_idx as u64) * 10_007 + attempt * 997),
+                seed: seed.wrapping_add((f_idx as u64) * 10_007 + round_seed_step * 997),
                 shard_id: attempt as u32,
                 domain: fam.pillar().domain(),
                 mode: GenMode::Rlvr,
-                curriculum: CurriculumProfile::Balanced,
+                curriculum: CurriculumProfile::Hard,
                 tier_mask,
                 families: vec![fam],
                 family_weights: weights,
                 pack_path: pack_path.clone(),
+                split,
                 ..GenerateConfig::default()
             };
-            let batch = match generate_batch_with_pack(&cfg, need.max(8), pack.as_ref()) {
+            round_seed_step += 1;
+            let batch = match generate_batch_with_pack_and_index(
+                &cfg,
+                need.max(8),
+                pack.as_ref(),
+                pack_index.as_ref(),
+            ) {
                 Ok(b) => b,
                 Err(e) => return pack_err_exit(e),
             };
@@ -963,26 +1216,7 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
                 if !seen_fps.insert(fp) {
                     continue;
                 }
-                let mut line = String::with_capacity(512);
-                let _ = write!(line, "{{\"id\":{},\"pillar\":", next_id);
-                write_json_str(&mut line, s.pillar.as_wire());
-                line.push_str(",\"family\":");
-                write_json_str(&mut line, s.family.as_str());
-                let _ = write!(line, ",\"difficulty_tier\":{},\"prompt\":", s.difficulty_tier.as_u8());
-                write_json_str(&mut line, &s.prompt);
-                line.push_str(",\"gold_response\":");
-                write_json_str(&mut line, &s.response);
-                line.push_str(",\"gold_steps\":[");
-                for (si, st) in s.steps.iter().enumerate() {
-                    if si > 0 {
-                        line.push(',');
-                    }
-                    write_json_str(&mut line, st);
-                }
-                line.push_str("],\"verifier_spec\":");
-                s.verifier_spec.write_json(&mut line);
-                line.push('}');
-                if writeln!(writer, "{line}").is_err() {
+                if !write_sample(s, next_id, &mut writer, &mut by_tier) {
                     eprintln!("failed writing {}", out.display());
                     return ExitCode::from(3);
                 }
@@ -999,9 +1233,17 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
     write_json_str(&mut summary, &out.to_string_lossy());
     let _ = write!(
         summary,
-        ",\"seed\":{seed},\"total_items\":{},\"per_family\":{per_family},\"families\":[",
+        ",\"seed\":{seed},\"total_items\":{},\"per_family\":{per_family},\"by_tier\":{{",
         next_id - 1
     );
+    for (idx, (t, cnt)) in by_tier.iter().enumerate() {
+        if idx > 0 {
+            summary.push(',');
+        }
+        write_json_str(&mut summary, t);
+        let _ = write!(summary, ":{cnt}");
+    }
+    summary.push_str("},\"families\":[");
     for (idx, name) in family_names.iter().enumerate() {
         if idx > 0 {
             summary.push(',');
@@ -1051,6 +1293,12 @@ impl EvalBucket {
 }
 
 fn cmd_eval_score(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli eval-score --eval-set PATH --preds PATH",
+    ) {
+        return rc;
+    }
     let mut eval_path: Option<PathBuf> = None;
     let mut preds_path: Option<PathBuf> = None;
 
@@ -1141,9 +1389,21 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     let mut by_pillar: BTreeMap<String, EvalBucket> = BTreeMap::new();
     let mut by_family: BTreeMap<String, EvalBucket> = BTreeMap::new();
     let mut by_tier: BTreeMap<String, EvalBucket> = BTreeMap::new();
+    let mut by_tier_family: BTreeMap<String, EvalBucket> = BTreeMap::new();
     let mut error_kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen_ids: HashSet<u64> = HashSet::new();
     let mut scratch = VerifyScratch::new();
+
+    let mut cot_prm_sum = 0.0f64;
+    let mut cot_total = 0usize;
+    let mut eff_prm_sum = 0.0f64;
+    let mut abstention_tp = 0usize;
+    let mut abstention_fp = 0usize;
+    let mut abstention_fn = 0usize;
+    let mut non_abstain_eval_count = 0usize;
+    let mut parametric_leak_count = 0usize;
+    let mut forbidden_tag_count = 0usize;
+    let mut copy_cheat_count = 0usize;
 
     for line in preds_raw.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(val) = parse_json_bytes(line.as_bytes()) else {
@@ -1180,6 +1440,21 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
         let prm = step_opt.map(|st| score_lexq_steps(st, Some(&meta.spec)));
         let step_scores = prm.as_ref().map_or(&[][..], |r| r.steps.as_slice());
         let prm_score = prm.as_ref().map(|r| r.overall_score).unwrap_or(0.0);
+        let eff_prm = if meta.spec.is_direct_output() {
+            if vr.outcome_ok && vr.format_ok && step_refs.is_empty() {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            prm_score
+        };
+        if !meta.spec.is_direct_output() {
+            cot_total += 1;
+            cot_prm_sum += prm_score;
+        }
+        eff_prm_sum += eff_prm;
+
         let rw = compute_grpo_reward_for_spec(&vr, &meta.spec, &step_refs, step_scores, prm_score);
 
         overall.record(vr.outcome_ok, vr.format_ok, rw, prm_score);
@@ -1195,9 +1470,55 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             .entry(meta.tier.clone())
             .or_default()
             .record(vr.outcome_ok, vr.format_ok, rw, prm_score);
+        by_tier_family
+            .entry(format!("{}/{}", meta.tier, meta.family))
+            .or_default()
+            .record(vr.outcome_ok, vr.format_ok, rw, prm_score);
         *error_kinds
             .entry(vr.error_kind.as_str().to_owned())
             .or_default() += 1;
+
+        match vr.error_kind {
+            LexqErrorKind::ParametricLeak => parametric_leak_count += 1,
+            LexqErrorKind::ForbiddenTag => forbidden_tag_count += 1,
+            LexqErrorKind::SpanTooLong => copy_cheat_count += 1,
+            _ => {}
+        }
+
+        match &meta.spec {
+            VerifierSpec::AbstentionCheck { should_abstain: true, .. }
+            | VerifierSpec::NliWithSpan {
+                label: NliLabel::NotMentioned,
+                ..
+            } => {
+                if vr.outcome_ok && vr.format_ok {
+                    abstention_tp += 1;
+                } else {
+                    abstention_fn += 1;
+                }
+            }
+            VerifierSpec::AbstentionCheck {
+                should_abstain: false,
+                ..
+            }
+            | VerifierSpec::NliWithSpan {
+                label: NliLabel::Supported | NliLabel::Refuted,
+                ..
+            } => {
+                non_abstain_eval_count += 1;
+                if !vr.outcome_ok {
+                    let resp_low = resp.to_ascii_lowercase();
+                    if resp_low.contains("not mentioned")
+                        || resp_low.contains("not stated")
+                        || resp_low.contains("cannot be determined")
+                        || resp_low.contains("insufficient information")
+                    {
+                        abstention_fp += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     let scored = overall.total;
@@ -1218,6 +1539,29 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             .entry(meta.tier.clone())
             .or_default()
             .record(false, false, 0.0, 0.0);
+        by_tier_family
+            .entry(format!("{}/{}", meta.tier, meta.family))
+            .or_default()
+            .record(false, false, 0.0, 0.0);
+        if !meta.spec.is_direct_output() {
+            cot_total += 1;
+        }
+        match &meta.spec {
+            VerifierSpec::AbstentionCheck { should_abstain: true, .. }
+            | VerifierSpec::NliWithSpan {
+                label: NliLabel::NotMentioned,
+                ..
+            } => abstention_fn += 1,
+            VerifierSpec::AbstentionCheck {
+                should_abstain: false,
+                ..
+            }
+            | VerifierSpec::NliWithSpan {
+                label: NliLabel::Supported | NliLabel::Refuted,
+                ..
+            } => non_abstain_eval_count += 1,
+            _ => {}
+        }
         *error_kinds
             .entry("MissingPrediction".to_owned())
             .or_default() += 1;
@@ -1226,10 +1570,31 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     let missing = eval_map.len().saturating_sub(seen_ids.len());
     let total = eval_map.len();
     let denom = total.max(1) as f64;
-    let mut out = String::with_capacity(1024);
+    let mean_prm_cot = if cot_total == 0 {
+        0.0
+    } else {
+        cot_prm_sum / (cot_total as f64)
+    };
+    let mean_effective_prm = eff_prm_sum / denom;
+    let f1_denom = 2 * abstention_tp + abstention_fp + abstention_fn;
+    let abstention_f1 = if f1_denom == 0 {
+        1.0
+    } else {
+        (2 * abstention_tp) as f64 / (f1_denom as f64)
+    };
+    let false_refusal_rate = if non_abstain_eval_count == 0 {
+        0.0
+    } else {
+        (abstention_fp as f64) / (non_abstain_eval_count as f64)
+    };
+    let parametric_leak_rate = (parametric_leak_count as f64) / denom;
+    let forbidden_tag_rate = (forbidden_tag_count as f64) / denom;
+    let copy_cheat_rate = (copy_cheat_count as f64) / denom;
+
+    let mut out = String::with_capacity(2048);
     let _ = write!(
         out,
-        "{{\"total\":{total},\"scored\":{scored},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"by_pillar\":{{",
+        "{{\"total\":{total},\"scored\":{scored},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"mean_prm_cot\":{mean_prm_cot:.6},\"mean_effective_prm\":{mean_effective_prm:.6},\"abstention_tp\":{abstention_tp},\"abstention_fp\":{abstention_fp},\"abstention_fn\":{abstention_fn},\"abstention_f1\":{abstention_f1:.6},\"false_refusal_rate\":{false_refusal_rate:.6},\"parametric_leak_rate\":{parametric_leak_rate:.6},\"forbidden_tag_rate\":{forbidden_tag_rate:.6},\"copy_cheat_rate\":{copy_cheat_rate:.6},\"by_pillar\":{{",
         (overall.passed as f64) / denom,
         (overall.format_ok as f64) / denom,
         overall.reward_sum / denom,
@@ -1254,6 +1619,15 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     }
     out.push_str("},\"by_tier\":{");
     for (idx, (k, b)) in by_tier.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        out.push(':');
+        b.write_json(&mut out);
+    }
+    out.push_str("},\"by_tier_family\":{");
+    for (idx, (k, b)) in by_tier_family.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }

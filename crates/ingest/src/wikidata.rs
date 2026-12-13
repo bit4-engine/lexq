@@ -39,11 +39,19 @@ pub enum RawClaimVal {
     Str(String),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WikidataTelemetry {
+    pub dropped_deprecated_claims: u64,
+    pub dropped_unmapped_units: u64,
+    pub dropped_functional_dups: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct StagedClaim {
     pub pid: u32,
     pub val: RawClaimVal,
     pub qual_str: String,
+    pub rank_weight: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -91,12 +99,23 @@ pub fn ingest_wikidata_stream(
     min_sitelinks: u32,
     max_entities: usize,
 ) -> Result<Vec<StagedEntity>, PackError> {
+    ingest_wikidata_stream_with_telemetry(path, min_sitelinks, max_entities)
+        .map(|(ents, _)| ents)
+}
+
+pub fn ingest_wikidata_stream_with_telemetry(
+    path: &Path,
+    min_sitelinks: u32,
+    max_entities: usize,
+) -> Result<(Vec<StagedEntity>, WikidataTelemetry), PackError> {
     let mut reader = open_compressed_reader(path)?;
     let mut line = String::with_capacity(4096);
     let cap_limit = max_entities.max(1);
     let prune_threshold = cap_limit.saturating_mul(2).max(1024);
     let mut entities: Vec<StagedEntity> = Vec::new();
+    let mut qid_pos: HashMap<u64, usize> = HashMap::new();
     let mut effective_min = min_sitelinks;
+    let mut telem = WikidataTelemetry::default();
 
     loop {
         line.clear();
@@ -126,11 +145,22 @@ pub fn ingest_wikidata_stream(
         let Ok(val) = serde_json::from_str::<Value>(s) else {
             continue;
         };
-        if let Some(ent) = parse_wikidata_item(&val, effective_min) {
-            entities.push(ent);
+        if let Some(ent) = parse_wikidata_item(&val, effective_min, &mut telem) {
+            if let Some(&prev_idx) = qid_pos.get(&ent.qid_num) {
+                if ent.pop_score > entities[prev_idx].pop_score {
+                    entities[prev_idx] = ent;
+                }
+            } else {
+                qid_pos.insert(ent.qid_num, entities.len());
+                entities.push(ent);
+            }
             if entities.len() >= prune_threshold {
                 entities.sort_by_key(|e| (Reverse(e.pop_score), e.qid_num));
                 entities.truncate(cap_limit);
+                qid_pos.clear();
+                for (i, e) in entities.iter().enumerate() {
+                    qid_pos.insert(e.qid_num, i);
+                }
                 if let Some(last) = entities.last() {
                     effective_min = effective_min.max(last.pop_score);
                 }
@@ -143,7 +173,7 @@ pub fn ingest_wikidata_stream(
         entities.truncate(max_entities);
     }
 
-    Ok(entities)
+    Ok((entities, telem))
 }
 
 #[inline]
@@ -154,7 +184,11 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn parse_wikidata_item(val: &Value, min_sitelinks: u32) -> Option<StagedEntity> {
+fn parse_wikidata_item(
+    val: &Value,
+    min_sitelinks: u32,
+    telem: &mut WikidataTelemetry,
+) -> Option<StagedEntity> {
     let id_str = val.get("id")?.as_str()?;
     let qid_num = parse_qid_num(id_str)?;
 
@@ -255,26 +289,50 @@ fn parse_wikidata_item(val: &Value, min_sitelinks: u32) -> Option<StagedEntity> 
         }
     }
 
-    // Parse curated properties
-    let mut claims = Vec::new();
+    // Parse curated properties (skipping deprecated ranks and deduplicating functional properties)
+    let mut claims: Vec<StagedClaim> = Vec::new();
+    let mut functional_pos: HashMap<u32, usize> = HashMap::new();
     if let Some(claim_obj) = val.get("claims").and_then(|c| c.as_object()) {
         for (pid_key, stmts_val) in claim_obj {
             let Some(pid) = parse_pid_num(pid_key) else {
                 continue;
             };
-            if find_prop(pid).is_none() {
+            let Some(prop_def) = find_prop(pid) else {
                 continue;
-            }
+            };
             let Some(stmts) = stmts_val.as_array() else {
                 continue;
             };
             for stmt in stmts {
-                if let Some(parsed_val) = parse_claim_statement(stmt) {
-                    claims.push(StagedClaim {
+                let rank = stmt
+                    .get("rank")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("normal");
+                if rank == "deprecated" {
+                    telem.dropped_deprecated_claims += 1;
+                    continue;
+                }
+                let rank_weight = if rank == "preferred" { 2u8 } else { 1u8 };
+                if let Some(parsed_val) = parse_claim_statement(stmt, telem) {
+                    let cand = StagedClaim {
                         pid,
                         val: parsed_val,
                         qual_str: String::new(),
-                    });
+                        rank_weight,
+                    };
+                    if prop_def.is_functional != 0 {
+                        if let Some(&pos) = functional_pos.get(&pid) {
+                            telem.dropped_functional_dups += 1;
+                            if cand.rank_weight > claims[pos].rank_weight {
+                                claims[pos] = cand;
+                            }
+                        } else {
+                            functional_pos.insert(pid, claims.len());
+                            claims.push(cand);
+                        }
+                    } else {
+                        claims.push(cand);
+                    }
                 }
             }
         }
@@ -300,7 +358,7 @@ fn extract_claim_entity_id(stmt: &Value) -> Option<&str> {
         .or_else(|| stmt.get("value").and_then(|v| v.as_str()))
 }
 
-fn parse_claim_statement(stmt: &Value) -> Option<RawClaimVal> {
+fn parse_claim_statement(stmt: &Value, telem: &mut WikidataTelemetry) -> Option<RawClaimVal> {
     let dv = stmt.get("mainsnak").and_then(|m| m.get("datavalue"))?;
     let ty = dv.get("type")?.as_str()?;
     let val = dv.get("value")?;
@@ -325,7 +383,14 @@ fn parse_claim_statement(stmt: &Value) -> Option<RawClaimVal> {
             let n64 = i64::try_from(n).ok()?;
             let d64 = i64::try_from(d).ok()?;
             let unit_s = val.get("unit").and_then(|u| u.as_str()).unwrap_or("1");
+            let unit_tail = unit_s.trim().rsplit('/').next().unwrap_or(unit_s.trim());
             let unit_id = map_wikidata_unit_id(unit_s);
+            let explicitly_dimensionless =
+                unit_tail.is_empty() || unit_tail == "1" || unit_tail == "Q199";
+            if unit_id == 0 && !explicitly_dimensionless {
+                telem.dropped_unmapped_units += 1;
+                return None;
+            }
             if d64 == 1 && unit_id == 0 {
                 Some(RawClaimVal::Int(n64))
             } else {

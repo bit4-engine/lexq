@@ -3,21 +3,30 @@ use std::fs;
 use std::path::PathBuf;
 
 use lexq_core::pack::schema::{
-    KAIKKI_ACTION_TRANSITIVE, KAIKKI_PHRASAL, KAIKKI_STATIVE, WN_FLAG_CONCRETE,
-    WN_FLAG_MONOSEMOUS_DOMINANT,
+    ClaimRec, KAIKKI_ACTION_TRANSITIVE, KAIKKI_PHRASAL, KAIKKI_STATIVE, VAL_KIND_SCALED_DECIMAL,
+    WN_FLAG_CONCRETE, WN_FLAG_MONOSEMOUS_DOMINANT,
 };
 use lexq_core::{
     Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
-    OutputFormat, Pillar, has_forbidden_tag, is_valid_en_text, prompt_fingerprint,
+    OutputFormat, PackSplit, PackedStr, Pillar, count_words_bytes, has_forbidden_tag,
+    is_valid_en_text, prompt_fingerprint,
 };
 use lexq_gen::index::PackGenIndex;
 use lexq_gen::miner::{
     DrillConfig, MineConfig, generate_drill_with_index, mine_hard_examples_with_pack,
 };
 use lexq_gen::p2::shares_stem;
-use lexq_gen::{GenerateConfig, generate_batch_with_pack, generate_stream_with_pack};
+use lexq_gen::p3::format_claim_value;
+use lexq_gen::p4::mutate_unique_span;
+use lexq_gen::{
+    AuditConfig, GenerateConfig, audit_dataset_with_mode, format_sample, generate_batch_with_pack,
+    generate_stream_with_pack,
+};
 use lexq_ingest::{IngestConfig, run_ingest};
-use lexq_verify::{VerifyScratch, compute_grpo_reward_for_spec, verify_with_steps};
+use lexq_verify::{
+    NliLabel, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec, score_lexq_steps,
+    verify_with_steps,
+};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1320,6 +1329,288 @@ fn test_surface_diversity_and_100pct_gold_parity() {
     assert!(abs_phrases_seen.len() >= 3, "expected >=3 abstention phrases, got {abs_phrases_seen:?}");
     assert!(conflict_fmt_seen.len() >= 2, "expected >=2 conflict formats, got {conflict_fmt_seen:?}");
 
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_phase2_drt_markovian_state_and_p1_p3_p4_quality() {
+    let (pack_path, pack) = build_m3_pack("phase2_quality");
+    let mut scratch = VerifyScratch::new();
+
+    // 1. Markovian 0-KV state + <= 28-word steps across all tiers for DrtEntityState
+    let state_cfg = GenerateConfig {
+        seed: 20261,
+        domain: Domain::Logic,
+        mode: GenMode::Rlvr,
+        families: vec![FamilyId::DrtEntityState],
+        tier_mask: 0b0001_1111,
+        ..GenerateConfig::default()
+    };
+    let state_samples = generate_batch_with_pack(&state_cfg, 30, None).unwrap();
+    assert_eq!(state_samples.len(), 30);
+    let mut saw_semi_state = false;
+    for s in &state_samples {
+        assert!(s.steps.len() >= 2);
+        for st in &s.steps {
+            assert!(
+                count_words_bytes(st.as_bytes()) <= 28,
+                "step exceeded 28 words: {st}"
+            );
+            if st.contains(';') && st.contains('=') {
+                saw_semi_state = true;
+            }
+        }
+        let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let v = verify_with_steps(s.response.as_bytes(), Some(&step_refs), &s.verifier_spec, &mut scratch);
+        assert!(v.outcome_ok && v.format_ok, "state sample failed verify: {v:?}");
+        let prm = score_lexq_steps(&step_refs, Some(&s.verifier_spec));
+        assert!(prm.overall_score >= 0.99, "state sample PRM {} < 0.99", prm.overall_score);
+    }
+    assert!(saw_semi_state, "expected Markovian semicolon KV state steps");
+
+    // 2. VAL_KIND_SCALED_DECIMAL leading zero and sign preservation
+    for (val_a, val_b, expected) in [
+        (105_i64, 2_i64, "1.05"),
+        (-5_i64, 2_i64, "-0.05"),
+        (200_i64, 2_i64, "2"),
+        (150_i64, 2_i64, "1.5"),
+    ] {
+        let rec = ClaimRec {
+            prop_pid: 1,
+            val_kind: VAL_KIND_SCALED_DECIMAL,
+            val_flags: 0,
+            unit_id: 0,
+            val_a,
+            val_b,
+            qual_str: PackedStr::EMPTY,
+        };
+        let (s, _) = format_claim_value(&pack, &rec).unwrap();
+        assert_eq!(s, expected);
+    }
+
+    // 3. WorldQuantCompare clean decimals + non-trivial conversion target (allow_equivalent_units == false)
+    let qcfg = GenerateConfig {
+        seed: 20262,
+        domain: Domain::World,
+        mode: GenMode::Rlvr,
+        families: vec![FamilyId::WorldQuantCompare],
+        tier_mask: 0b0001_1111,
+        ..GenerateConfig::default()
+    };
+    let q_samples = generate_batch_with_pack(&qcfg, 24, Some(&pack)).unwrap();
+    assert_eq!(q_samples.len(), 24);
+    for s in &q_samples {
+        assert!(
+            !s.final_answer.contains('/'),
+            "WorldQuantCompare emitted ugly fraction: {}",
+            s.final_answer
+        );
+        let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let v = verify_with_steps(s.response.as_bytes(), Some(&step_refs), &s.verifier_spec, &mut scratch);
+        let prm = score_lexq_steps(&step_refs, Some(&s.verifier_spec));
+        let rew = compute_grpo_reward_for_spec(&v, &s.verifier_spec, &step_refs, &prm.steps, prm.overall_score);
+        assert!(rew >= 0.95, "WorldQuantCompare gold failed reward={rew}: {} / {v:?}", s.response);
+    }
+
+    // 4. P4 `the` stripping on mutate_unique_span & NLI class diversity + QA/Conflict pass
+    assert_eq!(
+        mutate_unique_span("He lived in the United Kingdom.", "United Kingdom", "France").as_deref(),
+        Some("He lived in France.")
+    );
+    assert_eq!(
+        mutate_unique_span("The Netherlands sits near sea level.", "Netherlands", "Belgium").as_deref(),
+        Some("Belgium sits near sea level.")
+    );
+    assert_eq!(
+        mutate_unique_span("Born in France.", "France", "United States").as_deref(),
+        Some("Born in the United States.")
+    );
+
+    let rcfg = GenerateConfig {
+        seed: 20263,
+        domain: Domain::Rag,
+        mode: GenMode::Rlvr,
+        families: vec![
+            FamilyId::RagClaimVerify,
+            FamilyId::RagExtractiveQa,
+            FamilyId::RagTwoDocConflict,
+        ],
+        tier_mask: 0b0001_1111,
+        ..GenerateConfig::default()
+    };
+    let r_samples = generate_batch_with_pack(&rcfg, 48, Some(&pack)).unwrap();
+    assert_eq!(r_samples.len(), 48);
+    let mut saw_sup = false;
+    let mut saw_ref = false;
+    let mut saw_nm = false;
+    for s in &r_samples {
+        if let VerifierSpec::NliWithSpan { label, .. } = &s.verifier_spec {
+            match label {
+                NliLabel::Supported => saw_sup = true,
+                NliLabel::Refuted => saw_ref = true,
+                NliLabel::NotMentioned => saw_nm = true,
+            }
+        }
+        let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let v = verify_with_steps(s.response.as_bytes(), Some(&step_refs), &s.verifier_spec, &mut scratch);
+        let prm = score_lexq_steps(&step_refs, Some(&s.verifier_spec));
+        let rew = compute_grpo_reward_for_spec(&v, &s.verifier_spec, &step_refs, &prm.steps, prm.overall_score);
+        assert!(rew >= 0.95, "P4 gold failed reward={rew}: {:?} / {:?}", s.family, v);
+    }
+    assert!(
+        saw_sup && saw_ref && saw_nm,
+        "expected all 3 NLI classes (sup={saw_sup}, ref={saw_ref}, nm={saw_nm})"
+    );
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+}
+
+#[test]
+fn test_phase3_pure_pretrain_stages_split_and_audit() {
+    let (pack_path, pack) = build_m3_pack("phase3_pretrain");
+
+    // 1. P-Stage 0 vs P-Stage 3 stream + companion .verify.jsonl.zst + audit_dataset_with_mode
+    let s0_dir = std::env::temp_dir().join(format!("lexq_p3_s0_{}", std::process::id()));
+    let s3_dir = std::env::temp_dir().join(format!("lexq_p3_s3_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&s0_dir);
+    let _ = fs::remove_dir_all(&s3_dir);
+
+    let cfg_s0 = GenerateConfig {
+        seed: 30301,
+        domain: Domain::Mixed,
+        format: OutputFormat::Textbook,
+        mode: GenMode::Pretrain,
+        curriculum: CurriculumProfile::Stage0,
+        compress: Compression::Zstd,
+        out_dir: s0_dir.clone(),
+        target_tokens: 18_000,
+        shard_tokens: 50_000,
+        pack_path: Some(pack_path.clone()),
+        split: PackSplit::Train,
+        ..GenerateConfig::default()
+    };
+    let man0 = generate_stream_with_pack(&cfg_s0, Some(&pack)).unwrap();
+    assert!(!man0.verify_shards.is_empty(), "Stage0 Textbook pretrain must emit companion verify shard");
+    assert_eq!(man0.shards.len(), man0.verify_shards.len());
+    // Stage 0 has 0% ST-4
+    for st4_fam in ["drt_unsolvable_trap", "rag_claim_verify", "rag_extractive_qa", "rag_two_doc_conflict"] {
+        assert_eq!(man0.by_family.get(st4_fam).copied().unwrap_or(0), 0, "Stage0 emitted ST-4 family {st4_fam}");
+    }
+    let t1_cnt = man0.by_tier.get("tier_1").copied().unwrap_or(0);
+    assert!(t1_cnt * 100 >= man0.total_samples * 85, "Stage0 should be >=85% tier_1, got {t1_cnt}/{}", man0.total_samples);
+
+    let audit0 = audit_dataset_with_mode(
+        &AuditConfig {
+            input_path: s0_dir.join(&man0.shards[0]),
+            max_records: None,
+        },
+        Some(GenMode::Pretrain),
+        None,
+    )
+    .unwrap();
+    assert_eq!(audit0.failed_records, 0, "Stage0 audit failed: {audit0:?}");
+    assert_eq!(audit0.forbidden_tag_count, 0);
+    assert_eq!(audit0.non_en_count, 0);
+    assert_eq!(audit0.duplicate_prompt_count, 0);
+    assert_eq!(audit0.passed_records, man0.total_samples);
+
+    let cfg_s3 = GenerateConfig {
+        seed: 30302,
+        domain: Domain::Mixed,
+        format: OutputFormat::ChatMl,
+        mode: GenMode::Pretrain,
+        curriculum: CurriculumProfile::Stage3,
+        compress: Compression::Zstd,
+        out_dir: s3_dir.clone(),
+        target_tokens: 18_000,
+        shard_tokens: 50_000,
+        pack_path: Some(pack_path.clone()),
+        split: PackSplit::Train,
+        ..GenerateConfig::default()
+    };
+    let man3 = generate_stream_with_pack(&cfg_s3, Some(&pack)).unwrap();
+    assert!(!man3.verify_shards.is_empty());
+    let audit3 = audit_dataset_with_mode(
+        &AuditConfig {
+            input_path: s3_dir.join(&man3.shards[0]),
+            max_records: None,
+        },
+        Some(GenMode::Pretrain),
+        None,
+    )
+    .unwrap();
+    assert_eq!(audit3.failed_records, 0, "Stage3 audit failed: {audit3:?}");
+
+    // Negative check: raw .txt containing <think> without verify manifest is rejected
+    let bad_txt = s0_dir.join("tampered.txt");
+    fs::write(&bad_txt, "Problem:\nTest\n\nSolution:\n<think>oops</think>Final answer: 1\n").unwrap();
+    let bad_rep = audit_dataset_with_mode(
+        &AuditConfig {
+            input_path: bad_txt.clone(),
+            max_records: None,
+        },
+        Some(GenMode::Pretrain),
+        None,
+    )
+    .unwrap();
+    assert!(bad_rep.failed_records > 0 && bad_rep.forbidden_tag_count > 0);
+
+    // 2. PackSplit::Train vs PackSplit::Eval deterministic isolation (zero P1 skin overlap + clean World prose formatting)
+    let tr_cfg = GenerateConfig {
+        seed: 30303,
+        domain: Domain::Logic,
+        mode: GenMode::Pretrain,
+        families: vec![FamilyId::DrtTransitiveOrder, FamilyId::DrtEntityState, FamilyId::DrtScheduleGrid],
+        split: PackSplit::Train,
+        ..GenerateConfig::default()
+    };
+    let ev_cfg = GenerateConfig {
+        seed: 30304,
+        domain: Domain::Logic,
+        mode: GenMode::Rlvr,
+        families: vec![FamilyId::DrtTransitiveOrder, FamilyId::DrtEntityState, FamilyId::DrtScheduleGrid],
+        split: PackSplit::Eval,
+        ..GenerateConfig::default()
+    };
+    let tr_batch = generate_batch_with_pack(&tr_cfg, 36, None).unwrap();
+    let ev_batch = generate_batch_with_pack(&ev_cfg, 36, None).unwrap();
+    let tr_skins: HashSet<u16> = tr_batch.iter().map(|s| s.template_id).collect();
+    let ev_skins: HashSet<u16> = ev_batch.iter().map(|s| s.template_id).collect();
+    assert!(
+        tr_skins.is_disjoint(&ev_skins),
+        "Train and Eval skins must be disjoint: {tr_skins:?} vs {ev_skins:?}"
+    );
+
+    // Check PackSplit entity/doc partition helpers on large-pack sizes
+    for q in 0..50u64 {
+        assert_ne!(
+            PackSplit::Train.allows_entity_qid(q, 500),
+            PackSplit::Eval.allows_entity_qid(q, 500)
+        );
+        assert_ne!(
+            PackSplit::Train.allows_doc_id(q, 500),
+            PackSplit::Eval.allows_doc_id(q, 500)
+        );
+    }
+
+    // Check pretrain_prose textbook formatting emits clean article without Problem:/Solution: wrapper
+    let w_cfg = GenerateConfig {
+        seed: 30305,
+        domain: Domain::World,
+        mode: GenMode::Pretrain,
+        families: vec![FamilyId::WorldCleanSummary],
+        ..GenerateConfig::default()
+    };
+    let w_samples = generate_batch_with_pack(&w_cfg, 12, Some(&pack)).unwrap();
+    let saw_raw_prose = w_samples.iter().any(|s| {
+        s.rule_tags.contains(&"pretrain_prose") && !format_sample(s, OutputFormat::Textbook).starts_with("Problem:")
+    });
+    assert!(saw_raw_prose, "expected pure pretrain_prose formatting in WorldCleanSummary");
+
+    let _ = fs::remove_dir_all(&s0_dir);
+    let _ = fs::remove_dir_all(&s3_dir);
     let _ = fs::remove_file(&pack_path);
     let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
 }

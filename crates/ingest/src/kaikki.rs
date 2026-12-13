@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
 
@@ -9,7 +9,9 @@ use lexq_core::pack::schema::{
     KAIKKI_STARTS_VOWEL, KAIKKI_STATIVE, KAIKKI_UNCOUNTABLE, KaikkiEntryRec, KaikkiSenseRec,
     WN_POS_ADJ, WN_POS_ADV, WN_POS_NOUN, WN_POS_VERB,
 };
-use lexq_core::{PackError, indefinite_article, is_valid_en_text};
+use lexq_core::{
+    PackError, fold_latin_to_ascii_lower, indefinite_article, is_valid_en_text,
+};
 
 use crate::wikidata::open_compressed_reader;
 use crate::writer::StringArenaBuilder;
@@ -48,10 +50,20 @@ pub fn ingest_kaikki_stream(
     wn_lookup: &HashMap<(String, u8), u32>,
     arena: &mut StringArenaBuilder,
 ) -> Result<(Vec<KaikkiEntryRec>, Vec<KaikkiSenseRec>), PackError> {
+    ingest_kaikki_stream_with_telemetry(path, wn_lookup, arena).map(|(e, s, _)| (e, s))
+}
+
+pub fn ingest_kaikki_stream_with_telemetry(
+    path: &Path,
+    wn_lookup: &HashMap<(String, u8), u32>,
+    arena: &mut StringArenaBuilder,
+) -> Result<(Vec<KaikkiEntryRec>, Vec<KaikkiSenseRec>, u64), PackError> {
     let mut reader = open_compressed_reader(path)?;
     let mut line = String::with_capacity(4096);
     let mut entries = Vec::new();
     let mut senses = Vec::new();
+    let mut seen_word_pos: HashSet<(String, u8)> = HashSet::new();
+    let mut dropped_form_of = 0u64;
 
     loop {
         line.clear();
@@ -93,7 +105,10 @@ pub fn ingest_kaikki_stream(
         };
 
         let mut morph_flags = 0u32;
-        let word_low = word.to_ascii_lowercase();
+        let word_low = fold_latin_to_ascii_lower(word);
+        if !seen_word_pos.insert((word_low.clone(), pos)) {
+            continue;
+        }
         if indefinite_article(word, None) == "an" {
             morph_flags |= KAIKKI_STARTS_VOWEL;
         }
@@ -117,24 +132,15 @@ pub fn ingest_kaikki_stream(
         let wn_idx = wn_lookup.get(&(word_low, pos)).copied().unwrap_or(u32::MAX);
 
         for rs in raw_senses {
-            let Some(gloss) = rs
-                .get("glosses")
-                .and_then(|g| g.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-                .or_else(|| rs.get("gloss").and_then(|v| v.as_str()))
-                .map(str::trim)
-            else {
-                continue;
-            };
-            if gloss.len() < 8 || gloss.len() > 240 || !is_valid_en_text(gloss.as_bytes()) {
-                continue;
-            }
             let mut tags_mask = 0u32;
+            let mut is_inflection_form = false;
             if let Some(tags) = rs.get("tags").and_then(|t| t.as_array()) {
                 for t in tags {
                     if let Some(ts) = t.as_str() {
                         match ts {
+                            "form-of" | "alt-of" => {
+                                is_inflection_form = true;
+                            }
                             "countable" => {
                                 morph_flags |= KAIKKI_COUNTABLE;
                                 tags_mask |= KAIKKI_COUNTABLE;
@@ -151,6 +157,26 @@ pub fn ingest_kaikki_stream(
                         }
                     }
                 }
+            }
+            if is_inflection_form
+                || rs.get("form_of").is_some_and(|v| !v.is_null())
+                || rs.get("alt_of").is_some_and(|v| !v.is_null())
+            {
+                dropped_form_of += 1;
+                continue;
+            }
+            let Some(gloss) = rs
+                .get("glosses")
+                .and_then(|g| g.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .or_else(|| rs.get("gloss").and_then(|v| v.as_str()))
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if gloss.len() < 8 || gloss.len() > 240 || !is_valid_en_text(gloss.as_bytes()) {
+                continue;
             }
             let gloss_ps = arena.intern(gloss)?;
             senses.push(KaikkiSenseRec {
@@ -188,5 +214,5 @@ pub fn ingest_kaikki_stream(
         });
     }
 
-    Ok((entries, senses))
+    Ok((entries, senses, dropped_form_of))
 }

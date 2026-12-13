@@ -292,9 +292,16 @@ def mine_hard_examples(
         if val is None:
             return ""
         if isinstance(val, dict):
+            if not val:
+                return ""
+            max_v = max(1, max(int(v) for v in val.values()))
             parts: list[str] = []
             for k, v in val.items():
-                parts.extend([k] * max(1, int(v)))
+                iv = int(v)
+                if iv <= 0:
+                    continue
+                reps = min(64, max(1, round(iv * 64 / max_v) if max_v > 64 else iv))
+                parts.extend([k] * reps)
             return ",".join(parts)
         return ",".join(val)
 

@@ -33,7 +33,7 @@ lexq/
     ├── ingest/                 # lexq-ingest (#![forbid(unsafe_code)]): M2 Wiki/Wikidata + M3 WordNet/Kaikki/ConceptNet -> lexq_pack.bin
     ├── verify/                 # lexq-verify (#![forbid(unsafe_code)]): 11 VerifierSpec variants, zero-dep JSON, 3-axis PRM, GRPO, RLVR extractor
     ├── gen/                    # lexq-gen (#![forbid(unsafe_code)]): 4-pillar (18-family) factory, QuotaTracker (xxh3_64), .zst stream, filter, miner
-    ├── cli/                    # lexq-cli (#![forbid(unsafe_code)]): gen, verify, prm, filter, ingest, pack-info, bench
+    ├── cli/                    # lexq-cli (#![forbid(unsafe_code)]): gen, verify, prm, filter, audit, coach, eval-set, eval-score, ingest, pack-info, bench
     └── py/                     # lexq-py: cdylib + rlib C-ABI bridge (catch_unwind + pack cache) + Python ctypes wrapper
         └── python/lexq/
             ├── __init__.py     # Core ctypes bindings & high-level API
@@ -284,7 +284,7 @@ When `--domain mixed` is active:
 | P4 | `rag_extractive_qa` | M2 | Short-span extractive QA or leak-free `AbstentionCheck` (`Not Mentioned`) verified against dates, 5% numbers, ~180 demonyms, and trigger keywords. |
 | P4 | `rag_two_doc_conflict` | M2 | Doc A (clean Wiki lead) vs Doc B (unique word-bounded single-point mutation with `a`/`an` agreement & age/duration exclusion) -> `(conflict_attr, claim_a, claim_b)`. |
 
-**P1 12 Orthogonal Domain Skins:** `maritime_berth`, `hospital_triage`, `chem_reagent`, `rail_dispatch`, `satellite_pass`, `rare_book_vault`, `museum_wing`, `culinary_prep`, `ci_runner`, `greenhouse_bay`, `dig_strata`, `hangar_bay`.
+**P1 18 Orthogonal Domain Skins:** `maritime_berth`, `hospital_triage`, `chem_reagent`, `rail_dispatch`, `satellite_pass`, `rare_book_vault`, `museum_wing`, `culinary_prep`, `ci_runner`, `greenhouse_bay`, `dig_strata`, `hangar_bay`, `observatory_dome`, `subsea_cable`, `symphony_hall`, `biotech_fermentor`, `polar_outpost`, `grid_substation` (with 20% OOD holdout when `--split train|eval`).
 
 ### 4.3 Difficulty Tiers, Curriculum Profiles, Formats & Modes
 
@@ -292,12 +292,18 @@ When `--domain mixed` is active:
 
 | Profile | Tier 1 | Tier 2 | Tier 3 | Tier 4 | Tier 5 | Recommended Training Use |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `pretrain` | 30% | 35% | 20% | 10% | 5% | Early base pretraining |
-| `balanced` | 15% | 30% | 30% | 15% | 10% | Faz 2 base pretrain / mid-train |
-| `hard` | 5% | 15% | 30% | 30% | 20% | Dedicated organ SFT & RLVR |
+| `easy` | 55% | 40% | 5% | 0% | 0% | RLVR warmup ramp (40–65% pass zone) |
+| `pretrain` | 30% | 35% | 20% | 10% | 5% | General pretraining |
+| `balanced` | 20% | 30% | 30% | 20% | 0% | Mid-train / standard SFT mix |
+| `hard` | 0% | 0% | 35% | 40% | 25% | Dedicated organ SFT & hard RLVR |
+| `stage0` (`P-Stage 0`) | 95% | 5% | 0% | 0% | 0% | Pure Pretrain `ST-0..ST-4 = 50/40/5/5/0` |
+| `stage1` (`P-Stage 1`) | 55% | 45% | 0% | 0% | 0% | Pure Pretrain `ST-0..ST-4 = 15/35/25/20/5` |
+| `stage2` (`P-Stage 2`) | 15% | 45% | 40% | 0% | 0% | Pure Pretrain `ST-0..ST-4 = 5/20/35/25/15` |
+| `stage3` (`P-Stage 3`) | 0% | 10% | 35% | 35% | 20% | Pure Pretrain `ST-0..ST-4 = 5/10/30/25/30` |
+| `stage4` (`P-Stage 4`) | 15% | 20% | 25% | 25% | 15% | Pure Pretrain `ST-0..ST-4 = 5/5/30/25/35` |
 
 **Output Formats (`--format`):**
-- `textbook`: Rotates `Problem:/Solution:`, `Example./Derivation:`, `Exercise:/Steps:`, `Task:/Work:` by `id % 4`, separated by `\n\n`.
+- `textbook`: Emits clean encyclopedic exposition directly when `pretrain_prose` is tagged; otherwise rotates 6 headers (`Problem:/Solution:`, `Example./Derivation:`, `Exercise:/Steps:`, `Worked Example:/Reasoning:`, `Study Problem:/Proof:`, `Practice Task:/Work:`) separated by `\n\n`. When streaming in `--mode pretrain` (or with `--verify-manifest`), writes a sibling `shard_NNNNN.verify.jsonl[.zst]` sidecar for `lexq-cli audit --mode pretrain`.
 - `chatml`: `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{response}<|im_end|>`, separated by `\n\n`.
 - `jsonl`: One JSON object per line (`SyntheticSample`).
 
@@ -357,6 +363,32 @@ When `--domain mixed` is active:
   --format textbook \
   --mode pretrain \
   --curriculum balanced
+
+# 5. Pure Synthetic Pretraining (P-Stage 0..4, Train/Eval Split Isolation & Audit)
+./target/release/lexq-cli gen \
+  --pack ./data/lexq_pack.bin \
+  --domain mixed \
+  --format textbook \
+  --mode pretrain \
+  --curriculum stage0 \
+  --split train \
+  --out-dir ./data/lexq_pretrain_s0 \
+  --target-tokens 50000000 \
+  --shard-tokens 25000000 \
+  --compress zstd
+
+./target/release/lexq-cli audit --input ./data/lexq_pretrain_s0/shard_00000.txt.zst --mode pretrain
+
+# 6. Disjoint Held-Out OOD Eval Set & Quantitative Scoring
+./target/release/lexq-cli eval-set \
+  --pack ./data/lexq_pack.bin \
+  --domain mixed \
+  --per-family 15 \
+  --split eval \
+  --exclude-fps ./data/lexq_pretrain_s0/shard_00000.verify.jsonl.zst \
+  --out ./data/lexq_eval_ood.jsonl
+./target/release/lexq-cli audit --input ./data/lexq_eval_ood.jsonl
+./target/release/lexq-cli eval-score --eval-set ./data/lexq_eval_ood.jsonl --preds ./data/preds.jsonl
 ```
 
 ### 4.5 JSONL & Extended `manifest.json` Schemas
@@ -376,6 +408,7 @@ When `--domain mixed` is active:
   "rule_tags": ["nli_with_span", "grounding", "wiki_lead"],
   "prompt": "Passage: ...\nClaim: ...\nDetermine whether the claim is Supported, Refuted, or Not Mentioned, and quote the minimal verbatim span.\nEnd with lines:\nVerdict: <Supported|Refuted|Not Mentioned>\nSpan: \"<verbatim span or NONE>\"",
   "response": "Check: ...\nSpan: \"...\"\nVerdict: Supported\nSpan: \"...\"",
+  "steps": ["Check: ...", "Span: \"...\""],
   "final_answer": "Supported",
   "verifier_spec": {
     "kind": "NliWithSpan",
@@ -410,6 +443,7 @@ When `--domain mixed` is active:
   "pack_version": 1,
   "pack_payload_xxh3_64": "9f8c7a6b5e4d3c2b",
   "shards": ["shard_00000.txt.zst", "shard_00001.txt.zst"],
+  "verify_shards": ["shard_00000.verify.jsonl.zst", "shard_00001.verify.jsonl.zst"],
   "by_pillar": {"P1": 855270, "P2": 513163, "P3": 1026328, "P4": 1026328},
   "by_family": {"drt_transitive_order": 122181},
   "by_tier": {"tier_1": 513163, "tier_2": 1026326, "tier_3": 1026326, "tier_4": 513163, "tier_5": 342111},
@@ -604,7 +638,7 @@ def compute_lexq_bit4_reward(
       - 0.0 immediate hard gate on format violations (<think>, \boxed{}, non-EN)
       - 0.0 PRM credit when < 2 steps or only NoProgress/no-op steps exist
       - Correct outcome: 0.70 + 0.30 * effective_prm
-      - Wrong outcome:   min(0.15, 0.20 * effective_prm)
+      - Wrong outcome:   min(0.02, 0.02 * effective_prm)
     """
     v = lexq.verify_response(response, verifier_spec)
     if not v["format_ok"]:
@@ -636,7 +670,7 @@ def compute_lexq_bit4_reward(
     if v["outcome_ok"]:
         total_reward = 0.70 + 0.30 * effective_prm
     else:
-        total_reward = min(0.15, 0.20 * effective_prm)
+        total_reward = min(0.02, 0.02 * effective_prm)
 
     return {
         "reward": total_reward,

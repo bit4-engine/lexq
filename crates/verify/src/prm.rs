@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use lexq_core::units::parse_unit;
+use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
 use lexq_core::{
-    contains_word_bounded_folded, contains_word_bounded_str, count_words_bytes, has_forbidden_tag,
-    is_valid_en_text,
+    RationalQty, contains_word_bounded_folded, contains_word_bounded_str, count_words_bytes,
+    fold_latin_to_ascii_lower, has_forbidden_tag, is_valid_en_text,
 };
 
 use crate::spec::{LexqErrorKind, NliLabel, PrmResult, StepScore, VerifierSpec, VerifyResult};
@@ -210,16 +210,42 @@ fn starts_with_any(low: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| low.starts_with(p))
 }
 
+const COMMON_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "that", "this", "with", "from", "were", "have", "been", "into", "over",
+    "also", "than", "then", "when", "what", "where", "which", "while", "about", "after", "before",
+    "their", "there", "these", "those", "would", "could", "should", "being", "under", "other",
+    "passage", "supporting", "claim", "source", "sources", "states", "compare", "document",
+    "between", "provided", "text", "stated", "abstain", "exact", "match", "none", "fact", "only",
+    "using", "check", "scan", "search", "verify", "confirm", "read", "carefully", "locate",
+    "direct", "statement", "inside", "details", "explicit", "rather", "guess", "directly",
+    "mentioned", "conclusion", "evidence", "against", "wording", "sentences",
+];
+
+fn extract_meaningful_tokens(reference: &str, exclude_stop_words: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in reference.split(|c: char| !c.is_alphanumeric()) {
+        if raw.is_empty() {
+            continue;
+        }
+        let tok_low = fold_latin_to_ascii_lower(raw);
+        let is_proper = raw.chars().next().is_some_and(|c| c.is_uppercase()) && tok_low.len() >= 2;
+        if (tok_low.len() < 4 && !is_proper)
+            || COMMON_STOPWORDS.contains(&tok_low.as_str())
+            || exclude_stop_words.contains(&tok_low.as_str())
+        {
+            continue;
+        }
+        out.push(tok_low);
+    }
+    out
+}
+
 fn shares_content_word(step_low: &str, reference: &str, exclude_stop_words: &[&str]) -> bool {
     if reference.is_empty() {
         return false;
     }
-    let ref_low = reference.to_ascii_lowercase();
-    for raw in ref_low.split(|c: char| !c.is_alphanumeric()) {
-        if raw.len() < 4 || exclude_stop_words.contains(&raw) {
-            continue;
-        }
-        if contains_word_bounded_ci(step_low, raw) {
+    for tok_low in extract_meaningful_tokens(reference, exclude_stop_words) {
+        if contains_word_bounded_ci(step_low, &tok_low) {
             return true;
         }
     }
@@ -309,21 +335,8 @@ fn check_ordered_step(
         return Some(LexqErrorKind::StateViolation);
     }
 
-    // Look for "order:" or "->" / "<" chain assertions
-    let chain_str = if let Some(pos) = low.find("order:") {
-        Some(&step[pos + "order:".len()..])
-    } else if low.starts_with("order ") {
-        Some(&step["order ".len()..])
-    } else if let (Some(l), Some(r)) = (step.find('('), step.rfind(')'))
-        && l < r
-        && step[l..r].contains("->")
-    {
-        Some(&step[l + 1..r])
-    } else {
-        None
-    };
-
-    if let Some(cs) = chain_str {
+    // Look for "order:" or "->" / "<" chain assertions (with or without explicit `order:` / `(...)`)
+    if let Some((is_strict_chain, cs)) = extract_order_chain(step, &low) {
         let clean = cs.trim().trim_end_matches('.');
         let sep = if clean.contains("->") {
             "->"
@@ -342,43 +355,31 @@ fn check_ordered_step(
             return Some(LexqErrorKind::StateViolation);
         }
 
-        let mut prev_pos: Option<usize> = None;
-        let mut matched_expected = 0usize;
-        for item in items {
-            let pos_opt = expected.iter().enumerate().position(|(idx, e)| {
-                e.eq_ignore_ascii_case(item)
-                    || allow_alias_per_slot
-                        .get(idx)
-                        .is_some_and(|als| als.iter().any(|a| a.eq_ignore_ascii_case(item)))
-            });
-            if let Some(pos) = pos_opt {
-                matched_expected += 1;
-                if require_strict_order
-                    && let Some(pp) = prev_pos
-                    && pos <= pp
-                {
-                    return Some(LexqErrorKind::StateViolation);
-                }
-                prev_pos = Some(pos);
-            }
+        if order_chain_valid(&items, expected, allow_alias_per_slot, require_strict_order, !is_strict_chain) {
+            return None;
         }
-        return if matched_expected >= 2 {
-            None
-        } else {
-            Some(LexqErrorKind::StateViolation)
-        };
+        return Some(LexqErrorKind::StateViolation);
     }
 
-    // Distractor / constraint setup line must reference at least one expected entity
+    // Distractor / constraint setup line must reference at least one expected entity AND a relational cue
     let mentions_expected = expected.iter().enumerate().any(|(idx, e)| {
-        let e_low = e.to_ascii_lowercase();
+        let e_low = fold_latin_to_ascii_lower(e);
         (!e_low.is_empty() && contains_word_bounded_ci(&low, &e_low))
             || allow_alias_per_slot.get(idx).is_some_and(|als| {
                 als.iter()
-                    .any(|a| contains_word_bounded_ci(&low, &a.to_ascii_lowercase()))
+                    .any(|a| contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a)))
             })
     });
-    if mentions_expected {
+    let has_order_cue = low.contains("before")
+        || low.contains("after")
+        || low.contains("precede")
+        || low.contains("earlier")
+        || low.contains("later")
+        || low.contains('<')
+        || low.contains("->")
+        || low.contains("order")
+        || low.contains("position");
+    if mentions_expected && has_order_cue {
         None
     } else {
         Some(LexqErrorKind::StateViolation)
@@ -441,6 +442,9 @@ fn check_kv_step(
                 if is_final_state && !matches_kv_val(val, exp, aliases.get(key)) {
                     return Some(LexqErrorKind::StateViolation);
                 }
+                if !is_final_state && !matches_any_kv_val(val, expected, aliases) {
+                    return Some(LexqErrorKind::StateViolation);
+                }
                 kv_hits += 1;
             } else {
                 // Unknown entity/key hallucinated in state trace
@@ -454,7 +458,10 @@ fn check_kv_step(
 
     // 3. Domain-grounded non-`=` checkpoints in P1/P2/P3 KV tasks:
     if low.starts_with("eliminate:")
-        && (low.contains("prune") || low.contains("pair") || low.contains("clue"))
+        && (low.contains("prune")
+            || low.contains("pair")
+            || low.contains("clue")
+            || (low.contains("domain") && low.contains("sequentially")))
     {
         return None;
     }
@@ -470,31 +477,74 @@ fn check_kv_step(
         return None;
     }
 
-    let mentions_kv = expected.iter().any(|(k, v)| {
-        let kl = k.to_ascii_lowercase();
-        let vl = v.to_ascii_lowercase();
-        (!kl.is_empty() && contains_word_bounded_ci(&low, &kl))
-            || (!vl.is_empty() && contains_word_bounded_ci(&low, &vl))
+    let mentions_kv_pair = expected.iter().any(|(k, v)| {
+        let kl = fold_latin_to_ascii_lower(k);
+        let vl = fold_latin_to_ascii_lower(v);
+        let has_k = !kl.is_empty() && contains_word_bounded_ci(&low, &kl);
+        let has_v = (!vl.is_empty() && contains_word_bounded_ci(&low, &vl))
             || aliases.get(k).is_some_and(|als| {
                 als.iter()
-                    .any(|a| contains_word_bounded_ci(&low, &a.to_ascii_lowercase()))
-            })
+                    .any(|a| contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a)))
+            });
+        has_k && has_v
     });
-    if mentions_kv {
+    if mentions_kv_pair {
         None
     } else {
         Some(LexqErrorKind::StateViolation)
     }
 }
 
+fn matches_folded_ci(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    (!a.is_ascii() || !b.is_ascii())
+        && fold_latin_to_ascii_lower(a) == fold_latin_to_ascii_lower(b)
+}
+
 fn matches_kv_val(got: &str, exp: &str, al_opt: Option<&Vec<String>>) -> bool {
-    if got.eq_ignore_ascii_case(exp) {
+    if matches_folded_ci(got, exp) {
         return true;
     }
     if let Some(als) = al_opt {
-        return als.iter().any(|a| got.eq_ignore_ascii_case(a));
+        return als.iter().any(|a| matches_folded_ci(got, a));
     }
     false
+}
+
+fn matches_any_kv_val(
+    got: &str,
+    expected: &std::collections::BTreeMap<String, String>,
+    aliases: &std::collections::BTreeMap<String, Vec<String>>,
+) -> bool {
+    expected
+        .iter()
+        .any(|(k, exp)| matches_kv_val(got, exp, aliases.get(k)))
+}
+
+fn parse_binary_int_expr(expr: &str) -> Option<i64> {
+    if let Some((a_s, b_s)) = expr.split_once('-') {
+        let a_trim = a_s.trim();
+        let b_trim = b_s.trim();
+        if !a_trim.is_empty()
+            && !b_trim.is_empty()
+            && let (Ok(a), Ok(b)) = (a_trim.parse::<i64>(), b_trim.parse::<i64>())
+        {
+            return a.checked_sub(b);
+        }
+    }
+    if let Some((a_s, b_s)) = expr.split_once('+') {
+        let a_trim = a_s.trim();
+        let b_trim = b_s.trim();
+        if !a_trim.is_empty()
+            && !b_trim.is_empty()
+            && let (Ok(a), Ok(b)) = (a_trim.parse::<i64>(), b_trim.parse::<i64>())
+        {
+            return a.checked_add(b);
+        }
+    }
+    None
 }
 
 fn check_int_delta_step(step: &str, expected: i64) -> Option<LexqErrorKind> {
@@ -507,9 +557,8 @@ fn check_int_delta_step(step: &str, expected: i64) -> Option<LexqErrorKind> {
     if !step.bytes().any(|b| b.is_ascii_digit()) {
         return Some(LexqErrorKind::StateViolation);
     }
-    if let Some(rest) = low.strip_prefix("date delta:") {
-        let _ = rest;
-        // Check explicit `(A - B) = C` equation when present
+    if low.starts_with("date delta:") {
+        // Check explicit `(A - B) = C` or `(A-B)=C` / `(A+B)=C` equation when `=` is present
         if let Some(eq_pos) = step.find('=') {
             let lhs = &step[..eq_pos];
             let rhs = step[eq_pos + 1..].trim();
@@ -521,20 +570,33 @@ fn check_int_delta_step(step: &str, expected: i64) -> Option<LexqErrorKind> {
                 && l_par < r_par
             {
                 let expr = &lhs[l_par + 1..r_par];
-                if let Some((a_s, b_s)) = expr.split_once(" - ")
-                    && let (Ok(a), Ok(b)) = (a_s.trim().parse::<i64>(), b_s.trim().parse::<i64>())
-                    && a - b != c_val
+                if let Some(calc) = parse_binary_int_expr(expr)
+                    && calc != c_val
                 {
                     return Some(LexqErrorKind::StateViolation);
                 }
             }
-            if let Some(c_val) = rhs_num
-                && c_val != expected
-            {
-                return Some(LexqErrorKind::ExactMismatch);
+            if let Some(c_val) = rhs_num {
+                if c_val != expected {
+                    return Some(LexqErrorKind::ExactMismatch);
+                }
+                return None;
             }
+            return Some(LexqErrorKind::StateViolation);
         }
-        return None;
+        // Without `=`, allow anchor-date steps (start/end/anchor/historical) or `equals <expected>`
+        let exp_str = expected.to_string();
+        let is_anchor = low.contains("start")
+            || low.contains("target")
+            || low.contains("anchor")
+            || low.contains("historical")
+            || low.contains("bce")
+            || low.contains("ce");
+        let is_equals = low.contains("equals") && contains_word_bounded_ci(&low, &exp_str);
+        if is_anchor || is_equals {
+            return None;
+        }
+        return Some(LexqErrorKind::StateViolation);
     }
     if low.contains("year") || low.contains("date") || low.contains("span") || low.contains("age") {
         None
@@ -623,9 +685,6 @@ fn check_exact_label_step(
         || allowed_labels
             .iter()
             .any(|l| !l.is_empty() && contains_word_bounded_ci(&low, &l.to_ascii_lowercase()));
-    if mentions_label {
-        return None;
-    }
 
     let has_any_allowed = |targets: &[&str]| -> bool {
         allowed_labels.iter().any(|l| {
@@ -673,7 +732,21 @@ fn check_exact_label_step(
         &["voice", "agent", "patient", "gloss", "definition", "syntactic", "semantic"]
     };
 
-    if cues.iter().any(|kw| low.contains(kw)) {
+    let has_domain_cue = cues.iter().any(|kw| {
+        let is_bare_label = has_any_allowed(&[kw]);
+        !is_bare_label && low.contains(kw)
+    });
+    if has_domain_cue {
+        return None;
+    }
+    if mentions_label
+        && (low.starts_with("state:")
+            || low.contains("classified as")
+            || low.contains("witness")
+            || low.contains("->")
+            || low.contains("exists")
+            || low.contains("proven"))
+    {
         None
     } else {
         Some(LexqErrorKind::StateViolation)
@@ -682,23 +755,96 @@ fn check_exact_label_step(
 
 fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
     match spec {
+        VerifierSpec::OrderedList {
+            expected,
+            allow_alias_per_slot,
+            require_strict_order,
+        } => {
+            if expected.len() < 2 {
+                return true;
+            }
+            steps.iter().any(|s| {
+                let low = s.to_ascii_lowercase();
+                let mut matched = 0usize;
+                for (idx, exp) in expected.iter().enumerate() {
+                    let exp_l = fold_latin_to_ascii_lower(exp);
+                    let hit = (!exp_l.is_empty() && contains_word_bounded_ci(&low, &exp_l))
+                        || allow_alias_per_slot.get(idx).is_some_and(|als| {
+                            als.iter()
+                                .any(|a| contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a)))
+                        });
+                    if hit {
+                        matched += 1;
+                    }
+                }
+                if matched < 2 {
+                    return false;
+                }
+                if let Some((is_strict_chain, body)) = extract_order_chain(s, &low)
+                    && let Some(sep) = if body.contains("->") {
+                        Some("->")
+                    } else if body.contains('<') {
+                        Some("<")
+                    } else {
+                        None
+                    }
+                {
+                    let items: Vec<&str> = body
+                        .split(sep)
+                        .map(|t| {
+                            t.trim()
+                                .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '.'))
+                        })
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    return items.len() >= 2
+                        && order_chain_valid(
+                            &items,
+                            expected,
+                            allow_alias_per_slot,
+                            *require_strict_order,
+                            !is_strict_chain,
+                        );
+                }
+                low.contains("precede") || low.contains("before") || low.contains("after")
+            })
+        }
         VerifierSpec::KeyValueMap {
             expected, aliases, ..
         } => steps.iter().any(|s| {
             let low = s.to_ascii_lowercase();
+            if low.starts_with("assign:") || s.contains('=') {
+                return expected.iter().any(|(k, _)| {
+                    let kl = fold_latin_to_ascii_lower(k);
+                    !kl.is_empty() && contains_word_bounded_ci(&low, &kl)
+                });
+            }
             expected.iter().any(|(k, v)| {
-                let kl = k.to_ascii_lowercase();
-                let vl = v.to_ascii_lowercase();
-                (!kl.is_empty() && contains_word_bounded_ci(&low, &kl))
-                    || (!vl.is_empty() && contains_word_bounded_ci(&low, &vl))
+                let kl = fold_latin_to_ascii_lower(k);
+                let vl = fold_latin_to_ascii_lower(v);
+                let has_k = !kl.is_empty() && contains_word_bounded_ci(&low, &kl);
+                let has_v = (!vl.is_empty() && contains_word_bounded_ci(&low, &vl))
                     || aliases.get(k).is_some_and(|als| {
                         als.iter()
-                            .any(|a| contains_word_bounded_ci(&low, &a.to_ascii_lowercase()))
-                    })
+                            .any(|a| contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a)))
+                    });
+                has_k && has_v
             })
         }),
-        VerifierSpec::ExactQty { unit, .. } => {
+        VerifierSpec::ExactQty {
+            expected_num,
+            expected_den,
+            unit,
+            rel_tol_num,
+            rel_tol_den,
+            abs_tol_num,
+            abs_tol_den,
+            ..
+        } => {
             let Ok(exp_u) = parse_unit(unit) else {
+                return false;
+            };
+            let Ok(exp_si) = to_si_rational(*expected_num, *expected_den, exp_u) else {
                 return false;
             };
             steps.iter().any(|s| {
@@ -709,15 +855,41 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
                 let tokens: Vec<&str> = s.split_whitespace().collect();
                 tokens.windows(2).any(|win| {
                     let num_clean = win[0].trim_matches(|c: char| matches!(c, '(' | ')' | ','));
-                    let is_num = num_clean.bytes().any(|b| b.is_ascii_digit())
-                        && num_clean
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'/'));
-                    if !is_num {
+                    let Ok((rn, rd)) = parse_decimal_rational(num_clean) else {
+                        return false;
+                    };
+                    let u_tok = win[1].trim_matches(|c: char| matches!(c, ')' | ',' | '.' | ';'));
+                    let Ok(pu) = parse_unit(u_tok) else {
+                        return false;
+                    };
+                    if pu.canonical.is_empty() || pu.dim != exp_u.dim {
                         return false;
                     }
-                    let u_tok = win[1].trim_matches(|c: char| matches!(c, ')' | ',' | '.' | ';'));
-                    parse_unit(u_tok).is_ok_and(|pu| !pu.canonical.is_empty() && pu.dim == exp_u.dim)
+                    let Ok(step_si) = to_si_rational(rn, rd, pu) else {
+                        return false;
+                    };
+                    let Ok(diff) = step_si.checked_sub(exp_si).and_then(RationalQty::abs) else {
+                        return false;
+                    };
+                    if diff.num == 0 {
+                        return true;
+                    }
+                    let abs_b = lexq_core::units::scale_only_to_si_rational(
+                        *abs_tol_num as i128,
+                        (*abs_tol_den).max(1) as u128,
+                        exp_u,
+                    )
+                    .unwrap_or(RationalQty {
+                        num: 0,
+                        den: 1,
+                        dim: exp_u.dim,
+                    });
+                    let rel_b = exp_si
+                        .abs()
+                        .and_then(|q| q.mul_scalar_ratio(*rel_tol_num as u128, (*rel_tol_den).max(1) as u128))
+                        .unwrap_or(abs_b);
+                    diff.le_same_dim(abs_b).unwrap_or(false)
+                        || diff.le_same_dim(rel_b).unwrap_or(false)
                 })
             })
         }
@@ -725,23 +897,44 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
             let exp_str = expected.to_string();
             steps.iter().any(|s| {
                 let low = s.to_ascii_lowercase();
-                low.starts_with("date delta:") && contains_word_bounded_ci(&low, &exp_str)
+                low.starts_with("date delta:")
+                    && contains_word_bounded_ci(&low, &exp_str)
+                    && (low.contains('=') || low.contains("equals"))
             })
+        }
+        VerifierSpec::ExactLabel { expected, .. } => {
+            let exp_l = fold_latin_to_ascii_lower(expected);
+            steps
+                .iter()
+                .any(|s| !exp_l.is_empty() && contains_word_bounded_ci(&s.to_ascii_lowercase(), &exp_l))
         }
         VerifierSpec::NliWithSpan { label, passage, .. } => {
             let p_norm = normalize_ws_lower(passage);
+            if *label == NliLabel::NotMentioned {
+                let has_span_none = steps.iter().any(|s| {
+                    let low = s.to_ascii_lowercase();
+                    low.starts_with("span:") && low.contains("none")
+                });
+                if !has_span_none {
+                    return false;
+                }
+                let has_passage_words = !extract_meaningful_tokens(passage, &[]).is_empty();
+                if has_passage_words {
+                    return steps
+                        .iter()
+                        .any(|s| shares_content_word(&s.to_ascii_lowercase(), passage, &[]));
+                }
+                return true;
+            }
             steps.iter().any(|s| {
                 let low = s.to_ascii_lowercase();
-                if low.starts_with("span:") {
-                    if *label == NliLabel::NotMentioned {
-                        return low.contains("none");
-                    }
-                    if let Some(q) = extract_quoted_span(s) {
-                        let qn = normalize_ws_lower(q);
-                        return is_meaningful_span_for_passage(&qn, &p_norm) && p_norm.contains(&qn);
-                    }
+                if low.starts_with("span:")
+                    && let Some(q) = extract_quoted_span(s)
+                {
+                    let qn = normalize_ws_lower(q);
+                    return is_meaningful_span_for_passage(&qn, &p_norm) && p_norm.contains(&qn);
                 }
-                shares_content_word(&low, passage, &[])
+                false
             })
         }
         VerifierSpec::AbstentionCheck {
@@ -749,40 +942,55 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
             expected_answer,
             passage,
             ..
-        } => steps.iter().any(|s| {
-            let low = s.to_ascii_lowercase();
-            if *should_abstain
-                && (low.contains("abstain") || low.contains("absent") || low.contains("omits"))
-            {
-                return true;
+        } => {
+            let has_passage_words = !extract_meaningful_tokens(passage, &[]).is_empty();
+            let has_content = !has_passage_words
+                || steps
+                    .iter()
+                    .any(|s| shares_content_word(&s.to_ascii_lowercase(), passage, &[]));
+            if *should_abstain {
+                let has_abs_cue = steps.iter().any(|s| {
+                    let low = s.to_ascii_lowercase();
+                    low.contains("abstain")
+                        || low.contains("absent")
+                        || low.contains("omits")
+                        || low.contains("not stated")
+                        || low.contains("not mentioned")
+                        || low.contains("insufficient")
+                        || low.contains("cannot be determined")
+                });
+                has_content && has_abs_cue
+            } else {
+                let has_ans = expected_answer.as_ref().is_some_and(|ans| {
+                    let al = fold_latin_to_ascii_lower(ans);
+                    steps
+                        .iter()
+                        .any(|s| !al.is_empty() && contains_word_bounded_ci(&s.to_ascii_lowercase(), &al))
+                });
+                has_content || has_ans
             }
-            if !*should_abstain
-                && let Some(ans) = expected_answer
-                && contains_word_bounded_ci(&low, &ans.to_ascii_lowercase())
-            {
-                return true;
-            }
-            shares_content_word(&low, passage, &[])
-        }),
+        }
         VerifierSpec::ConstraintBundle { must_include, .. } => {
             if must_include.is_empty() {
                 return true;
             }
             steps.iter().any(|s| {
                 let low = s.to_ascii_lowercase();
-                must_include
-                    .iter()
-                    .any(|inc| !inc.is_empty() && contains_word_bounded_ci(&low, &inc.to_ascii_lowercase()))
+                must_include.iter().any(|inc| {
+                    !inc.is_empty()
+                        && contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(inc))
+                })
             })
         }
         VerifierSpec::ExactEntityAlias {
             canonical, aliases, ..
         } => steps.iter().any(|s| {
             let low = s.to_ascii_lowercase();
-            (!canonical.is_empty() && contains_word_bounded_ci(&low, &canonical.to_ascii_lowercase()))
-                || aliases
-                    .iter()
-                    .any(|a| !a.is_empty() && contains_word_bounded_ci(&low, &a.to_ascii_lowercase()))
+            (!canonical.is_empty()
+                && contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(canonical)))
+                || aliases.iter().any(|a| {
+                    !a.is_empty() && contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a))
+                })
         }),
         VerifierSpec::StrictJsonSchema { required_keys, .. } => {
             if required_keys.is_empty() {
@@ -791,11 +999,30 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
             steps.iter().any(|s| {
                 let low = s.to_ascii_lowercase();
                 required_keys.iter().any(|f| {
-                    !f.name.is_empty() && contains_word_bounded_ci(&low, &f.name.to_ascii_lowercase())
+                    !f.name.is_empty()
+                        && contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(&f.name))
                 })
             })
         }
-        _ => true,
+        VerifierSpec::ConflictPairCheck {
+            claim_a,
+            claim_b,
+            allow_aliases_a,
+            allow_aliases_b,
+            ..
+        } => {
+            let ca = fold_latin_to_ascii_lower(claim_a);
+            let cb = fold_latin_to_ascii_lower(claim_b);
+            steps.iter().any(|s| {
+                let low = s.to_ascii_lowercase();
+                (!ca.is_empty() && contains_word_bounded_ci(&low, &ca))
+                    || (!cb.is_empty() && contains_word_bounded_ci(&low, &cb))
+                    || allow_aliases_a.iter().chain(allow_aliases_b.iter()).any(|a| {
+                        !a.is_empty()
+                            && contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a))
+                    })
+            })
+        }
     }
 }
 
@@ -998,17 +1225,17 @@ fn check_conflict_step(
         "source", "sources", "states", "compare", "between", "about", "there", "their", "which",
         "where", "document", "passage",
     ];
-    let attr_l = conflict_attr.trim().to_ascii_lowercase();
-    let ca_l = claim_a.trim().to_ascii_lowercase();
-    let cb_l = claim_b.trim().to_ascii_lowercase();
+    let attr_l = fold_latin_to_ascii_lower(conflict_attr.trim());
+    let ca_l = fold_latin_to_ascii_lower(claim_a.trim());
+    let cb_l = fold_latin_to_ascii_lower(claim_b.trim());
 
-    let grounded = (!attr_l.is_empty() && low.contains(&attr_l))
+    let grounded = (!attr_l.is_empty() && contains_word_bounded_ci(&low, &attr_l))
         || (!ca_l.is_empty() && contains_word_bounded_ci(&low, &ca_l))
         || (!cb_l.is_empty() && contains_word_bounded_ci(&low, &cb_l))
         || allow_aliases_a
             .iter()
             .chain(allow_aliases_b.iter())
-            .any(|a| !a.is_empty() && contains_word_bounded_ci(&low, &a.to_ascii_lowercase()))
+            .any(|a| !a.is_empty() && contains_word_bounded_ci(&low, &fold_latin_to_ascii_lower(a)))
         || shares_content_word(&low, doc_a, STOP)
         || shares_content_word(&low, doc_b, STOP);
 
@@ -1017,6 +1244,63 @@ fn check_conflict_step(
     } else {
         Some(LexqErrorKind::StateViolation)
     }
+}
+
+fn extract_order_chain<'a>(step: &'a str, low: &str) -> Option<(bool, &'a str)> {
+    if let Some(pos) = low.find("order:") {
+        Some((true, &step[pos + "order:".len()..]))
+    } else if low.starts_with("order ") {
+        Some((true, &step["order ".len()..]))
+    } else if let (Some(l), Some(r)) = (step.find('('), step.rfind(')'))
+        && l < r
+        && step[l..r].contains("->")
+    {
+        Some((true, &step[l + 1..r]))
+    } else if step.contains("->") || step.contains('<') {
+        let rhs = step.split_once(':').map_or(step, |(_, r)| r);
+        Some((false, rhs))
+    } else {
+        None
+    }
+}
+
+fn order_chain_valid(
+    items: &[&str],
+    expected: &[String],
+    allow_alias_per_slot: &[Vec<String>],
+    require_strict_order: bool,
+    allow_substring_seg: bool,
+) -> bool {
+    let mut prev_pos: Option<usize> = None;
+    let mut matched_expected = 0usize;
+    for &item in items {
+        let item_low = fold_latin_to_ascii_lower(item);
+        let pos_opt = expected.iter().enumerate().position(|(idx, e)| {
+            matches_folded_ci(item, e)
+                || allow_alias_per_slot
+                    .get(idx)
+                    .is_some_and(|als| als.iter().any(|a| matches_folded_ci(item, a)))
+                || (allow_substring_seg
+                    && ({
+                        let el = fold_latin_to_ascii_lower(e);
+                        !el.is_empty() && contains_word_bounded_ci(&item_low, &el)
+                    } || allow_alias_per_slot.get(idx).is_some_and(|als| {
+                        als.iter()
+                            .any(|a| contains_word_bounded_ci(&item_low, &fold_latin_to_ascii_lower(a)))
+                    })))
+        });
+        if let Some(pos) = pos_opt {
+            matched_expected += 1;
+            if require_strict_order
+                && let Some(pp) = prev_pos
+                && pos <= pp
+            {
+                return false;
+            }
+            prev_pos = Some(pos);
+        }
+    }
+    matched_expected >= 2
 }
 
 fn contains_word_bounded_ci(haystack_lower: &str, needle_lower: &str) -> bool {
@@ -1064,7 +1348,10 @@ fn is_meaningful_span_for_passage(span_norm: &str, passage_norm: &str) -> bool {
         return false;
     }
     if passage_norm.len() >= 3 {
-        span_norm.len() >= 3 && span_norm.chars().any(char::is_alphanumeric)
+        span_norm.len() >= 3
+            && span_norm.chars().any(char::is_alphanumeric)
+            && (shares_content_word(span_norm, span_norm, &[])
+                || span_norm.bytes().any(|b| b.is_ascii_digit()))
     } else {
         true
     }

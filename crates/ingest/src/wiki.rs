@@ -24,14 +24,15 @@ pub fn clean_wiki_lead(raw: &str) -> Option<String> {
     let no_refs = strip_ref_tags(&no_templates);
     // 4. Strip `[[File:...]]` / `[[Image:...]]` and unwrap `[[target|display]]` -> `display`
     let unwrapped = unwrap_wikilinks(&no_refs);
-    // 5. Strip remaining HTML tags `<...>` and IPA `/.../` blocks
+    // 5. Strip remaining HTML tags `<...>` and IPA `/.../` blocks + bold/italic wiki ticks
     let no_html = strip_html_tags(&unwrapped);
     let no_ipa = strip_ipa_blocks(&no_html);
+    let no_ticks = no_ipa.replace("'''", "").replace("''", "");
 
     // Collapse ASCII whitespace
-    let mut cleaned = String::with_capacity(no_ipa.len());
+    let mut cleaned = String::with_capacity(no_ticks.len());
     let mut in_ws = false;
-    for ch in no_ipa.trim().chars() {
+    for ch in no_ticks.trim().chars() {
         if ch.is_ascii_whitespace() {
             if !in_ws {
                 in_ws = true;
@@ -174,15 +175,25 @@ fn unwrap_wikilinks(input: &str) -> String {
 
 fn strip_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        if ch == '<' {
-            in_tag = true;
-        } else if ch == '>' && in_tag {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Only treat as an HTML/XML tag if a valid closing `>` appears soon on this line
+            let next_b = bytes.get(i + 1).copied().unwrap_or(b' ');
+            if next_b.is_ascii_alphabetic() || next_b == b'/' || next_b == b'!' || next_b == b'?' {
+                let scan_lim = (i + 256).min(bytes.len());
+                if let Some(rel_end) = bytes[i + 1..scan_lim].iter().position(|&b| b == b'>' || b == b'\n' || b == b'<')
+                    && bytes[i + 1 + rel_end] == b'>'
+                {
+                    i = i + 1 + rel_end + 1;
+                    continue;
+                }
+            }
         }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -204,6 +215,27 @@ fn strip_ipa_blocks(input: &str) -> String {
     out
 }
 
+fn ends_with_known_abbrev(cand_lower: &str) -> bool {
+    const ABBREVS: &[&str] = &[
+        "dr.", "mr.", "mrs.", "ms.", "prof.", "st.", "sr.", "jr.", "no.", "etc.", "e.g.", "i.e.",
+        "u.s.", "u.k.", "inc.", "ltd.", "vs.", "ca.", "approx.", "gen.", "col.", "lt.", "rev.",
+    ];
+    if ABBREVS.iter().any(|ab| {
+        cand_lower.ends_with(ab)
+            && (cand_lower.len() == ab.len()
+                || !cand_lower.as_bytes()[cand_lower.len() - ab.len() - 1].is_ascii_alphanumeric())
+    }) {
+        return true;
+    }
+    // Single-letter middle/first initial like "J." or "A."
+    let trimmed = cand_lower.trim_end();
+    trimmed.len() >= 2
+        && trimmed.ends_with('.')
+        && trimmed.as_bytes()[trimmed.len() - 2].is_ascii_alphabetic()
+        && (trimmed.len() == 2
+            || !trimmed.as_bytes()[trimmed.len() - 3].is_ascii_alphanumeric())
+}
+
 pub fn split_sentences_for_pack(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -213,7 +245,11 @@ pub fn split_sentences_for_pack(text: &str) -> Vec<&str> {
         if matches!(bytes[i], b'.' | b'!' | b'?') {
             let next_ok = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
             let cand = text[start..=i].trim();
-            if next_ok && cand.len() >= 15 && count_sentences_bytes(cand.as_bytes()) >= 1 {
+            if next_ok
+                && cand.len() >= 15
+                && count_sentences_bytes(cand.as_bytes()) >= 1
+                && (bytes[i] != b'.' || !ends_with_known_abbrev(&cand.to_ascii_lowercase()))
+            {
                 out.push(cand);
                 start = i + 1;
             }
@@ -410,12 +446,22 @@ fn decode_xml_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
-    input
+    let pass1 = input
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
-        .replace("&amp;", "&")
+        .replace("&amp;", "&");
+    pass1
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&nbsp;", " ")
+        .replace("&minus;", "-")
+        .replace("&times;", "×")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
 }
 
 fn extract_xml_tag_inline<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
@@ -491,7 +537,7 @@ fn ingest_wiki_xml_stream(
             if let Some(end_idx) = line.find("</text>") {
                 text_buf.push_str(&line[..end_idx]);
                 in_text = false;
-            } else if text_buf.len() < 12_000 {
+            } else if text_buf.len() < 262_144 {
                 text_buf.push_str(&line);
             }
             continue;

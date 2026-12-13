@@ -3,8 +3,8 @@ use lexq_core::pack::schema::{
     VAL_KIND_QTY,
 };
 use lexq_core::{
-    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, Pillar, SplitMix64,
-    TraceStyle, count_sentences_bytes, count_words_bytes, indefinite_article,
+    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, PackSplit, Pillar,
+    SplitMix64, TraceStyle, count_sentences_bytes, count_words_bytes, indefinite_article,
     related_country_demonyms,
 };
 use lexq_verify::{NliLabel, VerifierSpec, write_json_str};
@@ -94,18 +94,46 @@ pub fn generate_p4_sample(
     index: &PackGenIndex,
     rng: &mut SplitMix64,
 ) -> Option<SyntheticSample> {
+    generate_p4_sample_for_split(id, family, tier, mode, PackSplit::All, pack, index, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_p4_sample_for_split(
+    id: u64,
+    family: FamilyId,
+    tier: DifficultyTier,
+    mode: GenMode,
+    split: PackSplit,
+    pack: &KnowledgePack,
+    index: &PackGenIndex,
+    rng: &mut SplitMix64,
+) -> Option<SyntheticSample> {
     let answer_style = choose_answer_style(family, mode, rng.next_u64());
     match family {
         FamilyId::RagClaimVerify => {
-            gen_rag_claim_verify(id, tier, mode, answer_style, pack, index, rng)
+            gen_rag_claim_verify(id, tier, mode, split, answer_style, pack, index, rng)
         }
         FamilyId::RagExtractiveQa => {
-            gen_rag_extractive_qa(id, tier, mode, answer_style, pack, index, rng)
+            gen_rag_extractive_qa(id, tier, mode, split, answer_style, pack, index, rng)
         }
         FamilyId::RagTwoDocConflict => {
-            gen_rag_two_doc_conflict(id, tier, mode, answer_style, pack, index, rng)
+            gen_rag_two_doc_conflict(id, tier, mode, split, answer_style, pack, index, rng)
         }
         _ => None,
+    }
+}
+
+#[inline]
+fn split_allows_doc(
+    pack: &KnowledgePack,
+    doc: &lexq_core::pack::schema::WikiDocRec,
+    split: PackSplit,
+) -> bool {
+    let ents = pack.entities();
+    if (doc.entity_idx as usize) < ents.len() {
+        split.allows_entity_qid(ents[doc.entity_idx as usize].qid_num, ents.len())
+    } else {
+        split.allows_doc_id(doc.page_id, pack.wiki_docs().len())
     }
 }
 
@@ -152,7 +180,15 @@ pub fn mutate_unique_span(doc: &str, span: &str, replacement: &str) -> Option<St
     let prefix = &doc[..idx];
     let suffix = &doc[idx + span.len()..];
 
-    let needs_the = matches!(replacement, "United States" | "United Kingdom")
+    let span_had_the = matches!(
+        span,
+        "United States" | "United Kingdom" | "Netherlands" | "Philippines"
+    );
+    let repl_needs_the = matches!(
+        replacement,
+        "United States" | "United Kingdom" | "Netherlands" | "Philippines"
+    );
+    let needs_the = repl_needs_the
         && !prefix.to_ascii_lowercase().ends_with("the ")
         && ["of ", "in ", "from ", "to "]
             .iter()
@@ -169,6 +205,15 @@ pub fn mutate_unique_span(doc: &str, span: &str, replacement: &str) -> Option<St
     } else if prefix.ends_with(" An ") {
         let cap = if art == "an" { "An" } else { "A" };
         format!("{}{} ", &prefix[..prefix.len() - 3], cap)
+    } else if span_had_the && !repl_needs_the {
+        let low = prefix.to_ascii_lowercase();
+        if low.ends_with(" the ") {
+            prefix[..prefix.len() - 4].to_owned()
+        } else if prefix == "The " {
+            String::new()
+        } else {
+            prefix.to_owned()
+        }
     } else if needs_the {
         format!("{prefix}the ")
     } else {
@@ -474,6 +519,14 @@ fn natural_claim_statement(doc_title: &str, pid: u32, fallback_label: &str, val_
     }
 }
 
+struct MutableSpanMatch {
+    orig: String,
+    repl: String,
+    attr: String,
+    aliases_a: Vec<String>,
+    aliases_b: Vec<String>,
+}
+
 fn find_mutable_span_in_sentence(
     pack: &KnowledgePack,
     index: &PackGenIndex,
@@ -481,7 +534,7 @@ fn find_mutable_span_in_sentence(
     sent: &str,
     linked_ent_idx: u32,
     rng: &mut SplitMix64,
-) -> Option<(String, String, String, Vec<String>)> {
+) -> Option<MutableSpanMatch> {
     let ents = pack.entities();
 
     // 1. Try mutating a linked EntityIdx claim value appearing uniquely in both passage & sent
@@ -502,12 +555,23 @@ fn find_mutable_span_in_sentence(
                                 .map(|m| pack.str_at(m.label))
                                 .unwrap_or("attribute")
                                 .to_owned();
-                            let aliases = pack
+                            let aliases_a = pack
                                 .entity_aliases(&ents[target_idx])
                                 .iter()
                                 .map(|a| pack.str_at(a.alias).to_owned())
                                 .collect();
-                            return Some((target_label.to_owned(), sib_label.to_owned(), attr, aliases));
+                            let aliases_b = pack
+                                .entity_aliases(sib)
+                                .iter()
+                                .map(|a| pack.str_at(a.alias).to_owned())
+                                .collect();
+                            return Some(MutableSpanMatch {
+                                orig: target_label.to_owned(),
+                                repl: sib_label.to_owned(),
+                                attr,
+                                aliases_a,
+                                aliases_b,
+                            });
                         }
                     }
             }
@@ -526,7 +590,13 @@ fn find_mutable_span_in_sentence(
                         let new_yr = if yr > 1995 { yr - shift } else { yr + shift };
                         let new_s = new_yr.to_string();
                         if !passage.contains(&new_s) {
-                            return Some((raw_tok.to_owned(), new_s, "year".to_owned(), Vec::new()));
+                            return Some(MutableSpanMatch {
+                                orig: raw_tok.to_owned(),
+                                repl: new_s,
+                                attr: "year".to_owned(),
+                                aliases_a: Vec::new(),
+                                aliases_b: Vec::new(),
+                            });
                         }
                     }
         }
@@ -535,10 +605,122 @@ fn find_mutable_span_in_sentence(
     None
 }
 
+fn maybe_with_distractor_context(
+    pack: &KnowledgePack,
+    doc: &lexq_core::pack::schema::WikiDocRec,
+    sents: &[&str],
+    tier: DifficultyTier,
+    rng: &mut SplitMix64,
+) -> String {
+    let mut passage = reconstruct_passage(sents);
+    let docs = pack.wiki_docs();
+    if tier >= DifficultyTier::Tier3 && docs.len() >= 8 && passage.len() < 1000 && rng.gen_bool() {
+        let title_low = pack.str_at(doc.title).to_ascii_lowercase();
+        let d_idx = rng.gen_range_usize(docs.len());
+        let other = &docs[d_idx];
+        if other.page_id != doc.page_id {
+            let other_title_low = pack.str_at(other.title).to_ascii_lowercase();
+            let o_sents = pack.doc_sents(other);
+            if let Some(first_o) = o_sents.first() {
+                let extra = pack.str_at(first_o.text).trim();
+                let extra_low = extra.to_ascii_lowercase();
+                if !extra.is_empty()
+                    && extra.len() <= 320
+                    && (title_low.is_empty() || !extra_low.contains(&title_low))
+                    && (other_title_low.is_empty() || !passage.to_ascii_lowercase().contains(&other_title_low))
+                {
+                    passage.push(' ');
+                    passage.push_str(extra);
+                }
+            }
+        }
+    }
+    passage
+}
+
+struct SupportedClaimArgs<'a> {
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    template_id: u16,
+    sent: &'a str,
+    passage: String,
+    gold_span: String,
+}
+
+fn try_build_supported_claim(
+    args: SupportedClaimArgs<'_>,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    let SupportedClaimArgs {
+        id,
+        tier,
+        mode,
+        template_id,
+        sent,
+        passage,
+        gold_span,
+    } = args;
+    let p_lbl = pick_passage_label(rng);
+    let out_fmt = rng.gen_range_usize(3);
+    let mut prompt = match rng.gen_range_usize(3) {
+        0 => format!(
+            "{p_lbl}:\n{passage}\n\nClaim: {sent}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
+        ),
+        1 => format!(
+            "Evidence Grounding:\n{p_lbl}:\n{passage}\n\nStatement: {sent}\nDetermine Supported, Refuted, or Not Mentioned and cite the shortest exact span."
+        ),
+        _ => format!(
+            "{p_lbl}:\n{passage}\n\nHypothesis: {sent}\nVerify using only the text above and quote the minimal verbatim evidence span."
+        ),
+    };
+    if mode == GenMode::Rlvr {
+        prompt.push_str(nli_rlvr_suffix(out_fmt));
+    }
+    let step0 = match rng.gen_range_usize(4) {
+        0 => "Check: locate direct supporting statement in passage.".to_owned(),
+        1 => "Check: find verbatim supporting evidence inside the passage.".to_owned(),
+        2 => "Check: match claim wording directly against passage sentences.".to_owned(),
+        _ => "Check: verify passage contains explicit supporting details.".to_owned(),
+    };
+    let steps = vec![step0, format!("Span: \"{gold_span}\"")];
+    let tail = format_nli_pair(out_fmt, "Supported", &gold_span, true);
+    let response = format!("{}\n{tail}", steps.join("\n"));
+    let mut sample = SyntheticSample {
+        id,
+        pillar: Pillar::Rag,
+        domain: Domain::Rag,
+        family: FamilyId::RagClaimVerify,
+        difficulty_tier: tier,
+        style: TraceStyle::VerifyAndCite,
+        template_id,
+        answer_style: AnswerStyle::Labeled,
+        approx_tokens: 0,
+        rule_tags: vec!["rag_claim_verify", "nli_span", "supported"],
+        prompt,
+        response,
+        steps,
+        final_answer: "Supported".to_owned(),
+        verifier_spec: VerifierSpec::NliWithSpan {
+            label: NliLabel::Supported,
+            passage,
+            gold_spans: vec![gold_span],
+            max_span_chars: 220,
+            max_passage_ratio: 0.45,
+            forbidden_leak_terms: Vec::new(),
+        },
+        verified: false,
+    };
+    sample.recompute_approx_tokens();
+    sample
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gen_rag_claim_verify(
     id: u64,
     tier: DifficultyTier,
     mode: GenMode,
+    split: PackSplit,
     _answer_style: AnswerStyle,
     pack: &KnowledgePack,
     index: &PackGenIndex,
@@ -556,9 +738,10 @@ fn gen_rag_claim_verify(
     } else {
         docs.len()
     };
-    let probes = pool_len.min(64);
-    let random_probe = pool_len > 64;
+    let probes = pool_len.min(128);
+    let random_probe = pool_len > 128;
     let start = rng.gen_range_usize(pool_len);
+    let mut supported_fallback: Option<SyntheticSample> = None;
 
     for off in 0..probes {
         let doc = if use_linked {
@@ -576,6 +759,9 @@ fn gen_rag_claim_verify(
             };
             &docs[idx]
         };
+        if !split_allows_doc(pack, doc, split) {
+            continue;
+        }
         let sents: Vec<&str> = pack
             .doc_sents(doc)
             .iter()
@@ -584,11 +770,11 @@ fn gen_rag_claim_verify(
         if sents.is_empty() {
             continue;
         }
-        let passage = reconstruct_passage(&sents);
+        let passage = maybe_with_distractor_context(pack, doc, &sents, tier, rng);
         let doc_title = pack.str_at(doc.title);
 
         if target_mode == 2 && (doc.entity_idx as usize) < pack.entities().len() {
-            // Try NotMentioned
+            // Try NotMentioned across entity claims before considering any other doc/fallback
             let ent = &pack.entities()[doc.entity_idx as usize];
             for c in pack.entity_claims(ent) {
                 let Some((val_s, aliases)) = format_claim_value(pack, c) else {
@@ -620,15 +806,15 @@ fn gen_rag_claim_verify(
                     prompt.push_str(nli_rlvr_suffix(out_fmt));
                 }
                 let pl_nat = natural_prop_phrase(c.prop_pid, pl);
-                let step0 = format!("Check: scan passage for any mention of {} {pl_nat}.", possessive(doc_title));
+                let step0 = match rng.gen_range_usize(3) {
+                    0 => format!("Check: scan passage for any mention of {} {pl_nat}.", possessive(doc_title)),
+                    1 => format!("Check: inspect the text for evidence on {} {pl_nat}.", possessive(doc_title)),
+                    _ => format!("Check: verify whether the passage states {} {pl_nat}.", possessive(doc_title)),
+                };
                 if count_words_bytes(step0.as_bytes()) > 26 || has_any_forbidden_word(&step0, &forbidden) {
                     continue;
                 }
-                let step1 = match rng.gen_range_usize(3) {
-                    0 => "Span: NONE — the passage omits this attribute.".to_owned(),
-                    1 => "Span: NONE — no supporting or refuting fact stated.".to_owned(),
-                    _ => "Span: NONE — claim cannot be grounded in the text.".to_owned(),
-                };
+                let step1 = "Span: NONE".to_owned();
                 let steps = vec![step0, step1];
                 let tail = format_nli_pair(out_fmt, "Not Mentioned", "NONE", false);
                 let response = format!("{}\n{tail}", steps.join("\n"));
@@ -662,18 +848,24 @@ fn gen_rag_claim_verify(
             }
         }
 
-        // Try Supported or Refuted on a grounded sentence with minimal span
-        let s_idx = rng.gen_range_usize(sents.len());
-        let sent = sents[s_idx];
-        let Some(gold_span) = minimal_span_from_sentence(sent, passage.len()) else {
-            continue;
-        };
-
-        if target_mode == 1
-            && let Some((orig, repl, _attr, _)) =
-                find_mutable_span_in_sentence(pack, index, &passage, sent, doc.entity_idx, rng)
-                && let Some(refuted_claim) = mutate_unique_span(sent, &orig, &repl) {
-                    let step0 = format!("Check: passage specifies {orig}, contradicting {repl}{}", end_dot(&repl));
+        let s_start = rng.gen_range_usize(sents.len());
+        if target_mode == 1 {
+            // Try all sentences in this doc for a clean Refuted mutation before moving to next doc
+            for s_off in 0..sents.len() {
+                let sent = sents[(s_start + s_off) % sents.len()];
+                let Some(gold_span) = minimal_span_from_sentence(sent, passage.len()) else {
+                    continue;
+                };
+                if let Some(m) =
+                    find_mutable_span_in_sentence(pack, index, &passage, sent, doc.entity_idx, rng)
+                    && let Some(refuted_claim) = mutate_unique_span(sent, &m.orig, &m.repl)
+                {
+                    let step0 = format!(
+                        "Check: passage specifies {}, contradicting {}{}",
+                        m.orig,
+                        m.repl,
+                        end_dot(&m.repl)
+                    );
                     let step1 = format!("Span: \"{gold_span}\"");
                     if count_words_bytes(step0.as_bytes()) <= 26 && count_words_bytes(step1.as_bytes()) <= 26 {
                         let p_lbl = pick_passage_label(rng);
@@ -723,67 +915,58 @@ fn gen_rag_claim_verify(
                         sample.recompute_approx_tokens();
                         return Some(sample);
                     }
+                } else if supported_fallback.is_none() {
+                    supported_fallback = Some(try_build_supported_claim(
+                        SupportedClaimArgs {
+                            id,
+                            tier,
+                            mode,
+                            template_id: (doc.page_id % 100) as u16,
+                            sent,
+                            passage: passage.clone(),
+                            gold_span,
+                        },
+                        rng,
+                    ));
                 }
-
-        // Default Supported claim grounded directly on gold_span
-        let p_lbl = pick_passage_label(rng);
-        let out_fmt = rng.gen_range_usize(3);
-        let mut prompt = match rng.gen_range_usize(3) {
-            0 => format!(
-                "{p_lbl}:\n{passage}\n\nClaim: {sent}\nClassify the claim as Supported, Refuted, or Not Mentioned and quote the minimal verbatim evidence span."
-            ),
-            1 => format!(
-                "Evidence Grounding:\n{p_lbl}:\n{passage}\n\nStatement: {sent}\nDetermine Supported, Refuted, or Not Mentioned and cite the shortest exact span."
-            ),
-            _ => format!(
-                "{p_lbl}:\n{passage}\n\nHypothesis: {sent}\nVerify using only the text above and quote the minimal verbatim evidence span."
-            ),
-        };
-        if mode == GenMode::Rlvr {
-            prompt.push_str(nli_rlvr_suffix(out_fmt));
+            }
+            continue;
         }
-        let step0 = match rng.gen_range_usize(4) {
-            0 => "Check: locate direct supporting statement in passage.".to_owned(),
-            1 => "Check: find verbatim supporting evidence inside the passage.".to_owned(),
-            2 => "Check: match claim wording directly against passage sentences.".to_owned(),
-            _ => "Check: verify passage contains explicit supporting details.".to_owned(),
+
+        let sent = sents[s_start];
+        let Some(gold_span) = minimal_span_from_sentence(sent, passage.len()) else {
+            continue;
         };
-        let steps = vec![
-            step0,
-            format!("Span: \"{gold_span}\""),
-        ];
-        let tail = format_nli_pair(out_fmt, "Supported", &gold_span, true);
-        let response = format!("{}\n{tail}", steps.join("\n"));
-        let mut sample = SyntheticSample {
-            id,
-            pillar: Pillar::Rag,
-            domain: Domain::Rag,
-            family: FamilyId::RagClaimVerify,
-            difficulty_tier: tier,
-            style: TraceStyle::VerifyAndCite,
-            template_id: (doc.page_id % 100) as u16,
-            answer_style: AnswerStyle::Labeled,
-            approx_tokens: 0,
-            rule_tags: vec!["rag_claim_verify", "nli_span", "supported"],
-            prompt,
-            response,
-            steps,
-            final_answer: "Supported".to_owned(),
-            verifier_spec: VerifierSpec::NliWithSpan {
-                label: NliLabel::Supported,
-                passage,
-                gold_spans: vec![gold_span],
-                max_span_chars: 220,
-                max_passage_ratio: 0.45,
-                forbidden_leak_terms: Vec::new(),
-            },
-            verified: false,
-        };
-        sample.recompute_approx_tokens();
-        return Some(sample);
+        if target_mode == 0 {
+            return Some(try_build_supported_claim(
+                SupportedClaimArgs {
+                    id,
+                    tier,
+                    mode,
+                    template_id: (doc.page_id % 100) as u16,
+                    sent,
+                    passage,
+                    gold_span,
+                },
+                rng,
+            ));
+        } else if supported_fallback.is_none() {
+            supported_fallback = Some(try_build_supported_claim(
+                SupportedClaimArgs {
+                    id,
+                    tier,
+                    mode,
+                    template_id: (doc.page_id % 100) as u16,
+                    sent,
+                    passage,
+                    gold_span,
+                },
+                rng,
+            ));
+        }
     }
 
-    None
+    supported_fallback
 }
 
 fn find_contextual_wiki_year(
@@ -857,10 +1040,12 @@ fn find_contextual_wiki_year(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gen_rag_extractive_qa_from_wiki_docs(
     id: u64,
     tier: DifficultyTier,
     mode: GenMode,
+    split: PackSplit,
     eff_style: AnswerStyle,
     want_abstain: bool,
     pack: &KnowledgePack,
@@ -884,6 +1069,9 @@ fn gen_rag_extractive_qa_from_wiki_docs(
                 (start + off) % pool_len
             };
             let doc = &docs[d_idx];
+            if !split_allows_doc(pack, doc, split) {
+                continue;
+            }
             let title = pack.str_at(doc.title).trim();
             if title.is_empty() || count_words_bytes(title.as_bytes()) > 10 {
                 continue;
@@ -972,6 +1160,9 @@ fn gen_rag_extractive_qa_from_wiki_docs(
             (start + off) % pool_len
         };
         let doc = &docs[d_idx];
+        if !split_allows_doc(pack, doc, split) {
+            continue;
+        }
         let title = pack.str_at(doc.title).trim();
         if title.is_empty() || count_words_bytes(title.as_bytes()) > 10 {
             continue;
@@ -998,6 +1189,16 @@ fn gen_rag_extractive_qa_from_wiki_docs(
             if count_words_bytes(step0.as_bytes()) > 26 {
                 continue;
             }
+            let step0_low = step0.to_ascii_lowercase();
+            let safe_forbidden: Vec<String> = keywords
+                .iter()
+                .filter(|kw| {
+                    kw.len() >= 4
+                        && !contains_word_bounded_ci(&step0_low, kw)
+                        && !contains_word_bounded_ci(&pass_low, kw)
+                })
+                .map(|kw| (*kw).to_owned())
+                .collect();
             let p_lbl = pick_passage_label(rng);
             let mut prompt = format!(
                 "{p_lbl}:\n{passage}\n\nQuestion: Based strictly on the passage, what is {title_poss} {attr_phrase}? If absent, abstain concisely."
@@ -1041,7 +1242,7 @@ fn gen_rag_extractive_qa_from_wiki_docs(
                         "not stated".to_owned(),
                     ],
                     passage,
-                    forbidden_leak_terms: Vec::new(),
+                    forbidden_leak_terms: safe_forbidden,
                 },
                 verified: false,
             };
@@ -1053,10 +1254,12 @@ fn gen_rag_extractive_qa_from_wiki_docs(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gen_rag_extractive_qa(
     id: u64,
     tier: DifficultyTier,
     mode: GenMode,
+    split: PackSplit,
     answer_style: AnswerStyle,
     pack: &KnowledgePack,
     index: &PackGenIndex,
@@ -1267,13 +1470,15 @@ fn gen_rag_extractive_qa(
         }
     }
 
-    gen_rag_extractive_qa_from_wiki_docs(id, tier, mode, eff_style, want_abstain, pack, rng)
+    gen_rag_extractive_qa_from_wiki_docs(id, tier, mode, split, eff_style, want_abstain, pack, rng)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gen_rag_two_doc_conflict(
     id: u64,
     tier: DifficultyTier,
     mode: GenMode,
+    split: PackSplit,
     _answer_style: AnswerStyle,
     pack: &KnowledgePack,
     index: &PackGenIndex,
@@ -1295,6 +1500,9 @@ fn gen_rag_two_doc_conflict(
             (start + off) % pool_len
         };
         let doc = &docs[d_idx];
+        if !split_allows_doc(pack, doc, split) {
+            continue;
+        }
         let sents: Vec<&str> = pack
             .doc_sents(doc)
             .iter()
@@ -1305,9 +1513,16 @@ fn gen_rag_two_doc_conflict(
         }
         let doc_a = reconstruct_passage(&sents);
         for sent in &sents {
-            if let Some((orig, repl, attr, aliases_a)) =
+            if let Some(m) =
                 find_mutable_span_in_sentence(pack, index, &doc_a, sent, doc.entity_idx, rng)
             {
+                let MutableSpanMatch {
+                    orig,
+                    repl,
+                    attr,
+                    aliases_a,
+                    aliases_b,
+                } = m;
                 let Some(doc_b) = mutate_unique_span(&doc_a, &orig, &repl) else {
                     continue;
                 };
@@ -1318,9 +1533,17 @@ fn gen_rag_two_doc_conflict(
                     _ => ("Record A", "Record B"),
                 };
                 let use_json = rng.gen_bool();
-                let mut prompt = format!(
-                    "{lbl_a}:\n{doc_a}\n\n{lbl_b}:\n{doc_b}\n\nIdentify the single conflicting attribute and the distinct values stated by {lbl_a} and {lbl_b}."
-                );
+                let mut prompt = match rng.gen_range_usize(3) {
+                    0 => format!(
+                        "{lbl_a}:\n{doc_a}\n\n{lbl_b}:\n{doc_b}\n\nIdentify the single conflicting attribute and the distinct values stated by {lbl_a} and {lbl_b}."
+                    ),
+                    1 => format!(
+                        "Cross-Document Discrepancy Check:\n{lbl_a}:\n{doc_a}\n\n{lbl_b}:\n{doc_b}\n\nCompare {lbl_a} against {lbl_b} and report the conflicting attribute alongside both disagreeing values."
+                    ),
+                    _ => format!(
+                        "{lbl_a}:\n{doc_a}\n\n{lbl_b}:\n{doc_b}\n\nThese two texts disagree on one factual field. State the conflicting attribute and what each document asserts."
+                    ),
+                };
                 if mode == GenMode::Rlvr {
                     if use_json {
                         prompt.push_str("\nEnd with raw JSON: {\"conflict_attr\":\"<attribute>\",\"claim_a\":\"<value A>\",\"claim_b\":\"<value B>\"}");
@@ -1376,7 +1599,7 @@ fn gen_rag_two_doc_conflict(
                         doc_a,
                         doc_b,
                         allow_aliases_a: aliases_a,
-                        allow_aliases_b: Vec::new(),
+                        allow_aliases_b: aliases_b,
                     },
                     verified: false,
                 };

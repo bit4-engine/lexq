@@ -55,7 +55,7 @@ Using `unsafe_code = "deny"` at the workspace level allows pure-safe crates to e
 | `crates/ingest` | `lexq-ingest` | `#![forbid(unsafe_code)]` | Streaming ETL builders compiling raw Wikidata, EN Wikipedia Leads, WordNet 3.1, Kaikki Wiktionary EN, and ConceptNet 5.7 EN dumps into atomic `lexq_pack.bin` + `pack_stats.json` (M1 schema-only stub; M2 Wiki/Wikidata; M3 WordNet/Kaikki/ConceptNet) |
 | `crates/verify` | `lexq-verify` | `#![forbid(unsafe_code)]` | Zero-allocation hot-path verifier (`verify_sample`, `verify_response`, `verify_bytes`), all 11 `VerifierSpec` variants + zero-dep recursive-descent JSON wire parser, `VerifyResult`, 3-axis PRM (`score_lexq_steps`), GRPO composite reward (`compute_grpo_reward`), negation-safe RLVR extractor (`extract_rlvr_answer`) |
 | `crates/gen` | `lexq-gen` | `#![forbid(unsafe_code)]` | 4-pillar synthetic data factory (18 families across Pillars 1–4), exact CSP solver, `QuotaTracker` (`xxh3_64` 4M sliding window + `>= 500` consecutive-reject auto-freeze), `O(1)` RAM `.zst` streaming writer, `filter_dataset` Layer-B gate, `mine_hard_examples` |
-| `crates/cli` | `lexq-cli` | `#![forbid(unsafe_code)]` | CLI entrypoint (`gen`, `verify`, `prm`, `filter`, `ingest`, `pack-info`, `bench`) |
+| `crates/cli` | `lexq-cli` | `#![forbid(unsafe_code)]` | CLI entrypoint (`gen`, `verify`, `prm`, `filter`, `audit`, `coach`, `eval-set`, `eval-score`, `ingest`, `pack-info`, `bench`) |
 | `crates/py` | `lexq-py` | `#[allow(unsafe_code)]` on `extern "C"` FFI boundary in `src/lib.rs` | `crate-type = ["cdylib", "rlib"]` C-ABI with `std::panic::catch_unwind`, process-local `KnowledgePack` cache, and Python `ctypes` wrapper at `crates/py/python/lexq/{__init__.py, rlvr.py}` |
 
 ### 1.3 Acyclic Dependency DAG
@@ -111,7 +111,8 @@ All shared wire enums serialize as lowercase `snake_case` strings, with three ex
   - P3: `WorldCleanSummary`, `WorldTemporalMath`, `WorldTwoHopGraph`, `WorldQuantCompare`
   - P4: `RagClaimVerify`, `RagExtractiveQa`, `RagTwoDocConflict`
 - **`DifficultyTier`:** `Tier1 = 1`, `Tier2 = 2`, `Tier3 = 3`, `Tier4 = 4`, `Tier5 = 5`.
-- **`CurriculumProfile`:** `Pretrain`, `Balanced`, `Hard`.
+- **`CurriculumProfile`:** `Easy`, `Pretrain`, `Balanced`, `Hard`, `Stage0`, `Stage1`, `Stage2`, `Stage3`, `Stage4`.
+- **`PackSplit`:** `All`, `Train`, `Eval` (`--split` deterministic holdout isolation for P1 skins/acrostics and pack entities/docs).
 - **`OutputFormat`:** `Textbook`, `ChatMl`, `Jsonl`.
 - **`AnswerStyle`:** `Natural`, `Labeled`, `StrictStructured` (**zero `Boxed` variant**).
 - **`TraceStyle`:** `DenseStep`, `VerifyAndCite`, `ContradictionSearch`, `BridgeTrace`.
@@ -516,19 +517,25 @@ Every CSR record struct is `#[repr(C)]`, derives `bytemuck::Pod + bytemuck::Zero
 
 **Curriculum Profiles (`--curriculum`):**
 
-| Profile | Tier 1 | Tier 2 | Tier 3 | Tier 4 | Tier 5 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `pretrain` | `30%` | `35%` | `20%` | `10%` | `5%` |
-| `balanced` | `15%` | `30%` | `30%` | `15%` | `10%` |
-| `hard` | `5%` | `15%` | `30%` | `30%` | `20%` |
+| Profile | Tier 1 | Tier 2 | Tier 3 | Tier 4 | Tier 5 | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `easy` | `55%` | `40%` | `5%` | `0%` | `0%` | RLVR warmup ramp |
+| `pretrain` | `30%` | `35%` | `20%` | `10%` | `5%` | General pretraining |
+| `balanced` | `20%` | `30%` | `30%` | `20%` | `0%` | Mid-train / standard eval |
+| `hard` | `0%` | `0%` | `35%` | `40%` | `25%` | Frontier difficulty |
+| `stage0` (`P-Stage 0`) | `95%` | `5%` | `0%` | `0%` | `0%` | `ST-0..ST-4` = `50/40/5/5/0` (orthography, SI, Wiki prose) |
+| `stage1` (`P-Stage 1`) | `55%` | `45%` | `0%` | `0%` | `0%` | `ST-0..ST-4` = `15/35/25/20/5` (atomic facts, short Markov) |
+| `stage2` (`P-Stage 2`) | `15%` | `45%` | `40%` | `0%` | `0%` | `ST-0..ST-4` = `5/20/35/25/15` (compositional reasoning) |
+| `stage3` (`P-Stage 3`) | `0%` | `10%` | `35%` | `35%` | `20%` | `ST-0..ST-4` = `5/10/30/25/30` (long-horizon 0-KV & epistemic) |
+| `stage4` (`P-Stage 4`) | `15%` | `20%` | `25%` | `25%` | `15%` | `ST-0..ST-4` = `5/5/30/25/35` (SFT format annealing) |
 
 ### 4.3 Pillar-Specific Generation & Review-Feedback Rules
 
-#### Pillar 1: Exact CSP Uniqueness & 12 Domain Skins
+#### Pillar 1: Exact CSP Uniqueness & 18 Domain Skins
 - **Exact Uniqueness Solver:** Every `drt_*` generator invokes `solve_csp_count(clues, max_count = 2)`:
   - `drt_transitive_order`, `drt_entity_state`, `drt_schedule_grid`: **MUST** satisfy `num_solutions == 1` before prompt formatting.
   - `drt_unsolvable_trap`: 50% Contradiction (`num_solutions == 0`, minimal conflicting clue pair identified in trace) and 50% Underdetermined (`num_solutions >= 2`, two concrete distinct witness assignments emitted in trace).
-- **12 Orthogonal Domain Skins (Rotated Deterministically via `SplitMix64`):**
+- **18 Orthogonal Domain Skins (`pick_skin_for_split`, with 20% OOD holdout when `--split train|eval`):**
   1. `maritime_berth` (vessels, berths, tidal windows, cargo classes)
   2. `hospital_triage` (patients, bays, urgency levels, attending roles)
   3. `chem_reagent` (vials, racks, temperatures, storage locks)
@@ -729,7 +736,7 @@ Helper wire schemas:
   2. `has_real_progress = steps.len() >= 2 && step_scores.iter().any(|s| s.soundness >= 0.5 && s.progress > 0.2 && s.error_kind != LexqErrorKind::NoProgress)`.
   3. `effective_prm = if has_real_progress { verify.prm_score } else { 0.0 }`.
   4. If `verify.outcome_ok`: return **`0.70 + 0.30 * effective_prm`** (range `[0.70, 1.00]`).
-     Else: return **`(0.20 * effective_prm).min(0.15)`** (range `[0.00, 0.15]`, capping partial credit well below any correct answer).
+     Else: return **`(0.02 * effective_prm).min(0.02)`** (range `[0.00, 0.02]`, strictly preventing wrong-answer PRM reward hacking).
 
 ### 5.6 Zero-Allocation Hot-Path Architecture (`>= 5M tok/s`, `100k < 2.0s`)
 
@@ -747,10 +754,14 @@ Helper wire schemas:
 
 - **Exit Codes:** `0` = success / verified pass; `1` = verification failure (`outcome_ok == false || format_ok == false`); `2` = CLI usage error or `UnsupportedInMilestone`; `3` = I/O, pack corruption (`PackError`), or global reject halt where applicable.
 - **Subcommands:**
-  - `lexq-cli gen [--count <N>] [--seed <u64>] [--shard <u32>] [--domain mixed|logic|ling|world|rag] [--format textbook|chatml|jsonl] [--mode pretrain|sft|rlvr] [--curriculum pretrain|balanced|hard] [--pack <lexq_pack.bin>] [--out-dir <dir> --target-tokens <T> --shard-tokens <S> --compress zstd|none]`
+  - `lexq-cli gen [--count <N>] [--seed <u64>] [--shard <u32>] [--domain mixed|logic|ling|world|rag] [--format textbook|chatml|jsonl] [--mode pretrain|sft|rlvr] [--curriculum easy|pretrain|balanced|hard|stage0..stage4] [--tiers 1,2,3,4,5] [--families f1,f2] [--split all|train|eval] [--verify-manifest] [--pack <lexq_pack.bin>] [--out-dir <dir> --target-tokens <T> --shard-tokens <S> --compress zstd|none]`
   - `lexq-cli verify --spec-json <json> --response <str>` (or `--jsonl <path>`)
   - `lexq-cli prm "<step1> || <step2> || ..."` `[--spec-json <json>]`
   - `lexq-cli filter --input <in.jsonl[.zst]> --out-pass <pass.jsonl[.zst]> [--out-reject <rej.jsonl[.zst]>] [--min-prm 0.85] [--reject-first-error] [--max-records <N>] [--pack <lexq_pack.bin>]`
+  - `lexq-cli audit --input <file.jsonl[.zst]|file.txt[.zst]|file.chatml[.zst]> [--mode pretrain|sft|rlvr] [--verify-manifest <path>] [--max-records <N>]`
+  - `lexq-cli coach --response <text> --spec <json> [--steps 's1 || s2']`
+  - `lexq-cli eval-set --out <eval.jsonl> [--domain logic|ling|world|rag|mixed] [--per-family <N>] [--tiers 1,2,3,4,5] [--families f1,f2] [--split all|train|eval] [--pack <lexq_pack.bin>] [--exclude-fps <train.jsonl>] [--seed <N>]`
+  - `lexq-cli eval-score --eval-set <eval.jsonl> --preds <preds.jsonl>`
   - `lexq-cli ingest --out <lexq_pack.bin> [--wikidata <path>] [--wiki-leads <path>] [--wordnet <dir>] [--kaikki <path>] [--conceptnet <path>]`
   - `lexq-cli pack-info <lexq_pack.bin>`
   - `lexq-cli bench [--samples 100000] [--target-tokens 50000000] [--pack <lexq_pack.bin>]`
@@ -805,5 +816,5 @@ Implementation agents MUST execute milestones strictly sequentially. **No Milest
 | **9** | **Pillar 4 leak-free `Not Mentioned` & safe mutations** | §4.3: Date/number(`5%`)/~180-demonym/`trigger_keywords` leak check; unique word-bounded single-point mutations with `a`/`an` agreement + age/duration cross-check. |
 | **10** | **`NliWithSpan` anti-hack rules & `ParametricLeak`** | §5.3.6: `max_span_chars = 220`, `max_passage_ratio = 0.45` (bypassed when `passage.len() < 160` with `<= 1` sentence), full `gold_span` or `>= 0.80` token overlap, full-response `forbidden_leak_terms` scan. |
 | **11** | **`ConstraintBundle` word/sentence/list-item determinism** | §5.3.9, §5.4: Exact em/en-dash word split, hyphen/apostrophe single-word retention, decimal/abbreviation/multi-period acronym/initial sentence exclusions, stripped list-item bounds/sort/acrostic rules. |
-| **12** | **3-axis PRM, GRPO guard & zero-alloc `>= 5M tok/s`** | §5.5, §5.6: `steps.len() < 2 -> 0.0`, `NoProgress -> 0.0`, `0.70 + 0.30 * effective_prm` vs `min(0.15, 0.20 * effective_prm)`, `verify_bytes` + `VerifyScratch` (`100k < 2.0s`). |
+| **12** | **3-axis PRM, GRPO guard & zero-alloc `>= 5M tok/s`** | §5.5, §5.6: `steps.len() < 2 -> 0.0`, `NoProgress -> 0.0`, `0.70 + 0.30 * effective_prm` vs `min(0.02, 0.02 * effective_prm)`, `verify_bytes` + `VerifyScratch` (`100k < 2.0s`). |
 | **13** | **Rayon `QuotaTracker`, `lexq-py` C-ABI & sequential M1->M2->M3** | §4.5, §6.2, §7: `frozen_mask: u32`, `ChunkItem` reject propagation, `>= 500` auto-freeze / `5,000` global halt, typed `lexq-py` signatures + `OnceLock` pack cache + M1 `UnsupportedInMilestone`, non-overlapping M1 -> M2 -> M3 gates. |

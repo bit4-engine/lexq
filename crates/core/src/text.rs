@@ -23,7 +23,7 @@ pub const fn fold_latin_char(ch: char) -> Option<&'static str> {
         | 'Ŏ' | 'ŏ' | 'Ő' | 'ő' => Some("o"),
         'Œ' | 'œ' => Some("oe"),
         'Ŕ' | 'ŕ' | 'Ŗ' | 'ŗ' | 'Ř' | 'ř' => Some("r"),
-        'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' => Some("s"),
+        'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' | 'ſ' => Some("s"),
         'ß' => Some("ss"),
         'Þ' | 'þ' => Some("th"),
         'Ţ' | 'ţ' | 'Ť' | 'ť' | 'Ŧ' | 'ŧ' => Some("t"),
@@ -146,7 +146,7 @@ pub fn is_valid_en_text(bytes: &[u8]) -> bool {
             0x00B5 | 0x03BC => true,  // 'µ', 'μ'
             0x03A9 | 0x2126 => true,  // 'Ω', Ohm sign 'Ω'
             0x00C0..=0x00FF => true,  // Latin-1 letters + '×' (0xD7) + '÷' (0xF7)
-            0x0100..=0x017E => true,  // Latin Extended-A letters
+            0x0100..=0x017F => true,  // Latin Extended-A letters (incl. U+017F)
             0x2013 | 0x2014 => true,  // '–', '—'
             0x2018 | 0x2019 => true,  // '‘', '’'
             0x201C | 0x201D => true,  // '“', '”'
@@ -161,7 +161,7 @@ pub fn is_valid_en_text(bytes: &[u8]) -> bool {
         if ch.is_ascii_alphabetic() {
             alpha_count += 1;
         } else if (matches!(cp, 0x00C0..=0x00FF) && !matches!(cp, 0x00D7 | 0x00F7))
-            || matches!(cp, 0x0100..=0x017E)
+            || matches!(cp, 0x0100..=0x017F)
         {
             alpha_count += 1;
             non_ascii_latin_count += 1;
@@ -179,12 +179,21 @@ pub fn is_valid_en_text(bytes: &[u8]) -> bool {
     !contains_ascii_ci(bytes, b"&amp;")
         && !contains_ascii_ci(bytes, b"&nbsp;")
         && !contains_ascii_ci(bytes, b"&quot;")
+        && !contains_ascii_ci(bytes, b"&ndash;")
+        && !contains_ascii_ci(bytes, b"&mdash;")
+        && !contains_ascii_ci(bytes, b"&lt;")
+        && !contains_ascii_ci(bytes, b"&gt;")
+        && !contains_ascii_ci(bytes, b"&apos;")
         && !contains_bytes(bytes, b"&#")
         && !contains_bytes(bytes, b"[[")
         && !contains_bytes(bytes, b"]]")
         && !contains_bytes(bytes, b"{{")
         && !contains_bytes(bytes, b"}}")
+        && !contains_bytes(bytes, b"{|")
+        && !contains_bytes(bytes, b"|}")
+        && !contains_bytes(bytes, b"'''")
         && !contains_ascii_ci(bytes, b"<ref>")
+        && !contains_ascii_ci(bytes, b"<ref ")
         && !contains_ascii_ci(bytes, b"</ref>")
 }
 

@@ -11,10 +11,11 @@ use lexq_core::{
     Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
     OutputFormat, PackError, prompt_fingerprint,
 };
-use lexq_gen::miner::mine_hard_examples_with_pack;
+use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
 use lexq_gen::{
     DrillConfig, FilterConfig, GenerateConfig, MineConfig, PackGenIndex, filter_dataset,
-    generate_batch_with_pack, generate_drill_with_index, generate_stream_with_pack,
+    generate_batch_with_pack_and_index, generate_drill_with_index,
+    generate_stream_with_pack_and_index,
 };
 use lexq_verify::{
     JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
@@ -22,20 +23,36 @@ use lexq_verify::{
     write_json_str,
 };
 
+type PackCacheKey = (PathBuf, u64, u128);
 type CachedPackEntry = (Arc<KnowledgePack>, Arc<PackGenIndex>);
-static PACK_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPackEntry>>> = OnceLock::new();
+static PACK_CACHE: OnceLock<Mutex<HashMap<PackCacheKey, CachedPackEntry>>> = OnceLock::new();
+
+fn pack_cache_key(path: &PathBuf) -> Result<PackCacheKey, PackError> {
+    let meta = std::fs::metadata(path)?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok((canon, meta.len(), modified_ns))
+}
 
 fn get_cached_pack_and_index(path: &PathBuf) -> Result<CachedPackEntry, PackError> {
+    let key = pack_cache_key(path)?;
     let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(path)
+        && let Some(entry) = guard.get(&key)
     {
         return Ok((Arc::clone(&entry.0), Arc::clone(&entry.1)));
     }
     let loaded = Arc::new(KnowledgePack::open(path)?);
     let idx = Arc::new(PackGenIndex::build(&loaded));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.clone(), (Arc::clone(&loaded), Arc::clone(&idx)));
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, (Arc::clone(&loaded), Arc::clone(&idx)));
     }
     Ok((loaded, idx))
 }
@@ -398,9 +415,9 @@ unsafe fn generate_jsonl_inner(
         Err(e) => return err_json(&e),
     };
 
-    let cached_pack = match &ppath {
-        Some(p) => match get_cached_pack(p) {
-            Ok(arc) => Some(arc),
+    let cached = match &ppath {
+        Some(p) => match get_cached_pack_and_index(p) {
+            Ok(entry) => Some(entry),
             Err(e) => return pack_err_json(e),
         },
         None => None,
@@ -418,7 +435,9 @@ unsafe fn generate_jsonl_inner(
         ..GenerateConfig::default()
     };
 
-    match generate_batch_with_pack(&cfg, count, cached_pack.as_deref()) {
+    let p_ref = cached.as_ref().map(|e| e.0.as_ref());
+    let i_ref = cached.as_ref().map(|e| e.1.as_ref());
+    match generate_batch_with_pack_and_index(&cfg, count, p_ref, i_ref) {
         Ok(samples) => {
             let mut out = String::with_capacity(samples.len() * 512);
             for (i, s) in samples.iter().enumerate() {
@@ -577,9 +596,9 @@ unsafe fn generate_stream_inner(
         return err_json("invalid compress");
     };
 
-    let cached_pack = match &ppath {
-        Some(p) => match get_cached_pack(p) {
-            Ok(arc) => Some(arc),
+    let cached = match &ppath {
+        Some(p) => match get_cached_pack_and_index(p) {
+            Ok(entry) => Some(entry),
             Err(e) => return pack_err_json(e),
         },
         None => None,
@@ -602,7 +621,9 @@ unsafe fn generate_stream_inner(
         ..GenerateConfig::default()
     };
 
-    match generate_stream_with_pack(&cfg, cached_pack.as_deref()) {
+    let p_ref = cached.as_ref().map(|e| e.0.as_ref());
+    let i_ref = cached.as_ref().map(|e| e.1.as_ref());
+    match generate_stream_with_pack_and_index(&cfg, p_ref, i_ref) {
         Ok(manifest) => manifest.to_json_string(),
         Err(e) => pack_err_json(e),
     }
@@ -711,9 +732,9 @@ pub unsafe extern "C" fn lexq_mine_hard_jsonl(
             Err(e) => return err_json(&e),
         };
 
-        let cached_pack = match &ppath {
-            Some(p) => match get_cached_pack(p) {
-                Ok(arc) => Some(arc),
+        let cached = match &ppath {
+            Some(p) => match get_cached_pack_and_index(p) {
+                Ok(entry) => Some(entry),
                 Err(e) => return pack_err_json(e),
             },
             None => None,
@@ -728,7 +749,9 @@ pub unsafe extern "C" fn lexq_mine_hard_jsonl(
             pack_path: ppath,
         };
 
-        match mine_hard_examples_with_pack(&cfg, cached_pack.as_deref()) {
+        let p_ref = cached.as_ref().map(|e| e.0.as_ref());
+        let i_ref = cached.as_ref().map(|e| e.1.as_ref());
+        match mine_hard_examples_with_pack_and_index(&cfg, p_ref, i_ref) {
             Ok(samples) => {
                 let mut out = String::with_capacity(samples.len() * 512);
                 for (i, s) in samples.iter().enumerate() {

@@ -269,12 +269,83 @@ impl DifficultyTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PackSplit {
+    #[default]
+    All,
+    Train,
+    Eval,
+}
+
+impl PackSplit {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PackSplit::All => "all",
+            PackSplit::Train => "train",
+            PackSplit::Eval => "eval",
+        }
+    }
+
+    #[inline]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(PackSplit::All),
+            "train" => Some(PackSplit::Train),
+            "eval" | "test" | "holdout" => Some(PackSplit::Eval),
+            _ => None,
+        }
+    }
+
+    /// Holds out ~20% of deterministic P1 skins and acrostic pool entries for `Eval`.
+    #[inline]
+    pub const fn allows_pool_idx(self, idx: usize) -> bool {
+        match self {
+            PackSplit::All => true,
+            PackSplit::Train => idx % 5 != 4,
+            PackSplit::Eval => idx % 5 == 4,
+        }
+    }
+
+    /// Holds out 10% of pack entities (`qid_num % 10 == 9`) when the pack is large enough
+    /// (`>= 200` entities) so synthetic test fixtures remain runnable.
+    #[inline]
+    pub const fn allows_entity_qid(self, qid_num: u64, total_entities: usize) -> bool {
+        if total_entities < 200 {
+            return true;
+        }
+        match self {
+            PackSplit::All => true,
+            PackSplit::Train => qid_num % 10 != 9,
+            PackSplit::Eval => qid_num % 10 == 9,
+        }
+    }
+
+    /// Holds out 10% of standalone wiki docs (`doc_id % 10 == 9`) when `total_docs >= 50`.
+    #[inline]
+    pub const fn allows_doc_id(self, doc_id: u64, total_docs: usize) -> bool {
+        if total_docs < 50 {
+            return true;
+        }
+        match self {
+            PackSplit::All => true,
+            PackSplit::Train => doc_id % 10 != 9,
+            PackSplit::Eval => doc_id % 10 == 9,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurriculumProfile {
     Easy,
     Pretrain,
     Balanced,
     Hard,
+    Stage0,
+    Stage1,
+    Stage2,
+    Stage3,
+    Stage4,
 }
 
 impl CurriculumProfile {
@@ -285,6 +356,11 @@ impl CurriculumProfile {
             CurriculumProfile::Pretrain => "pretrain",
             CurriculumProfile::Balanced => "balanced",
             CurriculumProfile::Hard => "hard",
+            CurriculumProfile::Stage0 => "stage0",
+            CurriculumProfile::Stage1 => "stage1",
+            CurriculumProfile::Stage2 => "stage2",
+            CurriculumProfile::Stage3 => "stage3",
+            CurriculumProfile::Stage4 => "stage4",
         }
     }
 
@@ -295,6 +371,11 @@ impl CurriculumProfile {
             "pretrain" => Some(CurriculumProfile::Pretrain),
             "balanced" => Some(CurriculumProfile::Balanced),
             "hard" => Some(CurriculumProfile::Hard),
+            "stage0" | "pstage0" | "p-stage-0" | "stage_0" => Some(CurriculumProfile::Stage0),
+            "stage1" | "pstage1" | "p-stage-1" | "stage_1" => Some(CurriculumProfile::Stage1),
+            "stage2" | "pstage2" | "p-stage-2" | "stage_2" => Some(CurriculumProfile::Stage2),
+            "stage3" | "pstage3" | "p-stage-3" | "stage_3" => Some(CurriculumProfile::Stage3),
+            "stage4" | "pstage4" | "p-stage-4" | "stage_4" => Some(CurriculumProfile::Stage4),
             _ => None,
         }
     }
@@ -306,6 +387,25 @@ impl CurriculumProfile {
             CurriculumProfile::Pretrain => [30, 35, 20, 10, 5],
             CurriculumProfile::Balanced => [20, 30, 30, 20, 0],
             CurriculumProfile::Hard => [0, 0, 35, 40, 25],
+            CurriculumProfile::Stage0 => [95, 5, 0, 0, 0],
+            CurriculumProfile::Stage1 => [55, 45, 0, 0, 0],
+            CurriculumProfile::Stage2 => [15, 45, 40, 0, 0],
+            CurriculumProfile::Stage3 => [0, 10, 35, 35, 20],
+            CurriculumProfile::Stage4 => [15, 20, 25, 25, 15],
+        }
+    }
+
+    /// Optional synthetic pretraining stratum mix `[ST-0, ST-1, ST-2, ST-3, ST-4]`
+    /// for progressive `P-Stage 0..4` profiles.
+    #[inline]
+    pub const fn stratum_ratios(self) -> Option<[u32; 5]> {
+        match self {
+            CurriculumProfile::Stage0 => Some([50, 40, 5, 5, 0]),
+            CurriculumProfile::Stage1 => Some([15, 35, 25, 20, 5]),
+            CurriculumProfile::Stage2 => Some([5, 20, 35, 25, 15]),
+            CurriculumProfile::Stage3 => Some([5, 10, 30, 25, 30]),
+            CurriculumProfile::Stage4 => Some([5, 5, 30, 25, 35]),
+            _ => None,
         }
     }
 

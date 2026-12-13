@@ -142,9 +142,16 @@ pub fn diagnose_and_coach(
         .filter(|st| st.len() >= 2)
         .map(|st| score_lexq_steps(st, Some(spec)));
 
+    let no_progress_idx = prm_opt.as_ref().and_then(|p| {
+        p.steps
+            .iter()
+            .find(|s| s.error_kind == LexqErrorKind::NoProgress)
+            .map(|s| s.step_index)
+    });
     let first_error_step = vr
         .first_error_step
-        .or_else(|| prm_opt.as_ref().and_then(|p| p.first_error_step));
+        .or_else(|| prm_opt.as_ref().and_then(|p| p.first_error_step))
+        .or(no_progress_idx);
     let prm_ok = prm_opt
         .as_ref()
         .is_none_or(|p| p.first_error_step.is_none() && p.overall_score >= 0.5);
@@ -161,11 +168,20 @@ pub fn diagnose_and_coach(
         };
     }
 
-    let step_err_kind = prm_opt.as_ref().and_then(|p| {
-        p.first_error_step
-            .and_then(|idx| p.steps.get(idx).map(|s| s.error_kind))
-            .filter(|&k| k != LexqErrorKind::None)
-    });
+    let step_err_kind = prm_opt
+        .as_ref()
+        .and_then(|p| {
+            p.first_error_step
+                .and_then(|idx| p.steps.get(idx).map(|s| s.error_kind))
+                .filter(|&k| k != LexqErrorKind::None)
+        })
+        .or_else(|| {
+            if !prm_ok && no_progress_idx.is_some() {
+                Some(LexqErrorKind::NoProgress)
+            } else {
+                None
+            }
+        });
 
     let err_kind = if has_forbidden_tag(response.as_bytes()) {
         LexqErrorKind::ForbiddenTag
@@ -254,10 +270,16 @@ fn build_raw_guidance(
             "Final answer could not be parsed cleanly.".to_owned(),
             match spec {
                 VerifierSpec::StrictJsonSchema { .. } => {
-                    "Emit a single raw JSON object with no code fences or prose.".to_owned()
+                    "Emit a single raw JSON object with sorted keys and no code fences.".to_owned()
                 }
                 VerifierSpec::KeyValueMap { .. } => {
                     "End cleanly with 'Final answer: key=value, ...' matching requested keys.".to_owned()
+                }
+                VerifierSpec::NliWithSpan { .. } => {
+                    "Format response with 'Verdict: <label>' and 'Span: \"<quote>\"' (or 'Span: NONE').".to_owned()
+                }
+                VerifierSpec::ConflictPairCheck { .. } => {
+                    "Emit 'Attribute: <attr>', 'Source A: <claim>', and 'Source B: <claim>' lines.".to_owned()
                 }
                 _ => "End cleanly with 'Final answer: <answer>' using exact unambiguous phrasing.".to_owned(),
             },
@@ -379,6 +401,7 @@ fn diagnose_constraint_violation(response: &str, spec: &VerifierSpec) -> (String
         require_acrostic,
         require_sorted,
         ending_punct,
+        forbid_markdown_bullets,
     } = spec
     else {
         return (
@@ -392,6 +415,21 @@ fn diagnose_constraint_violation(response: &str, spec: &VerifierSpec) -> (String
         return (
             "ConstraintViolation: output is empty.".to_owned(),
             "Emit the requested constrained output directly with no intro.".to_owned(),
+        );
+    }
+    if *forbid_markdown_bullets
+        && (trimmed.contains("```")
+            || trimmed.contains("**")
+            || trimmed.contains("__")
+            || trimmed.contains('`')
+            || trimmed.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") || t.starts_with("# ")
+            }))
+    {
+        return (
+            "ConstraintViolation: markdown formatting or bullet points are forbidden.".to_owned(),
+            "Rewrite as plain text with no markdown symbols or bullets.".to_owned(),
         );
     }
 
@@ -592,6 +630,7 @@ fn diagnose_strict_json_schema(
     required_keys: &[JsonFieldSpec],
     allow_extra_keys: bool,
     exact_values: Option<&BTreeMap<String, JsonExpectedVal>>,
+    require_sorted_keys: bool,
 ) -> (String, String) {
     let trimmed = response.trim();
     let Ok(val) = parse_json_bytes(trimmed.as_bytes()) else {
@@ -720,6 +759,13 @@ fn diagnose_strict_json_schema(
         }
     }
 
+    if require_sorted_keys && !obj.windows(2).all(|w| w[0].0 < w[1].0) {
+        return (
+            "SchemaViolation: JSON keys must be sorted alphabetically.".to_owned(),
+            "Reorder object keys alphabetically A-Z.".to_owned(),
+        );
+    }
+
     let key_names: Vec<&str> = required_keys.iter().map(|k| k.name.as_str()).collect();
     (
         format!("SchemaViolation: JSON schema mismatch for keys ({}).", key_names.join(", ")),
@@ -733,11 +779,13 @@ fn diagnose_schema_violation(response: &str, spec: &VerifierSpec) -> (String, St
             required_keys,
             allow_extra_keys,
             exact_values,
+            require_sorted_keys,
         } => diagnose_strict_json_schema(
             response,
             required_keys,
             *allow_extra_keys,
             exact_values.as_ref(),
+            *require_sorted_keys,
         ),
         VerifierSpec::KeyValueMap {
             expected,

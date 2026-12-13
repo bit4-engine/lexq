@@ -2,13 +2,14 @@ use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use lexq_core::{
-    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, Pillar, SplitMix64, TraceStyle,
+    AnswerStyle, DifficultyTier, Domain, FamilyId, GenMode, PackSplit, Pillar, SplitMix64,
+    TraceStyle, count_words_bytes,
 };
 use lexq_verify::{VerifierSpec, write_json_str};
 
 use crate::csp::{GridClue, OrderClue, solve_grid_count, solve_order_count};
 use crate::sample::SyntheticSample;
-use crate::skins::{DomainSkin, SKINS};
+use crate::skins::DomainSkin;
 
 fn pick_distinct<'a>(pool: &'a [&'a str], k: usize, rng: &mut SplitMix64) -> Vec<&'a str> {
     let mut idxs: Vec<usize> = (0..pool.len()).collect();
@@ -16,9 +17,23 @@ fn pick_distinct<'a>(pool: &'a [&'a str], k: usize, rng: &mut SplitMix64) -> Vec
     idxs.into_iter().take(k).map(|i| pool[i]).collect()
 }
 
-fn pick_skin(rng: &mut SplitMix64) -> (&'static DomainSkin, u16) {
-    let idx = rng.gen_range_usize(SKINS.len());
-    (&SKINS[idx], idx as u16)
+fn format_markov_kv_state(entities: &[&str], held: &[&str]) -> String {
+    let mut out = String::with_capacity(96);
+    for (i, (&e, &h)) in entities.iter().zip(held.iter()).enumerate() {
+        if i > 0 {
+            if i % 2 == 0 {
+                out.push_str("; ");
+            } else {
+                out.push_str(", ");
+            }
+        }
+        let _ = write!(out, "{e}={h}");
+    }
+    out
+}
+
+fn pick_skin(rng: &mut SplitMix64, split: PackSplit) -> (&'static DomainSkin, u16) {
+    crate::skins::pick_skin_for_split(rng, split)
 }
 
 fn format_final_ordered(
@@ -67,7 +82,18 @@ pub fn gen_transitive_order(
     answer_style: AnswerStyle,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
-    let (skin, skin_id) = pick_skin(rng);
+    gen_transitive_order_for_split(id, tier, mode, answer_style, PackSplit::All, rng)
+}
+
+pub fn gen_transitive_order_for_split(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    answer_style: AnswerStyle,
+    split: PackSplit,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    let (skin, skin_id) = pick_skin(rng, split);
     let n = match tier {
         DifficultyTier::Tier1 => 3,
         DifficultyTier::Tier2 => 4,
@@ -100,7 +126,9 @@ pub fn gen_transitive_order(
     if tier >= DifficultyTier::Tier2 && n >= 4 {
         let a = perm[0];
         let b = perm[n - 1];
-        if rng.gen_bool() {
+        if rng.gen_range_usize(3) == 0 {
+            clues.push(OrderClue::AtPos(a, 0));
+        } else if rng.gen_bool() {
             clues.push(OrderClue::Before(a, b));
         } else {
             clues.push(OrderClue::NotAtPos(b, 0));
@@ -108,7 +136,11 @@ pub fn gen_transitive_order(
     }
     if tier >= DifficultyTier::Tier4 && n >= 5 {
         let mid = perm[n / 2];
-        clues.push(OrderClue::NotAtPos(mid, 0));
+        if rng.gen_bool() {
+            clues.push(OrderClue::NotAtPos(mid, 0));
+        } else {
+            clues.push(OrderClue::AtPos(mid, n / 2));
+        }
     }
 
     // Prove uniqueness via exact solver
@@ -220,24 +252,33 @@ pub fn gen_transitive_order(
         prompt.push_str("Determine the unique order from first to last.");
     }
 
-    // Build 0-KV single-delta steps (<= 28 words per line)
+    // Build 0-KV single-delta steps (<= 28 words per line; compact no-space chain for large n)
     let mut steps = Vec::with_capacity(n + 1);
     if !distractor_note.is_empty() {
         steps.push(distractor_note);
     }
+    let compact_sep = if n >= 7 { "<" } else { " < " };
     let mut chain = String::from(ordered_names[0]);
     for idx in 1..ordered_names.len() {
         let next_name = ordered_names[idx];
-        chain.push_str(" < ");
+        chain.push_str(compact_sep);
         chain.push_str(next_name);
-        steps.push(format!(
-            "Constraint: {} precedes {next_name} -> Order: {chain}.",
-            ordered_names[idx - 1]
-        ));
+        if mode == GenMode::Pretrain {
+            steps.push(format!(
+                "Constraint: {} precedes {next_name} (ruling out {next_name} first) -> Order: {chain}.",
+                ordered_names[idx - 1]
+            ));
+        } else {
+            steps.push(format!(
+                "Constraint: {} precedes {next_name} -> Order: {chain}.",
+                ordered_names[idx - 1]
+            ));
+        }
     }
+    let summary_sep = if n >= 7 { "->" } else { " -> " };
     steps.push(format!(
         "State: unique {n}-item linear order confirmed ({}).",
-        ordered_names.join(" -> ")
+        ordered_names.join(summary_sep)
     ));
 
     let (tail, final_ans) = format_final_ordered(answer_style, &ordered_names, skin, use_arrow, rng);
@@ -280,7 +321,18 @@ pub fn gen_entity_state(
     answer_style: AnswerStyle,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
-    let (skin, skin_id) = pick_skin(rng);
+    gen_entity_state_for_split(id, tier, mode, answer_style, PackSplit::All, rng)
+}
+
+pub fn gen_entity_state_for_split(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    answer_style: AnswerStyle,
+    split: PackSplit,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    let (skin, skin_id) = pick_skin(rng, split);
     let n_entities = match tier {
         DifficultyTier::Tier1 => 3,
         DifficultyTier::Tier2 => 4,
@@ -334,13 +386,12 @@ pub fn gen_entity_state(
                 entities[a],
                 entities[b]
             );
+            let full_state = format_markov_kv_state(&entities, &held);
             steps.push(format!(
-                "Step {}: after swap, {}={}, {}={}.",
+                "Step {} (swap {}/{}): {full_state}.",
                 op_idx + 1,
                 entities[a],
-                held[a],
-                entities[b],
-                held[b]
+                entities[b]
             ));
         } else if op_kind == 1 {
             // Cyclic 3-way rotation on tiers >= 3, else swap
@@ -364,15 +415,13 @@ pub fn gen_entity_state(
                     entities[c],
                     entities[a]
                 );
+                let full_state = format_markov_kv_state(&entities, &held);
                 steps.push(format!(
-                    "Step {}: rotate {}={}, {}={}, {}={}.",
+                    "Step {} (rotate {}/{}/{}): {full_state}.",
                     op_idx + 1,
                     entities[a],
-                    held[a],
                     entities[b],
-                    held[b],
-                    entities[c],
-                    held[c]
+                    entities[c]
                 ));
             } else {
                 held.swap(a, b);
@@ -383,13 +432,12 @@ pub fn gen_entity_state(
                     entities[a],
                     entities[b]
                 );
+                let full_state = format_markov_kv_state(&entities, &held);
                 steps.push(format!(
-                    "Step {}: after trade, {}={}, {}={}.",
+                    "Step {} (trade {}/{}): {full_state}.",
                     op_idx + 1,
                     entities[a],
-                    held[a],
-                    entities[b],
-                    held[b]
+                    entities[b]
                 ));
             }
         } else {
@@ -402,14 +450,22 @@ pub fn gen_entity_state(
                 entities[a],
                 entities[b]
             );
-            steps.push(format!(
-                "Step {}: exchange yields {}={}, {}={}.",
-                op_idx + 1,
-                entities[a],
-                held[a],
-                entities[b],
-                held[b]
-            ));
+            let full_state = format_markov_kv_state(&entities, &held);
+            if mode == GenMode::Pretrain {
+                steps.push(format!(
+                    "Step {} (swap {}/{}, others unchanged): {full_state}.",
+                    op_idx + 1,
+                    entities[a],
+                    entities[b]
+                ));
+            } else {
+                steps.push(format!(
+                    "Step {} (exchange {}/{}): {full_state}.",
+                    op_idx + 1,
+                    entities[a],
+                    entities[b]
+                ));
+            }
         }
     }
 
@@ -510,7 +566,18 @@ pub fn gen_schedule_grid(
     answer_style: AnswerStyle,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
-    let (skin, skin_id) = pick_skin(rng);
+    gen_schedule_grid_for_split(id, tier, mode, answer_style, PackSplit::All, rng)
+}
+
+pub fn gen_schedule_grid_for_split(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    answer_style: AnswerStyle,
+    split: PackSplit,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    let (skin, skin_id) = pick_skin(rng, split);
     let n = match tier {
         DifficultyTier::Tier1 => 3,
         DifficultyTier::Tier2 | DifficultyTier::Tier3 => 4,
@@ -528,7 +595,7 @@ pub fn gen_schedule_grid(
 
     // Construct a minimal clue set that uniquely solves the n x n x n grid (`num_solutions == 1`).
     let mut candidate_clues: Vec<GridClue> = Vec::new();
-    // Anchor slots and roles with negative and relational clues
+    // Anchor slots and roles with negative and relational clues across GridClue variants
     for e in 0..n {
         if e == 0 {
             candidate_clues.push(GridClue::EntitySlot(e, slot_perm[e]));
@@ -542,16 +609,30 @@ pub fn gen_schedule_grid(
             }
         } else {
             candidate_clues.push(GridClue::SlotRole(slot_perm[e], role_perm[e]));
+            if tier >= DifficultyTier::Tier2 {
+                for r in 0..n {
+                    if r != role_perm[e] {
+                        candidate_clues.push(GridClue::EntityNotRole(e, r));
+                    }
+                }
+                candidate_clues.push(GridClue::SlotNotRole(slot_perm[e], (role_perm[e] + 1) % n));
+            }
             candidate_clues.push(GridClue::EntityRole(e, role_perm[e]));
         }
     }
-    // Add ordering clue between two distinct slot entities
+    // Add ordering clues between distinct slot entities/roles
     for a in 0..n {
         for b in (a + 1)..n {
             if slot_perm[a] < slot_perm[b] {
                 candidate_clues.push(GridClue::EntityBefore(a, b));
+                if tier >= DifficultyTier::Tier3 {
+                    candidate_clues.push(GridClue::RoleBeforeEntity(role_perm[a], b));
+                }
             } else {
                 candidate_clues.push(GridClue::EntityBefore(b, a));
+                if tier >= DifficultyTier::Tier3 {
+                    candidate_clues.push(GridClue::RoleBeforeEntity(role_perm[b], a));
+                }
             }
         }
     }
@@ -670,6 +751,36 @@ pub fn gen_schedule_grid(
         ),
     };
     steps.push(elim_step);
+    for clue in clues.iter().take(2) {
+        let narrow = match *clue {
+            GridClue::EntityNotSlot(e, s) => Some(format!(
+                "Eliminate: prune {} at {} pair via exclusion clue.",
+                entities[e], slots[s]
+            )),
+            GridClue::EntityNotRole(e, r) => Some(format!(
+                "Eliminate: prune {} with {} pair via exclusion clue.",
+                entities[e], roles[r]
+            )),
+            GridClue::SlotNotRole(s, r) => Some(format!(
+                "Eliminate: rule out {} with {} slot-role pair via clue.",
+                slots[s], roles[r]
+            )),
+            GridClue::EntityBefore(a, b) => Some(format!(
+                "Eliminate: prune pair ordering {} before {} across slots.",
+                entities[a], entities[b]
+            )),
+            GridClue::RoleBeforeEntity(r, e) => Some(format!(
+                "Eliminate: prune pair ordering role {} before {} across slots.",
+                roles[r], entities[e]
+            )),
+            _ => None,
+        };
+        if let Some(st) = narrow
+            && count_words_bytes(st.as_bytes()) <= 26
+        {
+            steps.push(st);
+        }
+    }
     let mut kv_pairs = Vec::with_capacity(n);
     let mut kv_colon = Vec::with_capacity(n);
     for e in 0..n {
@@ -767,7 +878,18 @@ pub fn gen_unsolvable_trap(
     answer_style: AnswerStyle,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
-    let (skin, skin_id) = pick_skin(rng);
+    gen_unsolvable_trap_for_split(id, tier, mode, answer_style, PackSplit::All, rng)
+}
+
+pub fn gen_unsolvable_trap_for_split(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    answer_style: AnswerStyle,
+    split: PackSplit,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    let (skin, skin_id) = pick_skin(rng, split);
     let n = match tier {
         DifficultyTier::Tier1 => 3,
         DifficultyTier::Tier2 => 4,
