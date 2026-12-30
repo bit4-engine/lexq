@@ -383,3 +383,83 @@ fn test_phase2_ingest_quality_and_telemetry() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wiki_multi_section_ingest_and_paragraph_flags() {
+    use lexq_core::pack::schema::WIKI_SENT_FLAG_PARA_START;
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("lexq_multisec_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let xml_bz2 = dir.join("multi.xml.bz2");
+    let out_pack = dir.join("pack.bin");
+
+    let xml_doc = concat!(
+        "<mediawiki>\n",
+        "  <page>\n",
+        "    <title>Marie Curie</title>\n",
+        "    <ns>0</ns>\n",
+        "    <id>4201</id>\n",
+        "    <revision>\n",
+        "      <text xml:space=\"preserve\">'''Marie Curie''' was a Polish and naturalized-French physicist and chemist who conducted pioneering research on radioactivity. She was the first woman to win a [[Nobel Prize]] and remains the only person to win the prize in two different scientific fields.\n\n",
+        "== Early career ==\n",
+        "In Paris she studied physics and mathematics under demanding laboratory conditions while developing careful measurement techniques for uranium rays. Her systematic experiments with Pierre Curie led directly to the isolation of polonium and radium from pitchblende ore.\n\n",
+        "{| class=\"wikitable\"\n",
+        "| Year || Discovery || Lab Note\n",
+        "|-\n",
+        "| 1898 || Polonium || TABLE_MUST_BE_STRIPPED\n",
+        "|}\n\n",
+        "== Scientific legacy ==\n",
+        "During the First World War she established mobile radiography units that brought diagnostic imaging close to field hospitals across France. Her notebooks continue to be studied by historians of physics and chemistry around the world.\n\n",
+        "== References ==\n",
+        "REF_MUST_BE_EXCLUDED citation placeholder line that should never appear inside the compiled knowledge pack.\n\n",
+        "== External links ==\n",
+        "EXT_LINK_MUST_BE_EXCLUDED archival portal text.\n",
+        "</text>\n",
+        "    </revision>\n",
+        "  </page>\n",
+        "</mediawiki>\n"
+    );
+    {
+        let f = fs::File::create(&xml_bz2).unwrap();
+        let mut enc = bzip2::write::BzEncoder::new(f, bzip2::Compression::fast());
+        enc.write_all(xml_doc.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let cfg = IngestConfig {
+        out_path: out_pack.clone(),
+        wikidata_path: Some(fixtures_dir().join("wikidata_mini.jsonl.zst")),
+        wiki_leads_path: Some(xml_bz2),
+        max_wiki_bytes: 4800,
+        include_wiki_sections: true,
+        min_sitelinks: 3,
+        ..IngestConfig::default()
+    };
+    let stats = run_ingest(&cfg).unwrap();
+    assert_eq!(stats.wiki_doc_count, 1);
+
+    let pack = KnowledgePack::open(&out_pack).unwrap();
+    let doc = &pack.wiki_docs()[0];
+    let sents = pack.doc_sents(doc);
+    let para_starts = sents
+        .iter()
+        .filter(|s| (s.flags & WIKI_SENT_FLAG_PARA_START) != 0)
+        .count();
+    assert!(para_starts >= 2, "expected >= 2 paragraph breaks, got {para_starts}");
+
+    let full_text: String = sents
+        .iter()
+        .map(|s| pack.str_at(s.text))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(full_text.contains("radioactivity"));
+    assert!(full_text.contains("pitchblende ore"));
+    assert!(full_text.contains("mobile radiography units"));
+    assert!(!full_text.contains("TABLE_MUST_BE_STRIPPED"));
+    assert!(!full_text.contains("== Early career =="));
+    assert!(!full_text.contains("REF_MUST_BE_EXCLUDED"));
+    assert!(!full_text.contains("EXT_LINK_MUST_BE_EXCLUDED"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

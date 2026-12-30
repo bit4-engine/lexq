@@ -62,6 +62,13 @@ pub struct PackGenIndex {
     pub siblings_by_type: HashMap<(u32, u32), Vec<u32>>,
     pub docs_with_entity: Vec<u32>,
     pub wiki_lead_docs: Vec<u32>,
+
+    // Per-entity cross-topic indices (curriculum lesson compiler)
+    pub entity_to_doc: HashMap<u32, u32>,
+    pub entity_two_hops: HashMap<u32, Vec<usize>>,
+    pub entity_date_facts: HashMap<u32, Vec<usize>>,
+    pub entity_qty_buckets: HashMap<u32, Vec<usize>>,
+    pub entities_by_sitelinks: Vec<u32>,
 }
 
 #[inline]
@@ -186,12 +193,16 @@ impl PackGenIndex {
         let mut qty_bucket_map: HashMap<(u32, u32, u32, DimVec), Vec<IndexedQtyFact>> =
             HashMap::new();
         let mut siblings_by_type: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut entity_date_facts: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut entity_two_hops: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut ranked_entities: Vec<(u32, u32, u64)> = Vec::new();
 
         for (a_idx, ent) in ents.iter().enumerate() {
             if !split.allows_entity_qid(ent.qid_num, ent_len) {
                 continue;
             }
             let ent_u32 = a_idx as u32;
+            ranked_entities.push((ent_u32, ent.pop_score, ent.qid_num));
             let coarse = ent.type_mask & COARSE_TYPE_MASK;
             let sub = ent.type_mask & SUBTYPE_MASK;
             if coarse != 0 {
@@ -213,6 +224,7 @@ impl PackGenIndex {
                 if c.val_kind == VAL_KIND_DATE_ISO {
                     let (year, month, day) = ClaimRec::unpack_date_iso(c.val_a);
                     if year != 0 {
+                        let df_idx = date_facts.len();
                         date_facts.push(IndexedDateFact {
                             ent_idx: ent_u32,
                             pid: c.prop_pid,
@@ -221,6 +233,7 @@ impl PackGenIndex {
                             day,
                             flags: c.val_flags,
                         });
+                        entity_date_facts.entry(ent_u32).or_default().push(df_idx);
                     }
                 } else if c.val_kind == VAL_KIND_QTY
                     && c.val_b >= 1
@@ -265,6 +278,7 @@ impl PackGenIndex {
                                 && c_idx < ent_len
                                 && (!strict_subgraph || ent_allowed(c_idx))
                             {
+                                let th_idx = two_hop_chains.len();
                                 two_hop_chains.push((
                                     ent_u32,
                                     c.prop_pid,
@@ -272,6 +286,7 @@ impl PackGenIndex {
                                     c2.prop_pid,
                                     c_idx as u32,
                                 ));
+                                entity_two_hops.entry(ent_u32).or_default().push(th_idx);
                                 if two_hop_chains.len() >= MAX_TWO_HOP_CHAINS {
                                     break;
                                 }
@@ -313,8 +328,22 @@ impl PackGenIndex {
             }
         }
 
+        let mut entity_qty_buckets: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (b_idx, bucket) in qty_buckets.iter().enumerate() {
+            for qf in bucket {
+                let entry = entity_qty_buckets.entry(qf.ent_idx).or_default();
+                if entry.last().copied() != Some(b_idx) && !entry.contains(&b_idx) {
+                    entry.push(b_idx);
+                }
+            }
+        }
+
+        ranked_entities.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        let entities_by_sitelinks: Vec<u32> = ranked_entities.into_iter().map(|x| x.0).collect();
+
         let mut docs_with_entity = Vec::new();
         let mut wiki_lead_docs = Vec::new();
+        let mut entity_to_doc: HashMap<u32, u32> = HashMap::new();
         let all_docs = pack.wiki_docs();
         let doc_len = all_docs.len();
         for (doc_idx, doc) in all_docs.iter().enumerate() {
@@ -328,6 +357,7 @@ impl PackGenIndex {
             }
             if (doc.entity_idx as usize) < ent_len && doc.sent_len > 0 {
                 docs_with_entity.push(doc_idx as u32);
+                entity_to_doc.entry(doc.entity_idx).or_insert(doc_idx as u32);
             }
             if doc.sent_len > 0 {
                 let sents = pack.doc_sents(doc);
@@ -362,6 +392,11 @@ impl PackGenIndex {
             siblings_by_type,
             docs_with_entity,
             wiki_lead_docs,
+            entity_to_doc,
+            entity_two_hops,
+            entity_date_facts,
+            entity_qty_buckets,
+            entities_by_sitelinks,
         }
     }
 }

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use lexq_core::pack::schema::{
     ClaimRec, DATE_FLAG_HAS_DAY, DATE_FLAG_HAS_MONTH, VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX,
     VAL_KIND_INT, VAL_KIND_QTY, VAL_KIND_SCALED_DECIMAL, VAL_KIND_STR,
+    WIKI_SENT_FLAG_PARA_START,
 };
 use lexq_core::units::{UNIT_REGISTRY, parse_unit, to_si_rational, unit_by_id};
 use lexq_core::{
@@ -173,14 +174,22 @@ fn gen_world_clean_summary(
         let doc_idx = index.wiki_lead_docs[rng.gen_range_usize(index.wiki_lead_docs.len())];
         let doc = &pack.wiki_docs()[doc_idx as usize];
         let title = pack.str_at(doc.title);
-        let sents: Vec<&str> = pack
-            .doc_sents(doc)
-            .iter()
-            .map(|s| pack.str_at(s.text).trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !title.is_empty() && !sents.is_empty() {
-            let lead = sents.join(" ");
+        let mut lead = String::new();
+        for s in pack.doc_sents(doc) {
+            let txt = pack.str_at(s.text).trim();
+            if txt.is_empty() {
+                continue;
+            }
+            if !lead.is_empty() {
+                if (s.flags & WIKI_SENT_FLAG_PARA_START) != 0 {
+                    lead.push_str("\n\n");
+                } else {
+                    lead.push(' ');
+                }
+            }
+            lead.push_str(txt);
+        }
+        if !title.is_empty() && !lead.is_empty() {
             let t_dot = end_dot(title);
             let prompt = match rng.gen_range_usize(4) {
                 0 => format!("Write a concise encyclopedic overview of {title}{t_dot}"),

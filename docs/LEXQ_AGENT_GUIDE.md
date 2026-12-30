@@ -33,7 +33,7 @@ lexq/
     ├── ingest/                 # lexq-ingest (#![forbid(unsafe_code)]): M2 Wiki/Wikidata + M3 WordNet/Kaikki/ConceptNet -> lexq_pack.bin
     ├── verify/                 # lexq-verify (#![forbid(unsafe_code)]): 11 VerifierSpec variants, zero-dep JSON, 3-axis PRM, GRPO, RLVR extractor
     ├── gen/                    # lexq-gen (#![forbid(unsafe_code)]): 4-pillar (18-family) factory, QuotaTracker (xxh3_64), .zst stream, filter, miner
-    ├── cli/                    # lexq-cli (#![forbid(unsafe_code)]): gen, verify, prm, filter, audit, coach, eval-set, eval-score, ingest, pack-info, bench
+    ├── cli/                    # lexq-cli (#![forbid(unsafe_code)]): gen, lesson-gen, verify, prm, filter, audit, coach, eval-set, eval-score, ingest, pack-info, bench
     └── py/                     # lexq-py: cdylib + rlib C-ABI bridge (catch_unwind + pack cache) + Python ctypes wrapper
         └── python/lexq/
             ├── __init__.py     # Core ctypes bindings & high-level API

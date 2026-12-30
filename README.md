@@ -106,9 +106,9 @@ distill_batch = session.distill_records
 ### 3. CLI Data Streaming & Held-Out Eval Benchmarking
 
 ```bash
-# Compile a 5-source KnowledgePack
+# Compile a 5-source KnowledgePack (add --wiki-sections for multi-paragraph articles)
 ./target/release/lexq-cli ingest \
-  --wikidata wikidata.jsonl.zst --wiki-leads wiki_leads.jsonl.zst \
+  --wikidata wikidata.jsonl.zst --wiki-leads wiki_leads.jsonl.zst --wiki-sections \
   --wordnet wordnet_dict --kaikki kaikki.jsonl.zst --conceptnet assertions.csv.gz \
   --out lexq_pack.bin
 
@@ -117,6 +117,11 @@ distill_batch = session.distill_records
   --pack lexq_pack.bin --domain mixed --format textbook --mode pretrain \
   --curriculum stage0 --split train --target-tokens 50000000 --out-dir ./data/pstage0
 ./target/release/lexq-cli audit --input ./data/pstage0/shard_00000.txt.zst --mode pretrain
+
+# Compile cross-topic 512-1024-token curriculum lessons + companion .verify.jsonl.zst
+./target/release/lexq-cli lesson-gen \
+  --pack lexq_pack.bin --split train --target-tokens 10000000 --out-dir ./data/lessons
+./target/release/lexq-cli audit --input ./data/lessons/lesson_shard_00000.txt.zst --mode pretrain
 
 # Generate & score a disjoint held-out evaluation benchmark (reports Bootstrap 95% CI)
 ./target/release/lexq-cli eval-set \

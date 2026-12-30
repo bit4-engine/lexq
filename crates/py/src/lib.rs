@@ -13,9 +13,10 @@ use lexq_core::{
 };
 use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
 use lexq_gen::{
-    AuditConfig, DrillConfig, FilterConfig, GenerateConfig, MineConfig, PackGenIndex,
+    AuditConfig, DrillConfig, FilterConfig, GenerateConfig, LessonConfig, MineConfig, PackGenIndex,
     audit_dataset_with_mode, filter_dataset, generate_batch_with_pack_and_index,
-    generate_drill_with_index, generate_stream_with_pack_and_index,
+    generate_drill_with_index, generate_lesson_batch_with_pack_and_index,
+    generate_lesson_stream_with_pack_and_index, generate_stream_with_pack_and_index,
 };
 use lexq_verify::{
     JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
@@ -1150,6 +1151,138 @@ pub unsafe extern "C" fn lexq_generate_drill_jsonl(
                 }
                 out
             }
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_lessons_jsonl(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    split: *const c_char,
+    core_first: u8,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let split_str = match unsafe { opt_c_str(split) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "all",
+            Err(e) => return err_json(&e),
+        };
+        let Some(sp) = PackSplit::parse(split_str) else {
+            return err_json("invalid split");
+        };
+        let Some(pp) = (match unsafe { opt_c_str(pack_path) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("pack_path is required for lesson generation");
+        };
+        let cached = match get_cached_pack_and_index_for_split(&pp, sp) {
+            Ok(entry) => entry,
+            Err(e) => return pack_err_json(e),
+        };
+        let cfg = LessonConfig {
+            seed,
+            shard_id,
+            split: sp,
+            core_first: core_first != 0,
+            pack_path: Some(pp),
+            ..LessonConfig::default()
+        };
+        match generate_lesson_batch_with_pack_and_index(
+            &cfg,
+            count,
+            cached.0.as_ref(),
+            Some(cached.1.as_ref()),
+        ) {
+            Ok(lessons) => {
+                let mut out = String::with_capacity(lessons.len() * 2048);
+                for (i, l) in lessons.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(&l.to_jsonl_line());
+                }
+                out
+            }
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(clippy::too_many_arguments, unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_lesson_stream_json(
+    out_dir: *const c_char,
+    seed: u64,
+    start_shard_id: u32,
+    target_tokens: u64,
+    shard_tokens: u64,
+    split: *const c_char,
+    core_first: u8,
+    compress: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(od) = (match unsafe { opt_c_str(out_dir) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("out_dir pointer is NULL");
+        };
+        let split_str = match unsafe { opt_c_str(split) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "all",
+            Err(e) => return err_json(&e),
+        };
+        let comp_str = match unsafe { opt_c_str(compress) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "zstd",
+            Err(e) => return err_json(&e),
+        };
+        let Some(sp) = PackSplit::parse(split_str) else {
+            return err_json("invalid split");
+        };
+        let Some(comp) = Compression::parse(comp_str) else {
+            return err_json("invalid compress");
+        };
+        let Some(pp) = (match unsafe { opt_c_str(pack_path) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("pack_path is required for lesson stream generation");
+        };
+        let cached = match get_cached_pack_and_index_for_split(&pp, sp) {
+            Ok(entry) => entry,
+            Err(e) => return pack_err_json(e),
+        };
+        let cfg = LessonConfig {
+            seed,
+            shard_id: start_shard_id,
+            split: sp,
+            compress: comp,
+            out_dir: PathBuf::from(od),
+            target_tokens,
+            shard_tokens,
+            core_first: core_first != 0,
+            pack_path: Some(pp),
+        };
+        match generate_lesson_stream_with_pack_and_index(
+            &cfg,
+            cached.0.as_ref(),
+            Some(cached.1.as_ref()),
+        ) {
+            Ok(manifest) => manifest.to_json_string(),
             Err(e) => pack_err_json(e),
         }
     })

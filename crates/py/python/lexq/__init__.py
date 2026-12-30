@@ -183,6 +183,29 @@ _LIB.lexq_generate_drill_jsonl.argtypes = [
 ]
 _LIB.lexq_generate_drill_jsonl.restype = ctypes.c_void_p
 
+_LIB.lexq_generate_lessons_jsonl.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_uint8,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_lessons_jsonl.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_lesson_stream_json.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+    ctypes.c_uint64,
+    ctypes.c_char_p,
+    ctypes.c_uint8,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_lesson_stream_json.restype = ctypes.c_void_p
+
 _LIB.lexq_prompt_fingerprint.argtypes = [ctypes.c_char_p]
 _LIB.lexq_prompt_fingerprint.restype = ctypes.c_uint64
 
@@ -443,12 +466,58 @@ def generate_drill(
     return _parse_jsonl_or_error(_take_str(ptr))
 
 
+def generate_lessons(
+    pack_path: str,
+    count: int = 8,
+    seed: int = 2026,
+    shard_id: int = 0,
+    split: str = "all",
+    core_first: bool = True,
+) -> list[dict[str, Any]]:
+    ptr = _LIB.lexq_generate_lessons_jsonl(
+        seed,
+        shard_id,
+        count,
+        split.encode("utf-8"),
+        1 if core_first else 0,
+        pack_path.encode("utf-8"),
+    )
+    return _parse_jsonl_or_error(_take_str(ptr))
+
+
+def generate_lesson_stream(
+    out_dir: str,
+    pack_path: str,
+    target_tokens: int = 1_000_000,
+    shard_tokens: int = 1_000_000,
+    seed: int = 2026,
+    start_shard_id: int = 0,
+    split: str = "all",
+    core_first: bool = True,
+    compress: str = "zstd",
+) -> dict[str, Any]:
+    ptr = _LIB.lexq_generate_lesson_stream_json(
+        out_dir.encode("utf-8"),
+        seed,
+        start_shard_id,
+        target_tokens,
+        shard_tokens,
+        split.encode("utf-8"),
+        1 if core_first else 0,
+        compress.encode("utf-8"),
+        pack_path.encode("utf-8"),
+    )
+    return json.loads(_take_str(ptr))
+
+
 __all__ = [
     "audit_dataset",
     "compute_grpo_reward",
     "diagnose_and_coach",
     "filter_dataset",
     "generate_drill",
+    "generate_lesson_stream",
+    "generate_lessons",
     "generate_samples",
     "generate_stream",
     "mine_hard_examples",

@@ -260,6 +260,8 @@ pub struct WikiDocRec {
     pub cat_mask: u32,
 }
 
+pub const WIKI_SENT_FLAG_PARA_START: u16 = 1 << 3;
+
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct WikiSentRec {

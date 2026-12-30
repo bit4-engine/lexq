@@ -4,6 +4,8 @@ pub mod csp;
 #[cfg(feature = "native")]
 pub mod filter;
 pub mod index;
+#[cfg(feature = "native")]
+pub mod lesson;
 pub mod miner;
 pub mod p1;
 pub mod p2;
@@ -21,6 +23,11 @@ pub use filter::{
     collect_prompt_fingerprints, filter_dataset,
 };
 pub use index::{PackGenIndex, pack_has_m3};
+#[cfg(feature = "native")]
+pub use lesson::{
+    CrossTopicLesson, LessonConfig, LessonManifest, generate_lesson_batch_with_pack_and_index,
+    generate_lesson_stream_with_pack_and_index,
+};
 pub use miner::{
     DrillConfig, generate_drill_with_index, generate_drill_with_pack,
 };

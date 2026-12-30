@@ -4,27 +4,45 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use lexq_core::pack::schema::{WikiDocRec, WikiSentRec};
-use lexq_core::{PackError, count_sentences_bytes, is_valid_en_text, norm_xxh3_64};
+use lexq_core::pack::schema::{WIKI_SENT_FLAG_PARA_START, WikiDocRec, WikiSentRec};
+use lexq_core::{
+    PackError, count_sentences_bytes, has_forbidden_tag, is_valid_en_text, norm_xxh3_64,
+};
 
 use crate::wikidata::{StagedEntity, open_compressed_reader, parse_qid_num};
 use crate::writer::StringArenaBuilder;
 
 pub fn clean_wiki_lead(raw: &str) -> Option<String> {
-    // 1. Keep lead section before first `== Section ==` heading
-    let lead_raw = if let Some(pos) = raw.find("\n==") {
-        &raw[..pos]
-    } else {
-        raw
-    };
+    clean_wiki_article(raw, 1800, false)
+}
 
-    // 2. Strip nested `{{...}}` templates
-    let no_templates = strip_balanced(lead_raw, "{{", "}}");
-    // 3. Strip `<ref>...</ref>` and `<ref .../>`
+fn is_trailing_wiki_section(heading_lower: &str) -> bool {
+    matches!(
+        heading_lower,
+        "see also"
+            | "references"
+            | "external links"
+            | "external link"
+            | "notes"
+            | "further reading"
+            | "bibliography"
+            | "sources"
+            | "citations"
+            | "footnotes"
+            | "gallery"
+            | "works cited"
+            | "explanatory notes"
+    )
+}
+
+fn clean_wiki_inline(input: &str) -> String {
+    // 1. Strip nested `{{...}}` templates
+    let no_templates = strip_balanced(input, "{{", "}}");
+    // 2. Strip `<ref>...</ref>` and `<ref .../>`
     let no_refs = strip_ref_tags(&no_templates);
-    // 4. Strip `[[File:...]]` / `[[Image:...]]` and unwrap `[[target|display]]` -> `display`
+    // 3. Strip `[[File:...]]` / `[[Image:...]]` and unwrap `[[target|display]]` -> `display`
     let unwrapped = unwrap_wikilinks(&no_refs);
-    // 5. Strip remaining HTML tags `<...>` and IPA `/.../` blocks + bold/italic wiki ticks
+    // 4. Strip remaining HTML tags `<...>` and IPA `/.../` blocks + bold/italic wiki ticks
     let no_html = strip_html_tags(&unwrapped);
     let no_ipa = strip_ipa_blocks(&no_html);
     let no_ticks = no_ipa.replace("'''", "").replace("''", "");
@@ -43,25 +61,105 @@ pub fn clean_wiki_lead(raw: &str) -> Option<String> {
             cleaned.push(ch);
         }
     }
+    cleaned
+}
 
-    // Truncate cleanly at a UTF-8 char and sentence boundary if > 1800 bytes
-    let bounded = if cleaned.len() > 1800 {
-        let mut cut = 1800.min(cleaned.len());
+pub fn clean_wiki_article(raw: &str, max_bytes: usize, include_sections: bool) -> Option<String> {
+    let cap = max_bytes.clamp(400, 12_000);
+
+    let cleaned = if !include_sections {
+        let lead_raw = if let Some(pos) = raw.find("\n==") {
+            &raw[..pos]
+        } else {
+            raw
+        };
+        clean_wiki_inline(lead_raw)
+    } else {
+        let no_tables = strip_balanced(raw, "{|", "|}");
+        let mut raw_paras: Vec<String> = Vec::new();
+        let mut cur_para = String::new();
+
+        for line in no_tables.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("==") && trimmed.ends_with("==") && trimmed.len() >= 4 {
+                if !cur_para.is_empty() {
+                    raw_paras.push(core::mem::take(&mut cur_para));
+                }
+                let heading = trimmed.trim_matches('=').trim().to_ascii_lowercase();
+                if is_trailing_wiki_section(&heading) {
+                    break;
+                }
+                continue;
+            }
+            if trimmed.is_empty() {
+                if !cur_para.is_empty() {
+                    raw_paras.push(core::mem::take(&mut cur_para));
+                }
+                continue;
+            }
+            if trimmed.starts_with('*')
+                || trimmed.starts_with('#')
+                || trimmed.starts_with(';')
+                || trimmed.starts_with(':')
+                || trimmed.starts_with('|')
+                || trimmed.starts_with('!')
+                || trimmed.starts_with("----")
+            {
+                continue;
+            }
+            if !cur_para.is_empty() {
+                cur_para.push(' ');
+            }
+            cur_para.push_str(trimmed);
+        }
+        if !cur_para.is_empty() {
+            raw_paras.push(cur_para);
+        }
+
+        let mut kept_paras: Vec<String> = Vec::new();
+        for rp in raw_paras {
+            let p = clean_wiki_inline(&rp);
+            if p.len() >= 45
+                && count_sentences_bytes(p.as_bytes()) >= 1
+                && !has_forbidden_tag(p.as_bytes())
+                && is_valid_en_text(p.as_bytes())
+            {
+                kept_paras.push(p);
+            }
+        }
+        kept_paras.join("\n\n")
+    };
+
+    // Truncate cleanly at a UTF-8 char and sentence boundary if > cap bytes
+    let bounded = if cleaned.len() > cap {
+        let mut cut = cap.min(cleaned.len());
         while cut > 0 && !cleaned.is_char_boundary(cut) {
             cut -= 1;
         }
         let slice = &cleaned[..cut];
-        let dot_pos = slice.rfind(". ")?;
+        let dot_pos = if include_sections {
+            match (slice.rfind(". "), slice.rfind(".\n")) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => slice.ends_with('.').then(|| slice.len() - 1),
+            }?
+        } else {
+            slice.rfind(". ")?
+        };
         slice[..=dot_pos].trim().to_owned()
     } else {
         cleaned
     };
 
-    if bounded.len() < 200 || bounded.len() > 1800 {
+    if bounded.len() < 200 || bounded.len() > cap {
         return None;
     }
     let low = bounded.to_ascii_lowercase();
     if low.contains("may refer to:") || low.contains("is a disambiguation") {
+        return None;
+    }
+    if has_forbidden_tag(bounded.as_bytes()) {
         return None;
     }
     if !is_valid_en_text(bounded.as_bytes()) {
@@ -294,6 +392,17 @@ pub fn ingest_wiki_leads_stream(
     qid_to_idx: &HashMap<u64, u32>,
     arena: &mut StringArenaBuilder,
 ) -> Result<(Vec<WikiDocRec>, Vec<WikiSentRec>), PackError> {
+    ingest_wiki_stream_with_options(path, staged_entities, qid_to_idx, arena, 1800, false)
+}
+
+pub fn ingest_wiki_stream_with_options(
+    path: &Path,
+    staged_entities: &[StagedEntity],
+    qid_to_idx: &HashMap<u64, u32>,
+    arena: &mut StringArenaBuilder,
+    max_wiki_bytes: usize,
+    include_sections: bool,
+) -> Result<(Vec<WikiDocRec>, Vec<WikiSentRec>), PackError> {
     let mut title_to_idx: HashMap<u64, (u32, u32)> = HashMap::with_capacity(staged_entities.len());
     for (idx, e) in staged_entities.iter().enumerate() {
         if let Some(ref t) = e.enwiki_title {
@@ -323,6 +432,8 @@ pub fn ingest_wiki_leads_stream(
             arena,
             &mut docs,
             &mut sents,
+            max_wiki_bytes,
+            include_sections,
         )?;
         return Ok((docs, sents));
     }
@@ -371,6 +482,8 @@ pub fn ingest_wiki_leads_stream(
             arena,
             &mut docs,
             &mut sents,
+            max_wiki_bytes,
+            include_sections,
         )?;
     }
 
@@ -389,6 +502,8 @@ fn push_wiki_doc(
     arena: &mut StringArenaBuilder,
     docs: &mut Vec<WikiDocRec>,
     sents: &mut Vec<WikiSentRec>,
+    max_wiki_bytes: usize,
+    include_sections: bool,
 ) -> Result<(), PackError> {
     if title.is_empty() || !is_valid_en_text(title.as_bytes()) {
         return Ok(());
@@ -401,7 +516,7 @@ fn push_wiki_doc(
         return Ok(());
     }
 
-    let Some(clean) = clean_wiki_lead(raw_text) else {
+    let Some(clean) = clean_wiki_article(raw_text, max_wiki_bytes, include_sections) else {
         return Ok(());
     };
 
@@ -417,16 +532,28 @@ fn push_wiki_doc(
     };
 
     let doc_idx = docs.len() as u32;
-    let sent_pieces = split_sentences_for_pack(&clean);
     let sent_start = sents.len() as u32;
-    for (ord, piece) in sent_pieces.iter().enumerate() {
-        let ps = arena.intern(piece)?;
-        sents.push(WikiSentRec {
-            text: ps,
-            doc_idx,
-            sent_ord: ord as u16,
-            flags: sentence_flags(piece),
-        });
+    let mut ord = 0usize;
+    for (p_idx, para) in clean.split("\n\n").enumerate() {
+        let trimmed_para = para.trim();
+        if trimmed_para.is_empty() {
+            continue;
+        }
+        let sent_pieces = split_sentences_for_pack(trimmed_para);
+        for (s_in_para, piece) in sent_pieces.iter().enumerate() {
+            let ps = arena.intern(piece)?;
+            let mut flags = sentence_flags(piece);
+            if p_idx > 0 && s_in_para == 0 {
+                flags |= WIKI_SENT_FLAG_PARA_START;
+            }
+            sents.push(WikiSentRec {
+                text: ps,
+                doc_idx,
+                sent_ord: u16::try_from(ord).unwrap_or(u16::MAX),
+                flags,
+            });
+            ord += 1;
+        }
     }
     let sent_len = (sents.len() as u32) - sent_start;
     let title_ps = arena.intern(title)?;
@@ -472,6 +599,7 @@ fn extract_xml_tag_inline<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     Some(line[s..s + e].trim())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_wiki_xml_stream(
     reader: &mut dyn BufRead,
     staged_entities: &[StagedEntity],
@@ -480,6 +608,8 @@ fn ingest_wiki_xml_stream(
     arena: &mut StringArenaBuilder,
     docs: &mut Vec<WikiDocRec>,
     sents: &mut Vec<WikiSentRec>,
+    max_wiki_bytes: usize,
+    include_sections: bool,
 ) -> Result<(), PackError> {
     let mut line = String::with_capacity(4096);
     let mut in_page = false;
@@ -526,6 +656,8 @@ fn ingest_wiki_xml_stream(
                     arena,
                     docs,
                     sents,
+                    max_wiki_bytes,
+                    include_sections,
                 )?;
             }
             in_page = false;

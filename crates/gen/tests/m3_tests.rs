@@ -1626,3 +1626,192 @@ fn test_phase3_pure_pretrain_stages_split_and_audit() {
     let _ = fs::remove_file(&pack_path);
     let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
 }
+
+#[test]
+fn test_item5_cross_topic_lessons_multi_paragraph_and_audit() {
+    use lexq_gen::{
+        LessonConfig, generate_lesson_batch_with_pack_and_index,
+        generate_lesson_stream_with_pack_and_index,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("lexq_item5_lessons_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Build a multi-section XML doc matching an entity plus existing mini fixtures
+    let xml_path = tmp_dir.join("multisec_wiki.xml");
+    let xml_doc = concat!(
+        "<mediawiki>\n",
+        "  <page>\n",
+        "    <title>Albert Einstein</title>\n",
+        "    <ns>0</ns>\n",
+        "    <id>5001</id>\n",
+        "    <revision>\n",
+        "      <text xml:space=\"preserve\">Albert Einstein was a German-born theoretical physicist who developed the theory of relativity and transformed modern physics during the twentieth century. His work also advanced quantum theory through the explanation of the photoelectric effect.\n\n",
+        "== Academic work ==\n",
+        "While working at the patent office in Bern he published four foundational papers in 1905 addressing Brownian motion, special relativity, and mass energy equivalence. These publications established new analytical frameworks across physics and applied mathematics.\n\n",
+        "== Later years ==\n",
+        "In his later decades he held a professorship at Princeton and continued studying unified field equations alongside international scientific diplomacy.\n\n",
+        "== References ==\n",
+        "IGNORED_REF_SENTENCE citation text that must not enter the pack.\n",
+        "</text>\n",
+        "    </revision>\n",
+        "  </page>\n",
+        "  <page>\n",
+        "    <title>Marie Curie</title>\n",
+        "    <ns>0</ns>\n",
+        "    <id>5002</id>\n",
+        "    <revision>\n",
+        "      <text xml:space=\"preserve\">Marie Curie was a Polish and French physicist and chemist who pioneered quantitative research on radioactivity in Paris laboratories. She was the first person to receive Nobel Prizes in two distinct scientific fields.\n\n",
+        "== Discoveries ==\n",
+        "Her careful chemical separations of pitchblende ore revealed both polonium and radium while establishing precise radiation measurement standards used in medicine and physics.\n\n",
+        "== See also ==\n",
+        "IGNORED_SEE_ALSO link list.\n",
+        "</text>\n",
+        "    </revision>\n",
+        "  </page>\n",
+        "</mediawiki>\n"
+    );
+    fs::write(&xml_path, xml_doc.as_bytes()).unwrap();
+
+    let pack_path = tmp_dir.join("pack.bin");
+    let ing_cfg = IngestConfig {
+        out_path: pack_path.clone(),
+        wikidata_path: Some(fixtures_dir().join("wikidata_mini.jsonl.zst")),
+        wiki_leads_path: Some(xml_path),
+        wordnet_dir: Some(fixtures_dir().join("wordnet_mini")),
+        kaikki_path: Some(fixtures_dir().join("kaikki_mini.jsonl.zst")),
+        conceptnet_path: Some(fixtures_dir().join("conceptnet_mini.csv.gz")),
+        min_sitelinks: 3,
+        max_wiki_bytes: 4800,
+        include_wiki_sections: true,
+        ..IngestConfig::default()
+    };
+    run_ingest(&ing_cfg).unwrap();
+    let pack = KnowledgePack::open(&pack_path).unwrap();
+
+    // 1. Batch generation
+    let lcfg = LessonConfig {
+        seed: 4242,
+        shard_id: 0,
+        split: PackSplit::All,
+        compress: Compression::Zstd,
+        out_dir: tmp_dir.join("lessons_out"),
+        target_tokens: 6000,
+        shard_tokens: 50000,
+        core_first: true,
+        pack_path: Some(pack_path.clone()),
+    };
+    let batch = generate_lesson_batch_with_pack_and_index(&lcfg, 6, &pack, None).unwrap();
+    assert!(!batch.is_empty(), "expected cross-topic lessons");
+    let mut scratch = VerifyScratch::new();
+    for lesson in &batch {
+        assert!(lesson.approx_tokens > 0);
+        assert!(lesson.bridges.len() >= 2, "lesson bridges too narrow: {:?}", lesson.bridges);
+        assert!(!lesson.checks.is_empty());
+        for chk in &lesson.checks {
+            let srefs: Vec<&str> = chk.steps.iter().map(String::as_str).collect();
+            let vr = verify_with_steps(
+                chk.response.as_bytes(),
+                (!srefs.is_empty()).then_some(srefs.as_slice()),
+                &chk.verifier_spec,
+                &mut scratch,
+            );
+            assert!(vr.outcome_ok && vr.format_ok, "lesson check failed verify: {vr:?}");
+        }
+    }
+
+    // 2. Streaming + audit_dataset_with_mode(..., Pretrain, None)
+    let man = generate_lesson_stream_with_pack_and_index(&lcfg, &pack, None).unwrap();
+    assert!(man.total_lessons > 0 && man.total_checks > 0);
+    assert_eq!(man.shards.len(), man.verify_shards.len());
+    let audit = audit_dataset_with_mode(
+        &AuditConfig {
+            input_path: lcfg.out_dir.join(&man.shards[0]),
+            max_records: None,
+        },
+        Some(GenMode::Pretrain),
+        None,
+    )
+    .unwrap();
+    assert!(audit.total_records > 0);
+    assert_eq!(audit.failed_records, 0, "lesson audit failed: {audit:?}");
+    assert_eq!(audit.forbidden_tag_count, 0);
+    assert_eq!(audit.non_en_count, 0);
+    assert_eq!(audit.duplicate_prompt_count, 0);
+
+    // 3. Train vs Eval anchor QID isolation on a >= 200-entity pack
+    {
+        use lexq_core::pack::schema::{EntityRec, FLAG_WIKIDATA};
+        use lexq_ingest::props::CURATED_PROPERTIES;
+        use lexq_ingest::writer::{PackWriteData, StringArenaBuilder, write_pack_atomic};
+
+        let split_pack_path = tmp_dir.join("split_220.bin");
+        let mut arena = StringArenaBuilder::new();
+        let prop_meta: Vec<lexq_core::pack::schema::PropertyMetaRec> = CURATED_PROPERTIES
+            .iter()
+            .map(|p| lexq_core::pack::schema::PropertyMetaRec {
+                pid: p.pid,
+                domain_mask: p.domain_mask,
+                label: arena.intern(p.label).unwrap(),
+                trigger_keywords: arena.intern(p.trigger_keywords).unwrap(),
+                range_kind: p.range_kind,
+                is_functional: p.is_functional,
+                is_temporal: p.is_temporal,
+                _pad: [0; 5],
+            })
+            .collect();
+        let mut entities = Vec::with_capacity(220);
+        for q in 1u64..=220 {
+            let lbl = arena.intern(&format!("Entity {q}")).unwrap();
+            entities.push(EntityRec {
+                qid_num: q,
+                label: lbl,
+                alias_start: 0,
+                alias_len: 0,
+                claim_start: 0,
+                claim_len: 0,
+                type_mask: 1,
+                pop_score: (250 - q) as u32,
+            });
+        }
+        let data = PackWriteData {
+            flags: FLAG_WIKIDATA,
+            entities: &entities,
+            aliases: &[],
+            claims: &[],
+            prop_meta: &prop_meta,
+            wiki_docs: &[],
+            wiki_sents: &[],
+            wn_synsets: &[],
+            wn_lemmas: &[],
+            wn_hypers: &[],
+            kaikki_entries: &[],
+            kaikki_senses: &[],
+            cn_edges: &[],
+            arena: arena.bytes(),
+        };
+        write_pack_atomic(&split_pack_path, &data).unwrap();
+        let split_pack = KnowledgePack::open(&split_pack_path).unwrap();
+        let tr_idx = PackGenIndex::build_with_split(&split_pack, PackSplit::Train);
+        let ev_idx = PackGenIndex::build_with_split(&split_pack, PackSplit::Eval);
+        let tr_set: HashSet<u64> = tr_idx
+            .entities_by_sitelinks
+            .iter()
+            .map(|&i| split_pack.entities()[i as usize].qid_num)
+            .collect();
+        let ev_set: HashSet<u64> = ev_idx
+            .entities_by_sitelinks
+            .iter()
+            .map(|&i| split_pack.entities()[i as usize].qid_num)
+            .collect();
+        assert!(!tr_set.is_empty() && !ev_set.is_empty());
+        assert!(
+            tr_set.is_disjoint(&ev_set),
+            "train/eval QID overlap: {:?}",
+            tr_set.intersection(&ev_set).collect::<Vec<_>>()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

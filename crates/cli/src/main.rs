@@ -15,9 +15,10 @@ use lexq_core::{
     PackError, PackSplit, SplitMix64, approx_tokens, prompt_fingerprint,
 };
 use lexq_gen::{
-    AuditConfig, FilterConfig, GenerateConfig, PackGenIndex, audit_dataset_with_mode,
+    AuditConfig, FilterConfig, GenerateConfig, LessonConfig, PackGenIndex, audit_dataset_with_mode,
     collect_prompt_fingerprints, filter_dataset, format_sample, generate_batch_with_pack,
-    generate_batch_with_pack_and_index, generate_stream_with_pack,
+    generate_batch_with_pack_and_index, generate_lesson_batch_with_pack_and_index,
+    generate_lesson_stream_with_pack_and_index, generate_stream_with_pack,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "gen" | "generate" => cmd_gen(&args[1..]),
+        "lesson-gen" => cmd_lesson_gen(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "prm" => cmd_prm(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
@@ -59,6 +61,7 @@ fn print_usage() {
          Subcommands:\n  \
            gen|generate  Generate verified samples (stdout --count or streaming --out-dir)\n  \
                          Supports --curriculum easy|pretrain|balanced|hard, --tiers 1,2, --families f1,f2\n  \
+           lesson-gen Compile cross-topic 512-1024-token curriculum lessons (batch or streaming)\n  \
            verify    Verify response against VerifierSpec JSON (or --jsonl batch)\n  \
            prm       Score multi-step reasoning checkpoints ('step1 || step2 || ...')\n  \
            bench     Benchmark lexq-verify (>=5M tok/s) and streaming throughput\n  \
@@ -595,11 +598,12 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 fn cmd_ingest(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli ingest [--out PATH] [--wikidata PATH] [--wiki-leads PATH] [--wordnet DIR] [--kaikki PATH] [--conceptnet PATH] [--min-sitelinks N] [--max-entities N]",
+        "Usage: lexq-cli ingest [--out PATH] [--wikidata PATH] [--wiki-leads PATH] [--wiki-sections] [--max-wiki-bytes N] [--wordnet DIR] [--kaikki PATH] [--conceptnet PATH] [--min-sitelinks N] [--max-entities N]",
     ) {
         return rc;
     }
     let mut cfg = IngestConfig::default();
+    let mut explicit_max_wiki_bytes = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -616,6 +620,19 @@ fn cmd_ingest(args: &[String]) -> ExitCode {
             }
             "--wiki-leads" => {
                 cfg.wiki_leads_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--wiki-sections" => {
+                cfg.include_wiki_sections = true;
+                i += 1;
+            }
+            "--max-wiki-bytes" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --max-wiki-bytes");
+                    return ExitCode::from(2);
+                };
+                cfg.max_wiki_bytes = v;
+                explicit_max_wiki_bytes = true;
                 i += 2;
             }
             "--wordnet" => {
@@ -651,12 +668,144 @@ fn cmd_ingest(args: &[String]) -> ExitCode {
         }
     }
 
+    if cfg.include_wiki_sections && !explicit_max_wiki_bytes {
+        cfg.max_wiki_bytes = 4800;
+    }
+
     match run_ingest(&cfg) {
         Ok(stats) => {
             println!("{}", stats.to_json_string());
             ExitCode::from(0)
         }
         Err(e) => pack_err_exit(e),
+    }
+}
+
+fn cmd_lesson_gen(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli lesson-gen --pack PATH [--count N | --out-dir DIR] [--target-tokens N] [--shard-tokens N] [--split all|train|eval] [--compress zstd|none] [--seed N] [--shard N] [--no-core-first]",
+    ) {
+        return rc;
+    }
+    let mut cfg = LessonConfig::default();
+    let mut count: Option<usize> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pack" => {
+                cfg.pack_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--count" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --count");
+                    return ExitCode::from(2);
+                };
+                count = Some(v);
+                i += 2;
+            }
+            "--out-dir" => {
+                out_dir = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--target-tokens" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --target-tokens");
+                    return ExitCode::from(2);
+                };
+                cfg.target_tokens = v;
+                i += 2;
+            }
+            "--shard-tokens" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --shard-tokens");
+                    return ExitCode::from(2);
+                };
+                cfg.shard_tokens = v;
+                i += 2;
+            }
+            "--split" => {
+                let Some(sp) = args.get(i + 1).and_then(|s| PackSplit::parse(s)) else {
+                    eprintln!("invalid --split (expected all|train|eval)");
+                    return ExitCode::from(2);
+                };
+                cfg.split = sp;
+                i += 2;
+            }
+            "--compress" => {
+                let Some(c) = args.get(i + 1).and_then(|s| Compression::parse(s)) else {
+                    eprintln!("invalid --compress (expected zstd|none)");
+                    return ExitCode::from(2);
+                };
+                cfg.compress = c;
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                cfg.seed = v;
+                i += 2;
+            }
+            "--shard" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("invalid --shard");
+                    return ExitCode::from(2);
+                };
+                cfg.shard_id = v;
+                i += 2;
+            }
+            "--no-core-first" => {
+                cfg.core_first = false;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown flag for lesson-gen: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(ref ppath) = cfg.pack_path else {
+        eprintln!("lesson-gen requires --pack <lexq_pack.bin>");
+        return ExitCode::from(2);
+    };
+    let pack = match KnowledgePack::open(ppath) {
+        Ok(p) => p,
+        Err(e) => return pack_err_exit(e),
+    };
+    let index = PackGenIndex::build_with_split(&pack, cfg.split);
+
+    if let Some(n) = count {
+        match generate_lesson_batch_with_pack_and_index(&cfg, n, &pack, Some(&index)) {
+            Ok(lessons) => {
+                let stdout = std::io::stdout();
+                let mut bw = BufWriter::new(stdout.lock());
+                for l in lessons {
+                    let line = l.to_jsonl_line();
+                    if writeln!(bw, "{line}").is_err() {
+                        return ExitCode::from(3);
+                    }
+                }
+                let _ = bw.flush();
+                ExitCode::from(0)
+            }
+            Err(e) => pack_err_exit(e),
+        }
+    } else {
+        if let Some(od) = out_dir {
+            cfg.out_dir = od;
+        }
+        match generate_lesson_stream_with_pack_and_index(&cfg, &pack, Some(&index)) {
+            Ok(manifest) => {
+                println!("{}", manifest.to_json_string());
+                ExitCode::from(0)
+            }
+            Err(e) => pack_err_exit(e),
+        }
     }
 }
 

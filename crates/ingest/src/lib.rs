@@ -21,7 +21,7 @@ use lexq_core::pack::schema::{
 use crate::conceptnet::ingest_conceptnet_stream;
 use crate::kaikki::ingest_kaikki_stream_with_telemetry;
 use crate::props::CURATED_PROPERTIES;
-use crate::wiki::ingest_wiki_leads_stream;
+use crate::wiki::ingest_wiki_stream_with_options;
 use crate::wikidata::{
     WikidataTelemetry, finalize_wikidata_tables, ingest_wikidata_stream_with_telemetry,
 };
@@ -38,6 +38,8 @@ pub struct IngestConfig {
     pub conceptnet_path: Option<PathBuf>,
     pub min_sitelinks: u32,
     pub max_entities: usize,
+    pub max_wiki_bytes: usize,
+    pub include_wiki_sections: bool,
 }
 
 impl Default for IngestConfig {
@@ -51,6 +53,8 @@ impl Default for IngestConfig {
             conceptnet_path: None,
             min_sitelinks: 3,
             max_entities: 100_000,
+            max_wiki_bytes: 1800,
+            include_wiki_sections: false,
         }
     }
 }
@@ -128,7 +132,14 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
 
     let (wiki_docs, wiki_sents) = if let Some(ref wl_path) = cfg.wiki_leads_path {
         flags |= FLAG_WIKIPEDIA_LEADS;
-        ingest_wiki_leads_stream(wl_path, &staged_entities, &qid_to_idx, &mut arena)?
+        ingest_wiki_stream_with_options(
+            wl_path,
+            &staged_entities,
+            &qid_to_idx,
+            &mut arena,
+            cfg.max_wiki_bytes,
+            cfg.include_wiki_sections,
+        )?
     } else {
         (Vec::new(), Vec::new())
     };

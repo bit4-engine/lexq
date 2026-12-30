@@ -216,6 +216,59 @@ def test_mastery_exam_distill_gating_and_rlvr_loop() -> None:
     assert len(hard) == 4
 
 
+def test_cross_topic_lessons_and_audit() -> None:
+    import subprocess
+
+    cli = Path("target/release/lexq-cli")
+    if not cli.exists():
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="lexq_py_lessons_"))
+    try:
+        pack_path = tmp / "pack.bin"
+        subprocess.run(
+            [
+                str(cli),
+                "ingest",
+                "--out",
+                str(pack_path),
+                "--wikidata",
+                "tests/fixtures/wikidata_mini.jsonl.zst",
+                "--wiki-leads",
+                "tests/fixtures/wiki_leads_mini.jsonl.zst",
+                "--wiki-sections",
+                "--wordnet",
+                "tests/fixtures/wordnet_mini",
+                "--kaikki",
+                "tests/fixtures/kaikki_mini.jsonl.zst",
+                "--conceptnet",
+                "tests/fixtures/conceptnet_mini.csv.gz",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        lessons = lexq.generate_lessons(str(pack_path), count=4, seed=99)
+        assert len(lessons) > 0
+        assert all(len(l["bridges"]) >= 2 and l["check_count"] >= 1 for l in lessons)
+
+        out_dir = tmp / "lessons"
+        man = lexq.generate_lesson_stream(
+            out_dir=str(out_dir),
+            pack_path=str(pack_path),
+            target_tokens=6000,
+            shard_tokens=50000,
+            seed=99,
+            compress="zstd",
+        )
+        assert man["total_lessons"] > 0 and man["total_checks"] > 0
+        rep = lexq.audit_dataset(str(out_dir / man["shards"][0]), mode="pretrain")
+        assert rep["failed_records"] == 0
+        assert rep["forbidden_tag_count"] == 0
+        assert rep["non_en_count"] == 0
+        assert rep["duplicate_prompt_count"] == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     os.environ.setdefault(
         "LEXQ_LIB_PATH",
@@ -226,6 +279,7 @@ if __name__ == "__main__":
         test_curriculum_tiers_families_and_split_isolation,
         test_pretrain_stream_and_audit_dataset,
         test_mastery_exam_distill_gating_and_rlvr_loop,
+        test_cross_topic_lessons_and_audit,
     ):
         fn()
         print(f"PASS {fn.__name__}")
