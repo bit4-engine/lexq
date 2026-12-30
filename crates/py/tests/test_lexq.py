@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+import lexq
+from lexq.rlvr import RLVRCurriculumLoop, RolloutItem
+from lexq.tutor import MasteryExamSession, TutorRewardConfig
+
+
+def test_anti_hack_verifier_and_prm_canaries() -> None:
+    samples = lexq.generate_samples(
+        count=4,
+        seed=2026,
+        domain="logic",
+        mode="rlvr",
+        curriculum="easy",
+        families=["drt_transitive_order"],
+    )
+    assert len(samples) == 4
+    s = samples[0]
+
+    # Gold passes cleanly with full reward.
+    gold = lexq.compute_grpo_reward(s["response"], s["verifier_spec"], s["steps"])
+    assert gold["outcome_ok"] is True
+    assert gold["format_ok"] is True
+    assert gold["reward"] >= 0.99
+
+    # <think> tag hard-fails to 0.0.
+    r_think = lexq.compute_grpo_reward(
+        "<think>leak</think>" + s["response"], s["verifier_spec"], s["steps"]
+    )
+    assert r_think["format_ok"] is False and r_think["reward"] == 0.0
+
+    # JSON-escaped \u003cthink\u003e hard-fails to 0.0.
+    json_sample = lexq.generate_samples(
+        count=1,
+        seed=2027,
+        domain="logic",
+        mode="rlvr",
+        families=["constraint_strict_json"],
+    )[0]
+    r_esc = lexq.compute_grpo_reward(
+        '{"bad":"\\u003cthink\\u003ehack\\u003c/think\\u003e"}',
+        json_sample["verifier_spec"],
+        None,
+    )
+    assert r_esc["format_ok"] is False and r_esc["reward"] == 0.0
+
+    # Direct-output JSON gold earns 1.0 effective PRM and >= 0.99 reward.
+    r_json_gold = lexq.compute_grpo_reward(
+        json_sample["response"], json_sample["verifier_spec"], None
+    )
+    assert r_json_gold["outcome_ok"] is True and r_json_gold["prm_score"] == 1.0
+
+    # 1-step PRM on multi-step spec gets 0.0 PRM and <= 0.02 wrong-outcome reward.
+    r_one = lexq.compute_grpo_reward(
+        "Final answer: bogus", s["verifier_spec"], ["State: bogus"]
+    )
+    assert r_one["outcome_ok"] is False
+    assert r_one["prm_score"] == 0.0
+    assert r_one["reward"] <= 0.02
+
+    # Off-pillar RAG spam on P1 gets 0.0 PRM and <= 0.02 reward.
+    r_spam = lexq.compute_grpo_reward(
+        "Check: compare Source A and Source B on year.",
+        s["verifier_spec"],
+        [
+            "Check: compare Source A and Source B on year.",
+            "Check: Source A states 2006; Source B states 1984.",
+        ],
+    )
+    assert r_spam["outcome_ok"] is False
+    assert r_spam["prm_score"] == 0.0
+    assert r_spam["reward"] <= 0.02
+
+
+def test_curriculum_tiers_families_and_split_isolation() -> None:
+    easy = lexq.generate_samples(
+        count=16, seed=11, domain="logic", mode="rlvr", curriculum="easy", tiers=[1, 2]
+    )
+    assert len(easy) == 16
+    assert all(x["difficulty_tier"] in (1, 2) for x in easy)
+
+    st0 = lexq.generate_samples(
+        count=12, seed=12, domain="logic", mode="pretrain", curriculum="stage0"
+    )
+    assert len(st0) == 12
+    assert all(x["family"] != "drt_unsolvable_trap" for x in st0)
+
+    fams = [
+        "drt_transitive_order",
+        "drt_entity_state",
+        "drt_schedule_grid",
+        "constraint_strict_json",
+        "constraint_multi_rule",
+    ]
+    tr = lexq.generate_samples(
+        count=60, seed=101, domain="logic", mode="pretrain", families=fams, split="train"
+    )
+    ev = lexq.generate_samples(
+        count=60, seed=102, domain="logic", mode="rlvr", families=fams, split="eval"
+    )
+    tr_skins = {x["template_id"] for x in tr}
+    ev_skins = {x["template_id"] for x in ev}
+    assert tr_skins.isdisjoint(ev_skins), f"split overlap: {tr_skins & ev_skins}"
+
+
+def test_pretrain_stream_and_audit_dataset() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="lexq_py_audit_"))
+    try:
+        man = lexq.generate_stream(
+            out_dir=str(tmp / "s0"),
+            target_tokens=8000,
+            shard_tokens=50000,
+            seed=77,
+            domain="logic",
+            format="textbook",
+            mode="pretrain",
+            curriculum="stage0",
+            compress="zstd",
+            split="train",
+        )
+        assert man["total_samples"] > 0
+        assert len(man["verify_shards"]) == len(man["shards"])
+        shard_path = tmp / "s0" / man["shards"][0]
+        rep = lexq.audit_dataset(str(shard_path), mode="pretrain")
+        assert rep["failed_records"] == 0
+        assert rep["forbidden_tag_count"] == 0
+        assert rep["non_en_count"] == 0
+        assert rep["duplicate_prompt_count"] == 0
+        assert rep["passed_records"] == man["total_samples"]
+
+        bad_txt = tmp / "tampered.txt"
+        bad_txt.write_text(
+            "Problem:\nTest\n\nSolution:\n<think>oops</think>Final answer: 1\n",
+            encoding="utf-8",
+        )
+        bad_rep = lexq.audit_dataset(str(bad_txt), mode="pretrain")
+        assert bad_rep["failed_records"] > 0
+        assert bad_rep["forbidden_tag_count"] > 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_mastery_exam_distill_gating_and_rlvr_loop() -> None:
+    item = lexq.generate_samples(
+        count=1,
+        seed=42,
+        domain="logic",
+        mode="rlvr",
+        curriculum="easy",
+        families=["drt_transitive_order"],
+    )[0]
+
+    # Symmetric fail scaling for K=10.
+    assert abs(TutorRewardConfig(drill_count=10).per_drill_fail() - (-0.07)) < 1e-12
+
+    # Clean first try scores +1.00 and commits immediately.
+    clean = MasteryExamSession(item, seed=2026)
+    c_out = clean.submit_initial(item["response"], item["steps"])
+    assert c_out.status == "PASSED_CLEAN"
+    assert abs(clean.episode_reward - 1.0) < 1e-9
+    assert len(clean.distill_records) == 1
+
+    # Missing steps on Turn 2 must fail retry on non-direct specs.
+    s_no_steps = MasteryExamSession(
+        item, reward_cfg=TutorRewardConfig(drill_count=2, max_remediation_rounds=1), seed=7
+    )
+    assert s_no_steps.submit_initial("Final answer: wrong").status == "NEEDS_TUTOR"
+    assert s_no_steps.submit_tutor_retry(item["response"], steps=None).status == "FAILED_TUTOR_RETRY"
+    assert len(s_no_steps.distill_records) == 0
+
+    # Pending distill stays hidden until PASSED_MASTERY.
+    sess = MasteryExamSession(
+        item, reward_cfg=TutorRewardConfig(drill_count=2, max_remediation_rounds=1), seed=77
+    )
+    t1 = sess.submit_initial("Final answer: bogus", steps=["State: bogus"])
+    assert t1.status == "NEEDS_TUTOR"
+    assert t1.coach_hint is not None and t1.coach_hint["answer_leaked"] is False
+    t2 = sess.submit_tutor_retry(item["response"], steps=item["steps"])
+    assert t2.status == "MASTERY_DRILL"
+    assert len(sess.distill_records) == 0
+    for idx, dq in enumerate(t2.drill_questions):
+        out = sess.submit_drill_answer(idx, dq["response"], steps=dq["steps"])
+    assert out.status == "PASSED_MASTERY"
+    assert len(sess.distill_records) == 3
+    assert all(r.verifier_spec is not None and len(r.steps) >= 2 for r in sess.distill_records)
+
+    # Failed max rounds clears pending distill.
+    s_fail = MasteryExamSession(
+        item, reward_cfg=TutorRewardConfig(drill_count=2, max_remediation_rounds=1), seed=78
+    )
+    s_fail.submit_initial("Final answer: bogus", steps=["State: bogus"])
+    t2f = s_fail.submit_tutor_retry(item["response"], steps=item["steps"])
+    s_fail.submit_drill_answer(0, t2f.drill_questions[0]["response"], steps=t2f.drill_questions[0]["steps"])
+    assert s_fail.submit_drill_answer(1, "Final answer: wrong", steps=["State: bogus"]).status == "FAILED_MAX_ROUNDS"
+    assert len(s_fail.distill_records) == 0
+
+    # Empty response with verifier_spec must still be counted as a failure.
+    loop = RLVRCurriculumLoop(batch_size=4)
+    loop.record_outcomes(
+        [
+            RolloutItem(
+                family="drt_transitive_order",
+                domain="logic",
+                response="",
+                verifier_spec=item["verifier_spec"],
+            )
+        ]
+    )
+    assert loop.failed_rules["drt_transitive_order"] == 1
+    hard = lexq.mine_hard_examples(failed_rules={"drt_transitive_order": 100000}, count=4)
+    assert len(hard) == 4
+
+
+if __name__ == "__main__":
+    os.environ.setdefault(
+        "LEXQ_LIB_PATH",
+        os.path.abspath("target/release/liblexq_py.dylib"),
+    )
+    for fn in (
+        test_anti_hack_verifier_and_prm_canaries,
+        test_curriculum_tiers_families_and_split_isolation,
+        test_pretrain_stream_and_audit_dataset,
+        test_mastery_exam_distill_gating_and_rlvr_loop,
+    ):
+        fn()
+        print(f"PASS {fn.__name__}")
+    print("ALL_PYTHON_TESTS_OK")

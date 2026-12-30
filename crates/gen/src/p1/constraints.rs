@@ -11,7 +11,7 @@ use lexq_verify::{
 
 use crate::index::PackGenIndex;
 use crate::sample::SyntheticSample;
-use crate::skins::SKINS;
+use crate::skins::pick_skin_for_split;
 
 const LEXICAL_ITEMS: &[(&str, &str)] = &[
     ("Amber", "Amber lantern on shelf"),
@@ -330,11 +330,20 @@ pub fn gen_numbered_list_for_split(
 pub fn gen_strict_json(
     id: u64,
     tier: DifficultyTier,
-    _mode: GenMode,
+    mode: GenMode,
     rng: &mut SplitMix64,
 ) -> SyntheticSample {
-    let skin_idx = rng.gen_range_usize(SKINS.len());
-    let skin = &SKINS[skin_idx];
+    gen_strict_json_for_split(id, tier, mode, PackSplit::All, rng)
+}
+
+pub fn gen_strict_json_for_split(
+    id: u64,
+    tier: DifficultyTier,
+    _mode: GenMode,
+    split: PackSplit,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    let (skin, skin_id) = pick_skin_for_split(rng, split);
     let entity = skin.entities[rng.gen_range_usize(skin.entities.len())];
     let slot = skin.slots[rng.gen_range_usize(skin.slots.len())];
     let role = skin.roles[rng.gen_range_usize(skin.roles.len())];
@@ -530,7 +539,7 @@ pub fn gen_strict_json(
         family: FamilyId::ConstraintStrictJson,
         difficulty_tier: tier,
         style: TraceStyle::DenseStep,
-        template_id: skin_idx as u16,
+        template_id: skin_id,
         answer_style: AnswerStyle::StrictStructured,
         approx_tokens: 0,
         rule_tags: vec!["constraint_strict_json", "strict_json", "no_fences"],
@@ -549,6 +558,18 @@ pub fn gen_multi_rule(
     id: u64,
     tier: DifficultyTier,
     mode: GenMode,
+    pack: Option<&KnowledgePack>,
+    pack_index: Option<&PackGenIndex>,
+    rng: &mut SplitMix64,
+) -> SyntheticSample {
+    gen_multi_rule_for_split(id, tier, mode, PackSplit::All, pack, pack_index, rng)
+}
+
+pub fn gen_multi_rule_for_split(
+    id: u64,
+    tier: DifficultyTier,
+    mode: GenMode,
+    split: PackSplit,
     pack: Option<&KnowledgePack>,
     pack_index: Option<&PackGenIndex>,
     rng: &mut SplitMix64,
@@ -661,8 +682,7 @@ pub fn gen_multi_rule(
         }
     }
 
-    let skin_idx = rng.gen_range_usize(SKINS.len());
-    let skin = &SKINS[skin_idx];
+    let (skin, skin_id) = pick_skin_for_split(rng, split);
     let ent1 = skin.entities[rng.gen_range_usize(skin.entities.len())];
     let ent2 = skin.entities[(rng.gen_range_usize(skin.entities.len() - 1) + 1) % skin.entities.len()];
     let slot = skin.slots[rng.gen_range_usize(skin.slots.len())];
@@ -775,7 +795,7 @@ pub fn gen_multi_rule(
         family: FamilyId::ConstraintMultiRule,
         difficulty_tier: tier,
         style: TraceStyle::DenseStep,
-        template_id: skin_idx as u16,
+        template_id: skin_id,
         answer_style: AnswerStyle::StrictStructured,
         approx_tokens: 0,
         rule_tags: vec!["constraint_multi_rule", "format_obedience"],

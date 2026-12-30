@@ -40,7 +40,8 @@ from lexq.tutor import MasteryExamSession
 # 1. Generate a curriculum-filtered challenge from the mmap'd KnowledgePack
 item = lexq.generate_samples(
     count=1, domain="logic", curriculum="easy", tiers=[1, 2],
-    families=["drt_entity_state", "constraint_multi_rule"], mode="rlvr", pack_path="lexq_pack.bin",
+    families=["drt_entity_state", "constraint_multi_rule"], mode="rlvr",
+    split="train", pack_path="lexq_pack.bin",
 )[0]
 session = MasteryExamSession(item, pack_path="lexq_pack.bin", seed=2026)
 
@@ -52,8 +53,9 @@ t2 = session.submit_tutor_retry(fixed_rollout)   # +0.75 -> spawns K=6 tutor-fre
 for idx, q in enumerate(t2.drill_questions):
     session.submit_drill_answer(idx, model_solve(q["prompt"]))
 
-# 3. Context Distillation records clean Turn-2 & drill traces for offline SFT/RFT (never on-policy RL)
-clean_distill = session.distill_records`,
+# 3. Staged distill_records commit ONLY on PASSED_MASTERY (offline SFT/RFT, never on-policy RL)
+clean_distill = session.distill_records
+rep = lexq.audit_dataset("./data/pstage0/shard_00000.txt.zst", mode="pretrain")`,
   },
   rust: {
     label: 'Rust Workspace',
@@ -94,10 +96,15 @@ assert!(!hint.answer_leaked);`,
   --wordnet wordnet_dict --kaikki kaikki.jsonl.zst --conceptnet assertions.csv.gz \\
   --out lexq_pack.bin
 
-# 2. Stream deterministic, verified JSONL.zst shards with curriculum & family filters
-./target/release/lexq-cli gen --pack lexq_pack.bin --domain mixed --curriculum easy --tiers 1,2 --mode rlvr --target-tokens 50000000 --out-dir ./data
+# 2. Stream P-Stage 0 pretraining textbook shards + companion .verify.jsonl.zst and audit
+./target/release/lexq-cli gen --pack lexq_pack.bin --domain mixed --format textbook --mode pretrain --curriculum stage0 --split train --target-tokens 50000000 --out-dir ./data/pstage0
+./target/release/lexq-cli audit --input ./data/pstage0/shard_00000.txt.zst --mode pretrain
 
-# 3. Run zero-token-leak Diagnostic Tutor on a candidate trace
+# 3. Disjoint held-out eval + Bootstrap 95% CI scoring
+./target/release/lexq-cli eval-set --pack lexq_pack.bin --domain mixed --per-family 25 --split eval --exclude-fps ./data/pstage0/shard_00000.verify.jsonl.zst --out ./eval_ood.jsonl
+./target/release/lexq-cli eval-score --eval-set ./eval_ood.jsonl --preds ./preds.jsonl
+
+# 4. Run zero-token-leak Diagnostic Tutor on a candidate trace
 ./target/release/lexq-cli coach --response "5 kg" --steps "Start: convert.||Unit: 5 kg" \\
   --spec '{"kind":"ExactQty","expected_num":5000,"expected_den":1,"unit":"m",...}'`,
   },

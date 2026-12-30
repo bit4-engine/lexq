@@ -9,13 +9,13 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
-    OutputFormat, PackError, prompt_fingerprint,
+    OutputFormat, PackError, PackSplit, prompt_fingerprint,
 };
 use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
 use lexq_gen::{
-    DrillConfig, FilterConfig, GenerateConfig, MineConfig, PackGenIndex, filter_dataset,
-    generate_batch_with_pack_and_index, generate_drill_with_index,
-    generate_stream_with_pack_and_index,
+    AuditConfig, DrillConfig, FilterConfig, GenerateConfig, MineConfig, PackGenIndex,
+    audit_dataset_with_mode, filter_dataset, generate_batch_with_pack_and_index,
+    generate_drill_with_index, generate_stream_with_pack_and_index,
 };
 use lexq_verify::{
     JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
@@ -23,11 +23,20 @@ use lexq_verify::{
     write_json_str,
 };
 
-type PackCacheKey = (PathBuf, u64, u128);
+type PackCacheKey = (PathBuf, u64, u128, u8);
 type CachedPackEntry = (Arc<KnowledgePack>, Arc<PackGenIndex>);
 static PACK_CACHE: OnceLock<Mutex<HashMap<PackCacheKey, CachedPackEntry>>> = OnceLock::new();
 
-fn pack_cache_key(path: &PathBuf) -> Result<PackCacheKey, PackError> {
+#[inline]
+const fn split_discriminant(split: PackSplit) -> u8 {
+    match split {
+        PackSplit::All => 0,
+        PackSplit::Train => 1,
+        PackSplit::Eval => 2,
+    }
+}
+
+fn pack_cache_key(path: &PathBuf, split: PackSplit) -> Result<PackCacheKey, PackError> {
     let meta = std::fs::metadata(path)?;
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
     let modified_ns = meta
@@ -35,11 +44,14 @@ fn pack_cache_key(path: &PathBuf) -> Result<PackCacheKey, PackError> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    Ok((canon, meta.len(), modified_ns))
+    Ok((canon, meta.len(), modified_ns, split_discriminant(split)))
 }
 
-fn get_cached_pack_and_index(path: &PathBuf) -> Result<CachedPackEntry, PackError> {
-    let key = pack_cache_key(path)?;
+fn get_cached_pack_and_index_for_split(
+    path: &PathBuf,
+    split: PackSplit,
+) -> Result<CachedPackEntry, PackError> {
+    let key = pack_cache_key(path, split)?;
     let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.get(&key)
@@ -47,14 +59,18 @@ fn get_cached_pack_and_index(path: &PathBuf) -> Result<CachedPackEntry, PackErro
         return Ok((Arc::clone(&entry.0), Arc::clone(&entry.1)));
     }
     let loaded = Arc::new(KnowledgePack::open(path)?);
-    let idx = Arc::new(PackGenIndex::build(&loaded));
+    let idx = Arc::new(PackGenIndex::build_with_split(&loaded, split));
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 8 {
+        if guard.len() >= 12 {
             guard.clear();
         }
         guard.insert(key, (Arc::clone(&loaded), Arc::clone(&idx)));
     }
     Ok((loaded, idx))
+}
+
+fn get_cached_pack_and_index(path: &PathBuf) -> Result<CachedPackEntry, PackError> {
+    get_cached_pack_and_index_for_split(path, PackSplit::All)
 }
 
 fn get_cached_pack(path: &PathBuf) -> Result<Arc<KnowledgePack>, PackError> {
@@ -364,6 +380,7 @@ unsafe fn generate_jsonl_inner(
     curriculum: *const c_char,
     tiers_csv: *const c_char,
     families_csv: *const c_char,
+    split: *const c_char,
     pack_path: *const c_char,
 ) -> String {
     let dom_str = match unsafe { opt_c_str(domain) } {
@@ -391,6 +408,11 @@ unsafe fn generate_jsonl_inner(
         Ok(None) => "",
         Err(e) => return err_json(&e),
     };
+    let split_str = match unsafe { opt_c_str(split) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "all",
+        Err(e) => return err_json(&e),
+    };
     let ppath = match unsafe { opt_c_str(pack_path) } {
         Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
         Ok(_) => None,
@@ -406,6 +428,9 @@ unsafe fn generate_jsonl_inner(
     let Some(cur) = CurriculumProfile::parse(cur_str) else {
         return err_json("invalid curriculum");
     };
+    let Some(sp) = PackSplit::parse(split_str) else {
+        return err_json("invalid split");
+    };
     let tier_mask = match CurriculumProfile::parse_tier_mask_csv(tiers_raw) {
         Ok(tm) => tm,
         Err(e) => return err_json(e),
@@ -416,7 +441,7 @@ unsafe fn generate_jsonl_inner(
     };
 
     let cached = match &ppath {
-        Some(p) => match get_cached_pack_and_index(p) {
+        Some(p) => match get_cached_pack_and_index_for_split(p, sp) {
             Ok(entry) => Some(entry),
             Err(e) => return pack_err_json(e),
         },
@@ -432,6 +457,7 @@ unsafe fn generate_jsonl_inner(
         tier_mask,
         families,
         pack_path: ppath,
+        split: sp,
         ..GenerateConfig::default()
     };
 
@@ -474,6 +500,7 @@ pub unsafe extern "C" fn lexq_generate_jsonl(
             core::ptr::null(),
             core::ptr::null(),
             core::ptr::null(),
+            core::ptr::null(),
             pack_path,
         )
     })
@@ -504,6 +531,39 @@ pub unsafe extern "C" fn lexq_generate_jsonl_ex(
             curriculum,
             tiers_csv,
             families_csv,
+            core::ptr::null(),
+            pack_path,
+        )
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_jsonl_v2(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    domain: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    split: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| unsafe {
+        generate_jsonl_inner(
+            seed,
+            shard_id,
+            count,
+            domain,
+            mode,
+            curriculum,
+            tiers_csv,
+            families_csv,
+            split,
             pack_path,
         )
     })
@@ -522,6 +582,7 @@ unsafe fn generate_stream_inner(
     curriculum: *const c_char,
     tiers_csv: *const c_char,
     families_csv: *const c_char,
+    split: *const c_char,
     compress: *const c_char,
     pack_path: *const c_char,
 ) -> String {
@@ -561,6 +622,11 @@ unsafe fn generate_stream_inner(
         Ok(None) => "",
         Err(e) => return err_json(&e),
     };
+    let split_str = match unsafe { opt_c_str(split) } {
+        Ok(Some(s)) if !s.trim().is_empty() => s,
+        Ok(_) => "all",
+        Err(e) => return err_json(&e),
+    };
     let comp_str = match unsafe { opt_c_str(compress) } {
         Ok(Some(s)) if !s.trim().is_empty() => s,
         Ok(_) => "zstd",
@@ -584,6 +650,9 @@ unsafe fn generate_stream_inner(
     let Some(cur) = CurriculumProfile::parse(cur_str) else {
         return err_json("invalid curriculum");
     };
+    let Some(sp) = PackSplit::parse(split_str) else {
+        return err_json("invalid split");
+    };
     let tier_mask = match CurriculumProfile::parse_tier_mask_csv(tiers_raw) {
         Ok(tm) => tm,
         Err(e) => return err_json(e),
@@ -597,7 +666,7 @@ unsafe fn generate_stream_inner(
     };
 
     let cached = match &ppath {
-        Some(p) => match get_cached_pack_and_index(p) {
+        Some(p) => match get_cached_pack_and_index_for_split(p, sp) {
             Ok(entry) => Some(entry),
             Err(e) => return pack_err_json(e),
         },
@@ -618,6 +687,7 @@ unsafe fn generate_stream_inner(
         target_tokens,
         shard_tokens,
         pack_path: ppath,
+        split: sp,
         ..GenerateConfig::default()
     };
 
@@ -659,6 +729,7 @@ pub unsafe extern "C" fn lexq_generate_stream_json(
             curriculum,
             core::ptr::null(),
             core::ptr::null(),
+            core::ptr::null(),
             compress,
             pack_path,
         )
@@ -697,9 +768,95 @@ pub unsafe extern "C" fn lexq_generate_stream_json_ex(
             curriculum,
             tiers_csv,
             families_csv,
+            core::ptr::null(),
             compress,
             pack_path,
         )
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_stream_json_v2(
+    out_dir: *const c_char,
+    seed: u64,
+    start_shard_id: u32,
+    target_tokens: u64,
+    shard_tokens: u64,
+    domain: *const c_char,
+    format: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    split: *const c_char,
+    compress: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| unsafe {
+        generate_stream_inner(
+            out_dir,
+            seed,
+            start_shard_id,
+            target_tokens,
+            shard_tokens,
+            domain,
+            format,
+            mode,
+            curriculum,
+            tiers_csv,
+            families_csv,
+            split,
+            compress,
+            pack_path,
+        )
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_audit_dataset_json(
+    input_path: *const c_char,
+    mode: *const c_char,
+    verify_manifest: *const c_char,
+    max_records: usize,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(inp) = (match unsafe { opt_c_str(input_path) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("input_path pointer is NULL");
+        };
+        let parsed_mode = match unsafe { opt_c_str(mode) } {
+            Ok(Some(s)) if !s.trim().is_empty() => match GenMode::parse(s) {
+                Some(m) => Some(m),
+                None => return err_json("invalid mode"),
+            },
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+        let vman = match unsafe { opt_c_str(verify_manifest) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+        let cfg = AuditConfig {
+            input_path: PathBuf::from(inp),
+            max_records: if max_records == 0 {
+                None
+            } else {
+                Some(max_records)
+            },
+        };
+        match audit_dataset_with_mode(&cfg, parsed_mode, vman.as_deref()) {
+            Ok(report) => report.to_json_string(),
+            Err(e) => pack_err_json(e),
+        }
     })
 }
 

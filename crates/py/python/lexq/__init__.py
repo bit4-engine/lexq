@@ -100,6 +100,46 @@ _LIB.lexq_generate_stream_json_ex.argtypes = [
 ]
 _LIB.lexq_generate_stream_json_ex.restype = ctypes.c_void_p
 
+_LIB.lexq_generate_jsonl_v2.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_jsonl_v2.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_stream_json_v2.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+    ctypes.c_uint64,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_stream_json_v2.restype = ctypes.c_void_p
+
+_LIB.lexq_audit_dataset_json.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+]
+_LIB.lexq_audit_dataset_json.restype = ctypes.c_void_p
+
 _LIB.lexq_mine_hard_jsonl.argtypes = [
     ctypes.c_uint64,
     ctypes.c_uint32,
@@ -232,8 +272,9 @@ def generate_samples(
     curriculum: str = "balanced",
     tiers: list[int] | tuple[int, ...] | str | None = None,
     families: list[str] | tuple[str, ...] | str | None = None,
+    split: str = "all",
 ) -> list[dict[str, Any]]:
-    ptr = _LIB.lexq_generate_jsonl_ex(
+    ptr = _LIB.lexq_generate_jsonl_v2(
         seed,
         shard_id,
         count,
@@ -242,6 +283,7 @@ def generate_samples(
         curriculum.encode("utf-8"),
         _seq_to_csv_bytes(tiers),
         _seq_to_csv_bytes(families),
+        split.encode("utf-8"),
         _opt_bytes(pack_path),
     )
     return _parse_jsonl_or_error(_take_str(ptr))
@@ -261,8 +303,9 @@ def generate_stream(
     pack_path: str | None = None,
     tiers: list[int] | tuple[int, ...] | str | None = None,
     families: list[str] | tuple[str, ...] | str | None = None,
+    split: str = "all",
 ) -> dict[str, Any]:
-    ptr = _LIB.lexq_generate_stream_json_ex(
+    ptr = _LIB.lexq_generate_stream_json_v2(
         out_dir.encode("utf-8"),
         seed,
         start_shard_id,
@@ -274,8 +317,24 @@ def generate_stream(
         curriculum.encode("utf-8"),
         _seq_to_csv_bytes(tiers),
         _seq_to_csv_bytes(families),
+        split.encode("utf-8"),
         compress.encode("utf-8"),
         _opt_bytes(pack_path),
+    )
+    return json.loads(_take_str(ptr))
+
+
+def audit_dataset(
+    input_path: str,
+    mode: str | None = None,
+    verify_manifest: str | None = None,
+    max_records: int | None = None,
+) -> dict[str, Any]:
+    ptr = _LIB.lexq_audit_dataset_json(
+        input_path.encode("utf-8"),
+        _opt_bytes(mode),
+        _opt_bytes(verify_manifest),
+        int(max_records or 0),
     )
     return json.loads(_take_str(ptr))
 
@@ -385,6 +444,7 @@ def generate_drill(
 
 
 __all__ = [
+    "audit_dataset",
     "compute_grpo_reward",
     "diagnose_and_coach",
     "filter_dataset",

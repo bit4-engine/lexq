@@ -11,9 +11,9 @@
 
 Compact edge models (such as 1.58-bit, 0-KV DeltaNet **Bit4** architectures) fail under bloated multi-thousand-token `<think>` monologues and get corrupted by off-pillar PRM reward hacking. `lexq` replaces LLM-as-a-judge pipelines with:
 
-1. **Backwards `O(1)` Synthetic Data Factory (`lexq-gen`):** Compiles Wikidata, English Wikipedia Leads, WordNet 3.1, Kaikki, and ConceptNet into a single zero-copy `xxh3_64`-checksummed CSR binary pack (`lexq-ingest`), generating snapshot-verified reasoning traces across **4 Pillars × 18 Families** and **18 distinct domain skins** with multi-schema JSON, multi-format RAG/KV outputs, and curriculum/tier/family filtering.
-2. **Default-Deny Anti-Reward-Hacking Verifier & 3-Axis PRM (`lexq-verify`):** Validates responses across **11 `VerifierSpec` variants** in microseconds, rejects `<think>`, `\boxed{}`, negation traps (`not Paris`), whole-passage copies, non-Latin scripts, and dense non-EN prose — while cleanly supporting **Latin-1 + Latin Extended-A** proper nouns (`München`, `François`, `København`, `Łódź`, `Dvořák`, `Erdoğan`) and **SI symbols** (`µ μ Ω Ω ° ± ² ³`).
-3. **Diagnostic Tutor & Mastery Exam (`coach` / `lexq.tutor.MasteryExamSession`):** Diagnoses concrete constraint/schema/format failures (`<= 30` words, `answer_leaked == false`), checks transfer on `K=6` unseen tutor-free drills (`pass = min(0.05, 0.35/K)`, symmetric fail `-2 × pass`), and cleanly separates multi-turn RL telemetry (`+1.00 > +0.80 / <= +0.85`) from offline NLL distillation (`distill_records`, with Turn-1 fails/hints stripped).
+1. **Backwards `O(1)` Synthetic Data Factory (`lexq-gen`):** Compiles Wikidata, English Wikipedia Leads, WordNet 3.1, Kaikki, and ConceptNet into a single zero-copy `xxh3_64`-checksummed CSR binary pack (`lexq-ingest`), generating snapshot-verified reasoning traces across **4 Pillars × 18 Families** and **18 distinct domain skins**, with full Markovian `0-KV` entity-state checkpoints, multi-schema JSON, multi-format RAG/KV outputs, progressive **P-Stage 0–4** synthetic pretraining (`stage0`..`stage4`) with companion `.verify.jsonl[.zst]` manifests, and deterministic `--split train|eval` holdout isolation.
+2. **Default-Deny Anti-Reward-Hacking Verifier & 3-Axis PRM (`lexq-verify`):** Validates responses across **11 `VerifierSpec` variants** in microseconds, rejects `<think>`, JSON-escaped `\u003cthink\u003e`, `\boxed{}`, negation traps (`not Paris`), whole-passage copies, non-Latin scripts, and dense non-EN prose — capping wrong-outcome PRM credit at `<= 0.02` — while cleanly supporting **Latin-1 + Latin Extended-A** proper nouns (`München`, `François`, `København`, `Łódź`, `Dvořák`, `Erdoğan`) and **SI symbols** (`µ μ Ω Ω ° ± ² ³`).
+3. **Diagnostic Tutor & Mastery Exam (`coach` / `lexq.tutor.MasteryExamSession`):** Diagnoses concrete constraint/schema/format failures (`<= 30` words, `answer_leaked == false`), checks transfer on `K=6` unseen tutor-free drills (`pass = min(0.05, 0.35/K)`, symmetric fail `-2 × pass`), and gates offline NLL distillation (`distill_records`, Turn-1 fails/hints stripped) strictly on `PASSED_MASTERY` (or clean 1st-try `PASSED_CLEAN`).
 
 ---
 
@@ -25,8 +25,8 @@ Compact edge models (such as 1.58-bit, 0-KV DeltaNet **Bit4** architectures) fai
 | `lexq-ingest` | `crates/ingest` | `forbid` | Streaming compiler for Wikidata, Wikipedia leads, WordNet 3.1, Kaikki, and ConceptNet |
 | `lexq-verify` | `crates/verify` | `forbid` | Anti-reward-hacking `VerifierSpec` engine, default-deny 3-axis PRM, and `<= 30w` Zero-Token-Leak Coach |
 | `lexq-gen` | `crates/gen` | `forbid` | `PackGenIndex`, 18-family RLVR/Pretrain generators across 18 skins, Rayon streaming, curriculum/tier/family filters, deduped drill generator |
-| `lexq-wasm` | `crates/wasm` | `allow (FFI)` | `wasm-bindgen` browser runtime with embedded demo pack (`~197 KiB` gzipped) |
-| `lexq-py` | `crates/py` | `allow (FFI)` | C-ABI + `ctypes` Python wrapper (`pip install -e crates/py`) & stateful `MasteryExamSession` |
+| `lexq-wasm` | `crates/wasm` | `allow (FFI)` | `wasm-bindgen` browser runtime with embedded demo pack (`~210 KiB` gzipped) |
+| `lexq-py` | `crates/py` | `allow (FFI)` | C-ABI + `ctypes` Python wrapper (`pip install -e crates/py`), `audit_dataset`, `split="train|eval"` cache, & `MasteryExamSession` |
 | `lexq-cli` | `crates/cli` | `forbid` | Unified CLI: `ingest`, `gen`, `verify`, `prm`, `bench`, `eval-set`, `eval-score`, `filter`, `audit`, `coach`, `pack-info` |
 
 ---
@@ -74,12 +74,21 @@ pip install -e crates/py
 import lexq
 from lexq.tutor import MasteryExamSession
 
-# Curriculum-filtered RLVR generation (great starting band for 0.5B-1B models)
+# Curriculum-filtered RLVR generation with deterministic train/eval split isolation
 samples = lexq.generate_samples(
-    count=8, domain="logic", curriculum="easy", tiers=[1, 2], mode="rlvr"
+    count=8, domain="logic", curriculum="easy", tiers=[1, 2], mode="rlvr", split="train"
 )
 rw = lexq.compute_grpo_reward(samples[0]["response"], samples[0]["verifier_spec"], samples[0]["steps"])
 assert rw["outcome_ok"] and rw["reward"] >= 0.95
+
+# Pretraining stream (P-Stage 0..4) + companion verify manifest audit
+man = lexq.generate_stream(
+    out_dir="./data/pstage0", target_tokens=500_000, shard_tokens=500_000,
+    domain="mixed", format="textbook", mode="pretrain", curriculum="stage0",
+    split="train", pack_path="lexq_pack.bin",
+)
+audit = lexq.audit_dataset(f"./data/pstage0/{man['shards'][0]}", mode="pretrain")
+assert audit["failed_records"] == 0
 
 # Stateful Mastery Exam loop (K=6 -> +0.80, cap <= +0.85 < +1.00 clean 1st-try)
 session = MasteryExamSession(samples[0], seed=2026)
@@ -103,14 +112,17 @@ distill_batch = session.distill_records
   --wordnet wordnet_dict --kaikki kaikki.jsonl.zst --conceptnet assertions.csv.gz \
   --out lexq_pack.bin
 
-# Stream sharded zstd JSONL with curriculum & tier filters
+# Stream P-Stage 0 pretraining textbook shards + companion .verify.jsonl.zst and audit
 ./target/release/lexq-cli gen \
-  --pack lexq_pack.bin --domain mixed --curriculum easy --tiers 1,2 \
-  --mode rlvr --target-tokens 50000000 --out-dir ./data
+  --pack lexq_pack.bin --domain mixed --format textbook --mode pretrain \
+  --curriculum stage0 --split train --target-tokens 50000000 --out-dir ./data/pstage0
+./target/release/lexq-cli audit --input ./data/pstage0/shard_00000.txt.zst --mode pretrain
 
-# Generate & score a fixed held-out evaluation benchmark (for OOD ablations)
-./target/release/lexq-cli eval-set --domain logic --per-family 25 --out /tmp/eval_logic.jsonl
-./target/release/lexq-cli eval-score --eval-set /tmp/eval_logic.jsonl --preds /tmp/model_preds.jsonl
+# Generate & score a disjoint held-out evaluation benchmark (reports Bootstrap 95% CI)
+./target/release/lexq-cli eval-set \
+  --pack lexq_pack.bin --domain mixed --per-family 25 --split eval \
+  --exclude-fps ./data/pstage0/shard_00000.verify.jsonl.zst --out /tmp/eval_ood.jsonl
+./target/release/lexq-cli eval-score --eval-set /tmp/eval_ood.jsonl --preds /tmp/model_preds.jsonl
 ```
 
 ---

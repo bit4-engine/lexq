@@ -1562,7 +1562,13 @@ fn test_phase3_pure_pretrain_stages_split_and_audit() {
         seed: 30303,
         domain: Domain::Logic,
         mode: GenMode::Pretrain,
-        families: vec![FamilyId::DrtTransitiveOrder, FamilyId::DrtEntityState, FamilyId::DrtScheduleGrid],
+        families: vec![
+            FamilyId::DrtTransitiveOrder,
+            FamilyId::DrtEntityState,
+            FamilyId::DrtScheduleGrid,
+            FamilyId::ConstraintStrictJson,
+            FamilyId::ConstraintMultiRule,
+        ],
         split: PackSplit::Train,
         ..GenerateConfig::default()
     };
@@ -1570,12 +1576,18 @@ fn test_phase3_pure_pretrain_stages_split_and_audit() {
         seed: 30304,
         domain: Domain::Logic,
         mode: GenMode::Rlvr,
-        families: vec![FamilyId::DrtTransitiveOrder, FamilyId::DrtEntityState, FamilyId::DrtScheduleGrid],
+        families: vec![
+            FamilyId::DrtTransitiveOrder,
+            FamilyId::DrtEntityState,
+            FamilyId::DrtScheduleGrid,
+            FamilyId::ConstraintStrictJson,
+            FamilyId::ConstraintMultiRule,
+        ],
         split: PackSplit::Eval,
         ..GenerateConfig::default()
     };
-    let tr_batch = generate_batch_with_pack(&tr_cfg, 36, None).unwrap();
-    let ev_batch = generate_batch_with_pack(&ev_cfg, 36, None).unwrap();
+    let tr_batch = generate_batch_with_pack(&tr_cfg, 60, None).unwrap();
+    let ev_batch = generate_batch_with_pack(&ev_cfg, 60, None).unwrap();
     let tr_skins: HashSet<u16> = tr_batch.iter().map(|s| s.template_id).collect();
     let ev_skins: HashSet<u16> = ev_batch.iter().map(|s| s.template_id).collect();
     assert!(

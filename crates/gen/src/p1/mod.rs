@@ -85,9 +85,11 @@ pub fn generate_p1_sample_for_split(
         FamilyId::ConstraintNumberedList => {
             constraints::gen_numbered_list_for_split(id, tier, mode, split, rng)
         }
-        FamilyId::ConstraintStrictJson => constraints::gen_strict_json(id, tier, mode, rng),
+        FamilyId::ConstraintStrictJson => {
+            constraints::gen_strict_json_for_split(id, tier, mode, split, rng)
+        }
         FamilyId::ConstraintMultiRule => {
-            constraints::gen_multi_rule(id, tier, mode, pack, pack_index, rng)
+            constraints::gen_multi_rule_for_split(id, tier, mode, split, pack, pack_index, rng)
         }
         _ => unreachable!("non-P1 family passed to generate_p1_sample"),
     }

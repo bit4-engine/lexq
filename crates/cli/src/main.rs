@@ -12,7 +12,7 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
-    PackError, PackSplit, approx_tokens, prompt_fingerprint,
+    PackError, PackSplit, SplitMix64, approx_tokens, prompt_fingerprint,
 };
 use lexq_gen::{
     AuditConfig, FilterConfig, GenerateConfig, PackGenIndex, audit_dataset_with_mode,
@@ -1292,6 +1292,30 @@ impl EvalBucket {
     }
 }
 
+fn bootstrap_ci95(obs: &[f64], seed: u64, n_resamples: usize) -> (f64, f64) {
+    if obs.is_empty() {
+        return (0.0, 0.0);
+    }
+    if obs.len() == 1 || n_resamples == 0 {
+        return (obs[0], obs[0]);
+    }
+    let mut rng = SplitMix64::new(seed);
+    let len = obs.len();
+    let inv_len = 1.0 / (len as f64);
+    let mut means = Vec::with_capacity(n_resamples);
+    for _ in 0..n_resamples {
+        let mut sum = 0.0f64;
+        for _ in 0..len {
+            sum += obs[rng.gen_range_usize(len)];
+        }
+        means.push(sum * inv_len);
+    }
+    means.sort_by(f64::total_cmp);
+    let lo_idx = (n_resamples * 25) / 1000;
+    let hi_idx = ((n_resamples * 975) / 1000).min(n_resamples - 1);
+    (means[lo_idx], means[hi_idx])
+}
+
 fn cmd_eval_score(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
@@ -1404,6 +1428,8 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     let mut parametric_leak_count = 0usize;
     let mut forbidden_tag_count = 0usize;
     let mut copy_cheat_count = 0usize;
+    let mut pass_obs: Vec<f64> = Vec::with_capacity(eval_map.len());
+    let mut reward_obs: Vec<f64> = Vec::with_capacity(eval_map.len());
 
     for line in preds_raw.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(val) = parse_json_bytes(line.as_bytes()) else {
@@ -1456,6 +1482,8 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
         eff_prm_sum += eff_prm;
 
         let rw = compute_grpo_reward_for_spec(&vr, &meta.spec, &step_refs, step_scores, prm_score);
+        pass_obs.push(if vr.outcome_ok && vr.format_ok { 1.0 } else { 0.0 });
+        reward_obs.push(rw);
 
         overall.record(vr.outcome_ok, vr.format_ok, rw, prm_score);
         by_pillar
@@ -1527,6 +1555,8 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             continue;
         }
         overall.record(false, false, 0.0, 0.0);
+        pass_obs.push(0.0);
+        reward_obs.push(0.0);
         by_pillar
             .entry(meta.pillar.clone())
             .or_default()
@@ -1590,11 +1620,13 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     let parametric_leak_rate = (parametric_leak_count as f64) / denom;
     let forbidden_tag_rate = (forbidden_tag_count as f64) / denom;
     let copy_cheat_rate = (copy_cheat_count as f64) / denom;
+    let (pass_ci_lo, pass_ci_hi) = bootstrap_ci95(&pass_obs, 0x000B_0075_74A1, 1000);
+    let (rew_ci_lo, rew_ci_hi) = bootstrap_ci95(&reward_obs, 0x000B_0075_74A2, 1000);
 
     let mut out = String::with_capacity(2048);
     let _ = write!(
         out,
-        "{{\"total\":{total},\"scored\":{scored},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"mean_prm_cot\":{mean_prm_cot:.6},\"mean_effective_prm\":{mean_effective_prm:.6},\"abstention_tp\":{abstention_tp},\"abstention_fp\":{abstention_fp},\"abstention_fn\":{abstention_fn},\"abstention_f1\":{abstention_f1:.6},\"false_refusal_rate\":{false_refusal_rate:.6},\"parametric_leak_rate\":{parametric_leak_rate:.6},\"forbidden_tag_rate\":{forbidden_tag_rate:.6},\"copy_cheat_rate\":{copy_cheat_rate:.6},\"by_pillar\":{{",
+        "{{\"total\":{total},\"scored\":{scored},\"missing_predictions\":{missing},\"pass_rate\":{:.6},\"format_ok_rate\":{:.6},\"mean_grpo_reward\":{:.6},\"mean_prm_score\":{:.6},\"mean_prm_cot\":{mean_prm_cot:.6},\"mean_effective_prm\":{mean_effective_prm:.6},\"abstention_tp\":{abstention_tp},\"abstention_fp\":{abstention_fp},\"abstention_fn\":{abstention_fn},\"abstention_f1\":{abstention_f1:.6},\"false_refusal_rate\":{false_refusal_rate:.6},\"parametric_leak_rate\":{parametric_leak_rate:.6},\"forbidden_tag_rate\":{forbidden_tag_rate:.6},\"copy_cheat_rate\":{copy_cheat_rate:.6},\"ci_95\":{{\"n_resamples\":1000,\"pass_rate\":[{pass_ci_lo:.6},{pass_ci_hi:.6}],\"mean_grpo_reward\":[{rew_ci_lo:.6},{rew_ci_hi:.6}]}},\"by_pillar\":{{",
         (overall.passed as f64) / denom,
         (overall.format_ok as f64) / denom,
         overall.reward_sum / denom,
