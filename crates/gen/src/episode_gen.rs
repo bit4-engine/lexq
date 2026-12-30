@@ -36,7 +36,7 @@ use lexq_core::episode::{
 };
 #[cfg(feature = "native")]
 use lexq_core::episode_bin::write_lxep_file;
-use lexq_core::pack::schema::{KAIKKI_ACTION_TRANSITIVE, KAIKKI_COUNTABLE, VAL_KIND_STR};
+use lexq_core::pack::schema::{FLAG_LANG_TR, KAIKKI_ACTION_TRANSITIVE, KAIKKI_COUNTABLE};
 #[cfg(feature = "native")]
 use lexq_core::types::{Compression, PackError};
 use lexq_core::types::{Lang, PackSplit};
@@ -58,16 +58,18 @@ pub enum EpisodeFamily {
     MultiAgentObserver,
     PolysemyContrast,
     WikiSourceEpistemic,
+    CompositionalWorld,
 }
 
 impl EpisodeFamily {
-    pub const ALL: [EpisodeFamily; 6] = [
+    pub const ALL: [EpisodeFamily; 7] = [
         EpisodeFamily::CspInfoGain,
         EpisodeFamily::StateTransferCounterfactual,
         EpisodeFamily::BitemporalRevision,
         EpisodeFamily::MultiAgentObserver,
         EpisodeFamily::PolysemyContrast,
         EpisodeFamily::WikiSourceEpistemic,
+        EpisodeFamily::CompositionalWorld,
     ];
 
     #[inline]
@@ -79,6 +81,7 @@ impl EpisodeFamily {
             EpisodeFamily::MultiAgentObserver => "multi_agent_observer",
             EpisodeFamily::PolysemyContrast => "polysemy_contrast",
             EpisodeFamily::WikiSourceEpistemic => "wiki_source_epistemic",
+            EpisodeFamily::CompositionalWorld => "compositional_world",
         }
     }
 
@@ -91,6 +94,7 @@ impl EpisodeFamily {
             EpisodeFamily::MultiAgentObserver => "lexq.epistemic.observer",
             EpisodeFamily::PolysemyContrast => "lexq.ling.polysemy",
             EpisodeFamily::WikiSourceEpistemic => "lexq.wiki.epistemic",
+            EpisodeFamily::CompositionalWorld => "lexq.world.compositional",
         }
     }
 
@@ -105,6 +109,9 @@ impl EpisodeFamily {
             "polysemy_contrast" | "polysemy" => Some(EpisodeFamily::PolysemyContrast),
             "wiki_source_epistemic" | "wiki_epistemic" | "wiki" => {
                 Some(EpisodeFamily::WikiSourceEpistemic)
+            }
+            "compositional_world" | "compositional" | "comp_world" => {
+                Some(EpisodeFamily::CompositionalWorld)
             }
             _ => None,
         }
@@ -1858,23 +1865,42 @@ fn build_polysemy_group(
         if entries.is_empty() || senses.len() < 2 {
             return None;
         }
+        let pack_lang = if (p.header().flags & FLAG_LANG_TR) != 0 {
+            Lang::Tr
+        } else {
+            Lang::En
+        };
         let start = rng.gen_range_usize(entries.len());
-        for off in 0..entries.len().min(64) {
+        for off in 0..entries.len().min(96) {
             let e = &entries[(start + off) % entries.len()];
             let es = p.kaikki_entry_senses(e);
-            if es.len() >= 2 && (e.morph_flags & (KAIKKI_ACTION_TRANSITIVE | KAIKKI_COUNTABLE)) != 0
+            if es.len() >= 2
+                && (pack_lang == Lang::Tr
+                    || (e.morph_flags & (KAIKKI_ACTION_TRANSITIVE | KAIKKI_COUNTABLE)) != 0
+                    || es.len() >= 3)
             {
-                let w = p.str_at(e.word);
-                let g1 = p.str_at(es[0].gloss);
-                let g2 = p.str_at(es[1].gloss);
-                if !w.is_empty() && !g1.is_empty() && !g2.is_empty() && g1 != g2 {
+                let w = p.str_at(e.word).trim();
+                let g1 = p.str_at(es[0].gloss).trim();
+                let g2 = p.str_at(es[1].gloss).trim();
+                if !w.is_empty() && !g1.is_empty() && !g2.is_empty() && !g1.eq_ignore_ascii_case(g2)
+                {
+                    let (ctx_a, ctx_b) = match pack_lang {
+                        Lang::Tr => (
+                            format!("Bağlam A ({w}): {g1}."),
+                            format!("Bağlam B ({w}): {g2}."),
+                        ),
+                        Lang::En => (
+                            format!("Context A ({w}): {g1}."),
+                            format!("Context B ({w}): {g2}."),
+                        ),
+                    };
                     return Some((
                         w.to_owned(),
-                        Lang::En,
+                        pack_lang,
                         "kaikki_sense_0".to_owned(),
-                        format!("Context A ({w}): {g1}."),
+                        ctx_a,
                         "kaikki_sense_1".to_owned(),
-                        format!("Context B ({w}): {g2}."),
+                        ctx_b,
                     ));
                 }
             }
@@ -2035,16 +2061,16 @@ fn build_wiki_epistemic_group(
         }
         let ent = ents.get(doc.entity_idx as usize)?;
         let claims = p.entity_claims(ent);
-        let claim = claims.iter().find(|c| c.val_kind == VAL_KIND_STR)?;
-        let obj_val = p.str_at(lexq_core::PackedStr(claim.val_a as u64)).trim();
-        if obj_val.is_empty() || !sent_text.contains(obj_val) {
-            return None;
-        }
-        let mut_text = sent_text.replacen(obj_val, "UNKNOWN_REGION", 1);
+        let (claim, obj_val) = claims.iter().find_map(|c| {
+            let (val_s, _) = crate::p3::format_claim_value(p, c)?;
+            let trimmed = val_s.trim().to_owned();
+            (!trimmed.is_empty() && sent_text.contains(&trimmed)).then_some((c, trimmed))
+        })?;
+        let mut_text = sent_text.replacen(&obj_val, "UNKNOWN_REGION", 1);
         Some((
             title.to_owned(),
             format!("P{}", claim.prop_pid),
-            obj_val.to_owned(),
+            obj_val,
             sent_text.to_owned(),
             mut_text,
             format!("wiki:page:{}", doc.page_id),
@@ -2228,6 +2254,974 @@ fn build_wiki_epistemic_group(
 }
 
 // -----------------------------------------------------------------------------
+// Family 7: Compositional Multi-Phenomenon World Composer
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum CompStepKind {
+    Transfer {
+        agent: u32,
+        recipient: u32,
+        obj: u32,
+        pol: Polarity,
+        modality: Modality,
+        evid: Evidentiality,
+    },
+    Move {
+        agent: u32,
+        obj: u32,
+        to_loc: u32,
+        asymmetric: bool,
+        nested_belief: bool,
+    },
+    BitemporalCorrection {
+        obj: u32,
+        wrong_val: i64,
+        right_val: i64,
+    },
+    BitemporalRetraction {
+        agent: u32,
+    },
+    SourceClaim {
+        obj: u32,
+        conflicting: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_compositional_episode(
+    ep_id: u64,
+    group_id: u64,
+    n_agents: usize,
+    n_objects: usize,
+    n_locs: usize,
+    actor_idxs: &[usize],
+    obj_tuples: &[(usize, String, String)],
+    loc_idxs: &[usize],
+    init_owners: &[u32],
+    init_locs: &[u32],
+    plan: &[CompStepKind],
+    contrasts: Vec<ContrastLink>,
+) -> WorldEpisode {
+    let mut entities: Vec<EntityNode> = Vec::with_capacity(n_agents + n_objects + n_locs);
+    let mut agent_ids = Vec::with_capacity(n_agents);
+    for (i, &ai) in actor_idxs.iter().enumerate() {
+        let id = i as u32;
+        agent_ids.push(id);
+        entities.push(EntityNode {
+            id,
+            kind: "person".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: ACTORS_EN[ai].to_owned(),
+            aliases: vec![ACTORS_TR[ai].to_owned()],
+            external_ref: Some(format!("agent:{ai}")),
+        });
+    }
+    let obj_base = n_agents as u32;
+    let mut obj_ids = Vec::with_capacity(n_objects);
+    for (i, (oidx, oe, ot)) in obj_tuples.iter().enumerate() {
+        let id = obj_base + i as u32;
+        obj_ids.push(id);
+        entities.push(EntityNode {
+            id,
+            kind: "object".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: oe.clone(),
+            aliases: vec![ot.clone()],
+            external_ref: Some(format!("obj:{oidx}")),
+        });
+    }
+    let loc_base = obj_base + n_objects as u32;
+    let mut loc_ids = Vec::with_capacity(n_locs);
+    for (i, &li) in loc_idxs.iter().enumerate() {
+        let id = loc_base + i as u32;
+        loc_ids.push(id);
+        entities.push(EntityNode {
+            id,
+            kind: "location".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: LOCATIONS_BILINGUAL[li].0.to_owned(),
+            aliases: vec![LOCATIONS_BILINGUAL[li].1.to_owned()],
+            external_ref: Some(format!("loc:{li}")),
+        });
+    }
+
+    let mut facts: Vec<FactRec> = Vec::new();
+    let mut events: Vec<EventRec> = Vec::new();
+    let mut observations: Vec<ObservationRec> = Vec::new();
+    let mut beliefs: Vec<BeliefRec> = Vec::new();
+    let mut next_fact_id = 1u32;
+    let mut next_ev_id = 1u32;
+    let mut next_obs_id = 1u32;
+    let mut next_belief_id = 1u32;
+
+    let mut cur_owner_fact: Vec<u32> = Vec::with_capacity(n_objects);
+    let mut cur_owner_ent: Vec<u32> = init_owners.to_vec();
+    let mut cur_loc_fact: Vec<u32> = Vec::with_capacity(n_objects);
+    let mut cur_loc_ent: Vec<u32> = init_locs.to_vec();
+    let mut agent_belief_loc_fact: Vec<Vec<u32>> = vec![vec![0u32; n_objects]; n_agents];
+    let mut agent_belief_loc_id: Vec<Vec<u32>> = vec![vec![0u32; n_objects]; n_agents];
+
+    let mut sents_en: Vec<String> = Vec::new();
+    let mut sents_tr: Vec<String> = Vec::new();
+    let mut raw_spans_en: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+    let mut raw_spans_tr: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+
+    // Initial state at step 0
+    for oi in 0..n_objects {
+        let oid = obj_ids[oi];
+        let own = agent_ids[cur_owner_ent[oi] as usize];
+        let loc = loc_ids[cur_loc_ent[oi] as usize];
+        let fo_id = next_fact_id;
+        next_fact_id += 1;
+        facts.push(synthetic_fact(
+            fo_id,
+            "owner",
+            oid,
+            vec![("holder".to_owned(), SemanticValue::Entity(own))],
+            BitemporalSpan {
+                valid_from: Some(TimePoint::Step(0)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(0)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        ));
+        cur_owner_fact.push(fo_id);
+
+        let fl_id = next_fact_id;
+        next_fact_id += 1;
+        facts.push(synthetic_fact(
+            fl_id,
+            "at_location",
+            oid,
+            vec![("place".to_owned(), SemanticValue::Entity(loc))],
+            BitemporalSpan {
+                valid_from: Some(TimePoint::Step(0)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(0)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        ));
+        cur_loc_fact.push(fl_id);
+
+        for ai in 0..n_agents {
+            observations.push(ObservationRec {
+                id: next_obs_id,
+                step: 0,
+                observer_entity_id: agent_ids[ai],
+                target_event_id: None,
+                target_fact_id: Some(fl_id),
+                observed_at: TimePoint::Step(0),
+                mode: ObservationMode::Direct,
+            });
+            next_obs_id += 1;
+            let bid = next_belief_id;
+            next_belief_id += 1;
+            beliefs.push(BeliefRec {
+                id: bid,
+                holder_entity_id: agent_ids[ai],
+                about_holder_entity_id: None,
+                about_belief_id: None,
+                fact_id: fl_id,
+                epistemic: EpistemicStatus::AgentBelief,
+                source_reliability: SourceReliability::VerifiedReference,
+                bitemporal: BitemporalSpan {
+                    valid_from: Some(TimePoint::Step(0)),
+                    valid_until: None,
+                    recorded_from: Some(TimePoint::Step(0)),
+                    recorded_until: None,
+                    supersedes_fact_id: None,
+                    revision_kind: RevisionKind::Initial,
+                },
+            });
+            agent_belief_loc_fact[ai][oi] = fl_id;
+            agent_belief_loc_id[ai][oi] = bid;
+        }
+
+        let ae = &entities[own as usize].canonical;
+        let at = &entities[own as usize].aliases[0];
+        let oe = &entities[oid as usize].canonical;
+        let ot = &entities[oid as usize].aliases[0];
+        let le = &entities[loc as usize].canonical;
+        let lt = &entities[loc as usize].aliases[0];
+        sents_en.push(format!("{ae} initially held the {oe} in the {le}."));
+        sents_tr.push(format!("Başlangıçta {at} {ot}'ı {lt} içinde tutuyordu."));
+    }
+
+    let mut tags: Vec<String> = vec![
+        "comp_world".to_owned(),
+        format!("steps_{}", plan.len()),
+        format!("agents_{n_agents}"),
+    ];
+    let mut has_bitemporal = false;
+    let mut has_observer = false;
+    let mut has_coref = false;
+    let mut last_bitemp_step = 0i64;
+    let mut last_obs_agent: Option<(u32, usize)> = None;
+
+    for (s_idx, &act) in plan.iter().enumerate() {
+        let step_num = (s_idx + 1) as i64;
+        match act {
+            CompStepKind::Transfer {
+                agent,
+                recipient,
+                obj,
+                pol,
+                modality,
+                evid,
+            } => {
+                let oi = obj as usize;
+                let oid = obj_ids[oi];
+                let a_id = agent_ids[agent as usize];
+                let r_id = agent_ids[recipient as usize];
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                let commits = pol == Polarity::Positive && modality == Modality::Actual;
+                let mut added = Vec::new();
+                let mut closed = Vec::new();
+                let mut unchanged = Vec::new();
+                for &aid in agent_ids.iter().take(n_agents) {
+                    if !commits || (aid != a_id && aid != r_id) {
+                        unchanged.push(aid);
+                    }
+                }
+                if commits {
+                    let old_fid = cur_owner_fact[oi];
+                    if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                        old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                    }
+                    closed.push(old_fid);
+                    let new_fid = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(synthetic_fact(
+                        new_fid,
+                        "owner",
+                        oid,
+                        vec![("holder".to_owned(), SemanticValue::Entity(r_id))],
+                        BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(step_num)),
+                            valid_until: None,
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: Some(old_fid),
+                            revision_kind: RevisionKind::WorldUpdate,
+                        },
+                    ));
+                    cur_owner_fact[oi] = new_fid;
+                    cur_owner_ent[oi] = recipient;
+                    added.push(new_fid);
+                    tags.push("act_transfer".to_owned());
+                } else {
+                    let m_tag = match (pol, modality) {
+                        (Polarity::Negative, _) => "non_commit_negated",
+                        (_, Modality::Planned) => "non_commit_planned",
+                        (_, Modality::Hypothetical) => "non_commit_hypothetical",
+                        _ => "non_commit_possible",
+                    };
+                    tags.push(m_tag.to_owned());
+                }
+                if evid == Evidentiality::Reported {
+                    tags.push("evid_reported".to_owned());
+                }
+
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "transfer".to_owned(),
+                    roles: vec![
+                        ("agent".to_owned(), SemanticValue::Entity(a_id)),
+                        ("recipient".to_owned(), SemanticValue::Entity(r_id)),
+                        ("theme".to_owned(), SemanticValue::Entity(oid)),
+                    ],
+                    polarity: pol,
+                    modality,
+                    tense: Tense::Past,
+                    evidentiality: evid,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: commits,
+                    added_fact_ids: added,
+                    closed_fact_ids: closed,
+                    unchanged_entity_ids: unchanged,
+                });
+
+                let ae = &entities[a_id as usize].canonical;
+                let re = &entities[r_id as usize].canonical;
+                let at = &entities[a_id as usize].aliases[0];
+                let rt = &entities[r_id as usize].aliases[0];
+                let oe = &entities[oid as usize].canonical;
+                let ot = &entities[oid as usize].aliases[0];
+                let use_coref = s_idx % 2 == 1;
+                let (en_sent, tr_sent) = if use_coref {
+                    has_coref = true;
+                    tags.push("coref_pronoun".to_owned());
+                    let en = match (pol, modality) {
+                        (Polarity::Negative, _) => format!("At step {step_num}, {ae} did not pass it to {re}."),
+                        (_, Modality::Planned) => format!("At step {step_num}, {ae} planned to pass it to {re}."),
+                        (_, Modality::Hypothetical) => format!("At step {step_num}, {ae} might pass it to {re}."),
+                        (_, Modality::Possible) => format!("At step {step_num}, {ae} could possibly pass it to {re}."),
+                        _ => format!("At step {step_num}, {ae} handed it to {re}."),
+                    };
+                    let tr = match (pol, modality) {
+                        (Polarity::Negative, _) => format!("{step_num}. adımda {at} onu {rt}'e vermedi."),
+                        (_, Modality::Planned) => format!("{step_num}. adımda {at} onu {rt}'e vermeyi planladı."),
+                        (_, Modality::Hypothetical) => format!("{step_num}. adımda {at} onu {rt}'e verebilir."),
+                        (_, Modality::Possible) => format!("{step_num}. adımda {at} onu muhtemelen {rt}'e devredebilir."),
+                        _ => format!("{step_num}. adımda {at} onu {rt}'e verdi."),
+                    };
+                    raw_spans_en.push((" it.".to_owned(), SpanTarget::Entity(oid), MentionKind::Pronoun));
+                    raw_spans_tr.push(("onu".to_owned(), SpanTarget::Entity(oid), MentionKind::Pronoun));
+                    (en, tr)
+                } else {
+                    let en = match (pol, modality) {
+                        (Polarity::Negative, _) => format!("At step {step_num}, {ae} did not give the {oe} to {re}."),
+                        (_, Modality::Planned) => format!("At step {step_num}, {ae} planned to give the {oe} to {re}."),
+                        (_, Modality::Hypothetical) => format!("At step {step_num}, {ae} might give the {oe} to {re}."),
+                        (_, Modality::Possible) => format!("At step {step_num}, {ae} possibly gave the {oe} to {re}."),
+                        _ => format!("At step {step_num}, {ae} gave the {oe} to {re}."),
+                    };
+                    let tr = match (pol, modality) {
+                        (Polarity::Negative, _) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e vermedi."),
+                        (_, Modality::Planned) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e vermeyi planladı."),
+                        (_, Modality::Hypothetical) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e verebilir."),
+                        (_, Modality::Possible) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e vermiş olabilir."),
+                        _ => format!("{step_num}. adımda {at} {ot}'ı {rt}'e verdi."),
+                    };
+                    raw_spans_en.push((oe.clone(), SpanTarget::Role { event_id: ev_id, role: "theme".to_owned() }, MentionKind::Canonical));
+                    (en, tr)
+                };
+                raw_spans_en.push((en_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_tr.push((tr_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_en.push((ae.clone(), SpanTarget::Role { event_id: ev_id, role: "agent".to_owned() }, MentionKind::Canonical));
+                sents_en.push(en_sent);
+                sents_tr.push(tr_sent);
+            }
+            CompStepKind::Move {
+                agent,
+                obj,
+                to_loc,
+                asymmetric,
+                nested_belief,
+            } => {
+                let oi = obj as usize;
+                let oid = obj_ids[oi];
+                let a_id = agent_ids[agent as usize];
+                let from_loc_id = loc_ids[cur_loc_ent[oi] as usize];
+                let to_loc_id = loc_ids[to_loc as usize];
+                let old_fid = cur_loc_fact[oi];
+                if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                    old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                }
+                let new_fid = next_fact_id;
+                next_fact_id += 1;
+                facts.push(synthetic_fact(
+                    new_fid,
+                    "at_location",
+                    oid,
+                    vec![("place".to_owned(), SemanticValue::Entity(to_loc_id))],
+                    BitemporalSpan {
+                        valid_from: Some(TimePoint::Step(step_num)),
+                        valid_until: None,
+                        recorded_from: Some(TimePoint::Step(step_num)),
+                        recorded_until: None,
+                        supersedes_fact_id: Some(old_fid),
+                        revision_kind: RevisionKind::WorldUpdate,
+                    },
+                ));
+                cur_loc_fact[oi] = new_fid;
+                cur_loc_ent[oi] = to_loc;
+
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                let vis = if asymmetric {
+                    has_observer = true;
+                    tags.push("asymmetric_observer".to_owned());
+                    VisibilitySpec::Agents(vec![a_id])
+                } else {
+                    tags.push("global_move".to_owned());
+                    VisibilitySpec::Global
+                };
+                let unchanged: Vec<u32> = agent_ids.iter().copied().filter(|&id| id != a_id).collect();
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "move".to_owned(),
+                    roles: vec![
+                        ("agent".to_owned(), SemanticValue::Entity(a_id)),
+                        ("theme".to_owned(), SemanticValue::Entity(oid)),
+                        ("from".to_owned(), SemanticValue::Entity(from_loc_id)),
+                        ("to".to_owned(), SemanticValue::Entity(to_loc_id)),
+                    ],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: vis,
+                    commits_world_state: true,
+                    added_fact_ids: vec![new_fid],
+                    closed_fact_ids: vec![old_fid],
+                    unchanged_entity_ids: unchanged,
+                });
+
+                for ai in 0..n_agents {
+                    let observes = !asymmetric || ai as u32 == agent;
+                    if observes {
+                        observations.push(ObservationRec {
+                            id: next_obs_id,
+                            step: step_num,
+                            observer_entity_id: agent_ids[ai],
+                            target_event_id: Some(ev_id),
+                            target_fact_id: Some(new_fid),
+                            observed_at: TimePoint::Step(step_num),
+                            mode: ObservationMode::Direct,
+                        });
+                        next_obs_id += 1;
+                        let bid = next_belief_id;
+                        next_belief_id += 1;
+                        beliefs.push(BeliefRec {
+                            id: bid,
+                            holder_entity_id: agent_ids[ai],
+                            about_holder_entity_id: None,
+                            about_belief_id: None,
+                            fact_id: new_fid,
+                            epistemic: EpistemicStatus::AgentBelief,
+                            source_reliability: SourceReliability::VerifiedReference,
+                            bitemporal: BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: None,
+                                revision_kind: RevisionKind::WorldUpdate,
+                            },
+                        });
+                        agent_belief_loc_fact[ai][oi] = new_fid;
+                        agent_belief_loc_id[ai][oi] = bid;
+                    } else {
+                        last_obs_agent = Some((agent_ids[ai], oi));
+                        if nested_belief {
+                            tags.push("nested_belief".to_owned());
+                            let nbid = next_belief_id;
+                            next_belief_id += 1;
+                            beliefs.push(BeliefRec {
+                                id: nbid,
+                                holder_entity_id: a_id,
+                                about_holder_entity_id: Some(agent_ids[ai]),
+                                about_belief_id: Some(agent_belief_loc_id[ai][oi]),
+                                fact_id: agent_belief_loc_fact[ai][oi],
+                                epistemic: EpistemicStatus::AgentBelief,
+                                source_reliability: SourceReliability::VerifiedReference,
+                                bitemporal: BitemporalSpan {
+                                    valid_from: Some(TimePoint::Step(step_num)),
+                                    valid_until: None,
+                                    recorded_from: Some(TimePoint::Step(step_num)),
+                                    recorded_until: None,
+                                    supersedes_fact_id: None,
+                                    revision_kind: RevisionKind::Initial,
+                                },
+                            });
+                        }
+                    }
+                }
+
+                let ae = &entities[a_id as usize].canonical;
+                let at = &entities[a_id as usize].aliases[0];
+                let oe = &entities[oid as usize].canonical;
+                let ot = &entities[oid as usize].aliases[0];
+                let le = &entities[to_loc_id as usize].canonical;
+                let lt = &entities[to_loc_id as usize].aliases[0];
+                let (en_sent, tr_sent) = if asymmetric {
+                    (
+                        format!("At step {step_num}, only {ae} saw the {oe} moved to the {le}."),
+                        format!("{step_num}. adımda {ot}'ın {lt} içine taşındığını yalnızca {at} gördü."),
+                    )
+                } else {
+                    (
+                        format!("At step {step_num}, {ae} moved the {oe} to the {le}."),
+                        format!("{step_num}. adımda {at} {ot}'ı {lt} içine taşıdı."),
+                    )
+                };
+                raw_spans_en.push((en_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_tr.push((tr_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                sents_en.push(en_sent);
+                sents_tr.push(tr_sent);
+            }
+            CompStepKind::BitemporalCorrection {
+                obj,
+                wrong_val,
+                right_val,
+            } => {
+                has_bitemporal = true;
+                last_bitemp_step = step_num;
+                tags.push("bitemporal_correction".to_owned());
+                let oid = obj_ids[obj as usize];
+                let f_err = next_fact_id;
+                next_fact_id += 1;
+                facts.push(FactRec {
+                    id: f_err,
+                    predicate: "reading_val".to_owned(),
+                    subject: oid,
+                    args: vec![("val".to_owned(), SemanticValue::Int(wrong_val))],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Reported,
+                    epistemic: EpistemicStatus::SourceSupportedClaim,
+                    source_reliability: SourceReliability::UnverifiedReport,
+                    source_id: Some("log:early".to_owned()),
+                    bitemporal: BitemporalSpan {
+                        valid_from: Some(TimePoint::Step(0)),
+                        valid_until: Some(TimePoint::Step(step_num + 5)),
+                        recorded_from: Some(TimePoint::Step(0)),
+                        recorded_until: Some(TimePoint::Step(step_num)),
+                        supersedes_fact_id: None,
+                        revision_kind: RevisionKind::Initial,
+                    },
+                });
+                let f_corr = next_fact_id;
+                next_fact_id += 1;
+                facts.push(FactRec {
+                    id: f_corr,
+                    predicate: "reading_val".to_owned(),
+                    subject: oid,
+                    args: vec![("val".to_owned(), SemanticValue::Int(right_val))],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SourceSupportedClaim,
+                    source_reliability: SourceReliability::VerifiedReference,
+                    source_id: Some("log:calibrated".to_owned()),
+                    bitemporal: BitemporalSpan {
+                        valid_from: Some(TimePoint::Step(0)),
+                        valid_until: Some(TimePoint::Step(step_num + 5)),
+                        recorded_from: Some(TimePoint::Step(step_num)),
+                        recorded_until: None,
+                        supersedes_fact_id: Some(f_err),
+                        revision_kind: RevisionKind::Correction,
+                    },
+                });
+                let oe = &entities[oid as usize].canonical;
+                let ot = &entities[oid as usize].aliases[0];
+                sents_en.push(format!("At step {step_num}, the logged reading for the {oe} was corrected from {wrong_val} to {right_val}."));
+                sents_tr.push(format!("{step_num}. adımda {ot} ölçüm kaydı {wrong_val} değerinden {right_val} değerine düzeltildi."));
+            }
+            CompStepKind::BitemporalRetraction { agent } => {
+                has_bitemporal = true;
+                last_bitemp_step = step_num;
+                tags.push("bitemporal_retraction".to_owned());
+                let a_id = agent_ids[agent as usize];
+                let fid = next_fact_id;
+                next_fact_id += 1;
+                facts.push(FactRec {
+                    id: fid,
+                    predicate: "tentative_alert".to_owned(),
+                    subject: a_id,
+                    args: vec![("active".to_owned(), SemanticValue::Bool(true))],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Possible,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Reported,
+                    epistemic: EpistemicStatus::AgentBelief,
+                    source_reliability: SourceReliability::UnverifiedReport,
+                    source_id: Some("memo:temp".to_owned()),
+                    bitemporal: BitemporalSpan {
+                        valid_from: Some(TimePoint::Step(0)),
+                        valid_until: Some(TimePoint::Step(step_num + 5)),
+                        recorded_from: Some(TimePoint::Step(step_num - 1)),
+                        recorded_until: Some(TimePoint::Step(step_num)),
+                        supersedes_fact_id: None,
+                        revision_kind: RevisionKind::Retraction,
+                    },
+                });
+                let ae = &entities[a_id as usize].canonical;
+                let at = &entities[a_id as usize].aliases[0];
+                sents_en.push(format!("At step {step_num}, an earlier alert about {ae} was retracted."));
+                sents_tr.push(format!("{step_num}. adımda {at} hakkındaki önceki uyarı geri çekildi."));
+            }
+            CompStepKind::SourceClaim { obj, conflicting } => {
+                let oid = obj_ids[obj as usize];
+                let fid = next_fact_id;
+                next_fact_id += 1;
+                let (ep_status, rel, src_tag) = if conflicting {
+                    tags.push("source_conflict".to_owned());
+                    (
+                        EpistemicStatus::ConflictingClaims,
+                        SourceReliability::Conflicting,
+                        "source:conflict",
+                    )
+                } else {
+                    tags.push("source_claim".to_owned());
+                    (
+                        EpistemicStatus::SourceSupportedClaim,
+                        SourceReliability::VerifiedReference,
+                        "source:report_a",
+                    )
+                };
+                facts.push(FactRec {
+                    id: fid,
+                    predicate: "reported_tag".to_owned(),
+                    subject: oid,
+                    args: vec![("label".to_owned(), SemanticValue::Str(src_tag.to_owned()))],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Present,
+                    evidentiality: Evidentiality::Reported,
+                    epistemic: ep_status,
+                    source_reliability: rel,
+                    source_id: Some(src_tag.to_owned()),
+                    bitemporal: BitemporalSpan::unbounded(RevisionKind::Initial),
+                });
+                let oe = &entities[oid as usize].canonical;
+                let ot = &entities[oid as usize].aliases[0];
+                let en_s = if conflicting {
+                    format!("Two external reports conflicted on the {oe}.")
+                } else {
+                    format!("An external report annotated the {oe}.")
+                };
+                let tr_s = if conflicting {
+                    format!("İki dış rapor {ot} hakkında çelişti.")
+                } else {
+                    format!("Bir dış rapor {ot} hakkında kayıt düştü.")
+                };
+                raw_spans_en.push((oe.clone(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim));
+                raw_spans_tr.push((ot.clone(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim));
+                sents_en.push(en_s);
+                sents_tr.push(tr_s);
+            }
+        }
+    }
+
+    let text_en = sents_en.join(" ");
+    let text_tr = sents_tr.join(" ");
+    let mut spans_en = Vec::new();
+    for (needle, target, mk) in raw_spans_en {
+        if let Some(sp) = span_for(&text_en, &needle, target, mk) {
+            spans_en.push(sp);
+        }
+    }
+    let mut spans_tr = Vec::new();
+    for (needle, target, mk) in raw_spans_tr {
+        if let Some(sp) = span_for(&text_tr, &needle, target, mk) {
+            spans_tr.push(sp);
+        }
+    }
+
+    let final_owner_facts: Vec<FactRec> = cur_owner_fact
+        .iter()
+        .filter_map(|fid| facts.iter().find(|f| f.id == *fid).cloned())
+        .collect();
+    let final_owner_summary = cur_owner_ent
+        .iter()
+        .enumerate()
+        .map(|(oi, &ai)| format!("{}={}", entities[obj_ids[oi] as usize].canonical, entities[agent_ids[ai as usize] as usize].canonical))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut queries = vec![EpisodeQuery {
+        query_id: "q_final_state".to_owned(),
+        kind: QueryKind::FinalState,
+        question_en: "Who owns each object at the end of the scenario?".to_owned(),
+        question_tr: Some("Senaryo sonunda her nesne kimin elindedir?".to_owned()),
+        expected_facts: final_owner_facts,
+        expected_answer: Some(final_owner_summary),
+        expected_best_query_id: None,
+    }];
+
+    let mut ep = WorldEpisode {
+        schema_version: WORLD_EPISODE_SCHEMA_VERSION,
+        episode_id: ep_id,
+        episode_group_id: group_id,
+        producer: "lexq".to_owned(),
+        domain_id: EpisodeFamily::CompositionalWorld.domain_id().to_owned(),
+        compound_tags: tags,
+        entities,
+        facts,
+        events,
+        observations,
+        beliefs,
+        info_trace: Vec::new(),
+        surfaces: vec![
+            SurfaceRealization {
+                surface_id: "s_en".to_owned(),
+                lang: Lang::En,
+                text: text_en,
+                style_tags: vec!["compositional".to_owned(), "narrative".to_owned()],
+                spans: spans_en,
+            },
+            SurfaceRealization {
+                surface_id: "s_tr".to_owned(),
+                lang: Lang::Tr,
+                text: text_tr,
+                style_tags: vec!["compositional".to_owned(), "narrative".to_owned()],
+                spans: spans_tr,
+            },
+        ],
+        queries: Vec::new(),
+        contrasts,
+        descriptive_hints: DescriptiveHints {
+            structure_hint: Some("compositional_multi_phenomenon".to_owned()),
+            ambiguity_tags: {
+                let mut at = Vec::new();
+                if has_bitemporal {
+                    at.push("bitemporal".to_owned());
+                }
+                if has_observer {
+                    at.push("asymmetric_observer".to_owned());
+                }
+                if has_coref {
+                    at.push("coreference".to_owned());
+                }
+                at
+            },
+            notes: vec!["Procedurally composed world with simulator-verified gold".to_owned()],
+        },
+        domain_ext: None,
+    };
+
+    if has_bitemporal {
+        let bt_facts: Vec<FactRec> = ep
+            .facts_as_of(&TimePoint::Step(0), &TimePoint::Step(last_bitemp_step))
+            .into_iter()
+            .cloned()
+            .collect();
+        queries.push(EpisodeQuery {
+            query_id: "q_bitemporal".to_owned(),
+            kind: QueryKind::BitemporalAsOf {
+                valid_at: TimePoint::Step(0),
+                recorded_at: TimePoint::Step(last_bitemp_step),
+            },
+            question_en: format!("Which facts were active for valid=0 as recorded at step {last_bitemp_step}?"),
+            question_tr: Some(format!("{last_bitemp_step}. adımdaki kayda göre valid=0 için hangi olgular geçerliydi?")),
+            expected_facts: bt_facts,
+            expected_answer: None,
+            expected_best_query_id: None,
+        });
+    }
+    if let Some((aid, oi)) = last_obs_agent {
+        let fid = agent_belief_loc_fact[aid as usize][oi];
+        if let Some(bf) = ep.facts.iter().find(|f| f.id == fid).cloned() {
+            queries.push(EpisodeQuery {
+                query_id: "q_agent_belief".to_owned(),
+                kind: QueryKind::AgentBelief {
+                    holder_entity_id: aid,
+                    valid_at: TimePoint::Step(plan.len() as i64),
+                    recorded_at: TimePoint::Step(plan.len() as i64),
+                },
+                question_en: format!(
+                    "Where does {} believe the {} is?",
+                    ep.entities[aid as usize].canonical,
+                    ep.entities[obj_ids[oi] as usize].canonical
+                ),
+                question_tr: None,
+                expected_facts: vec![bf],
+                expected_answer: None,
+                expected_best_query_id: None,
+            });
+        }
+    }
+    ep.queries = queries;
+    ep
+}
+
+fn build_compositional_world_group(
+    group_id: u64,
+    base_ep_id: u64,
+    include_contrasts: bool,
+    rng: &mut SplitMix64,
+) -> Vec<WorldEpisode> {
+    let n_agents = 2 + rng.gen_range_usize(4); // 2..=5
+    let n_objects = 1 + rng.gen_range_usize(3); // 1..=3
+    let n_locs = 2 + rng.gen_range_usize(3); // 2..=4
+    let n_steps = 2 + rng.gen_range_usize(5); // 2..=6
+
+    let actor_idxs = pick_distinct_indices(ACTORS_TR.len(), n_agents, rng);
+    let obj_tuples: Vec<(usize, String, String)> =
+        (0..n_objects).map(|_| pick_object_bilingual(rng)).collect();
+    let loc_idxs = pick_distinct_indices(LOCATIONS_BILINGUAL.len(), n_locs, rng);
+    let init_owners: Vec<u32> = (0..n_objects)
+        .map(|_| rng.gen_range_usize(n_agents) as u32)
+        .collect();
+    let init_locs: Vec<u32> = (0..n_objects)
+        .map(|_| rng.gen_range_usize(n_locs) as u32)
+        .collect();
+
+    let mut cur_owners = init_owners.clone();
+    let mut cur_locs = init_locs.clone();
+    let mut plan: Vec<CompStepKind> = Vec::with_capacity(n_steps);
+    let mut first_commit_transfer: Option<usize> = None;
+
+    for s_idx in 0..n_steps {
+        let kind_roll = rng.gen_range_usize(5);
+        match kind_roll {
+            0 | 1 => {
+                let obj = rng.gen_range_usize(n_objects) as u32;
+                let agent = cur_owners[obj as usize];
+                let mut recipient = rng.gen_range_usize(n_agents - 1) as u32;
+                if recipient >= agent {
+                    recipient += 1;
+                }
+                let (pol, modality) = match rng.gen_range_usize(5) {
+                    0 => (Polarity::Negative, Modality::Actual),
+                    1 => (Polarity::Positive, Modality::Planned),
+                    2 => (Polarity::Positive, Modality::Hypothetical),
+                    _ => (Polarity::Positive, Modality::Actual),
+                };
+                let evid = if rng.gen_bool() {
+                    Evidentiality::Direct
+                } else {
+                    Evidentiality::Reported
+                };
+                if pol == Polarity::Positive && modality == Modality::Actual {
+                    cur_owners[obj as usize] = recipient;
+                    if first_commit_transfer.is_none() {
+                        first_commit_transfer = Some(s_idx);
+                    }
+                }
+                plan.push(CompStepKind::Transfer {
+                    agent,
+                    recipient,
+                    obj,
+                    pol,
+                    modality,
+                    evid,
+                });
+            }
+            2 => {
+                let obj = rng.gen_range_usize(n_objects) as u32;
+                let agent = rng.gen_range_usize(n_agents) as u32;
+                let mut to_loc = rng.gen_range_usize(n_locs - 1) as u32;
+                if to_loc >= cur_locs[obj as usize] {
+                    to_loc += 1;
+                }
+                let asymmetric = rng.gen_bool();
+                let nested_belief = asymmetric && rng.gen_bool();
+                cur_locs[obj as usize] = to_loc;
+                plan.push(CompStepKind::Move {
+                    agent,
+                    obj,
+                    to_loc,
+                    asymmetric,
+                    nested_belief,
+                });
+            }
+            3 => {
+                let obj = rng.gen_range_usize(n_objects) as u32;
+                let wrong_val = 10 + rng.gen_range_usize(20) as i64;
+                let right_val = wrong_val + 1 + rng.gen_range_usize(10) as i64;
+                plan.push(CompStepKind::BitemporalCorrection {
+                    obj,
+                    wrong_val,
+                    right_val,
+                });
+            }
+            _ => {
+                if rng.gen_bool() {
+                    let agent = rng.gen_range_usize(n_agents) as u32;
+                    plan.push(CompStepKind::BitemporalRetraction { agent });
+                } else {
+                    let obj = rng.gen_range_usize(n_objects) as u32;
+                    let conflicting = rng.gen_bool();
+                    plan.push(CompStepKind::SourceClaim { obj, conflicting });
+                }
+            }
+        }
+    }
+
+    let cf_id = base_ep_id.wrapping_add(1);
+    let mut root_contrasts = Vec::new();
+    let cf_plan = if include_contrasts && let Some(t_idx) = first_commit_transfer {
+        let mut p2 = plan.clone();
+        let (ck, axis) = match &mut p2[t_idx] {
+            CompStepKind::Transfer {
+                agent,
+                recipient,
+                pol,
+                modality,
+                ..
+            } => match rng.gen_range_usize(3) {
+                0 => {
+                    *pol = Polarity::Negative;
+                    (ContrastKind::PolarityFlip, "polarity")
+                }
+                1 => {
+                    *modality = Modality::Planned;
+                    (ContrastKind::ModalityFlip, "modality")
+                }
+                _ if n_agents >= 3 => {
+                    let alt = (0..n_agents as u32)
+                        .find(|&id| id != *agent && id != *recipient)
+                        .unwrap();
+                    *recipient = alt;
+                    (ContrastKind::RoleSwap, "recipient")
+                }
+                _ => {
+                    *pol = Polarity::Negative;
+                    (ContrastKind::PolarityFlip, "polarity")
+                }
+            },
+            _ => unreachable!(),
+        };
+        root_contrasts.push(ContrastLink {
+            target_episode_id: cf_id,
+            kind: ck,
+            changed_axes: vec![axis.to_owned()],
+            preserves_meaning: false,
+        });
+        Some((p2, ck, axis))
+    } else {
+        None
+    };
+
+    let root = simulate_compositional_episode(
+        base_ep_id,
+        group_id,
+        n_agents,
+        n_objects,
+        n_locs,
+        &actor_idxs,
+        &obj_tuples,
+        &loc_idxs,
+        &init_owners,
+        &init_locs,
+        &plan,
+        root_contrasts,
+    );
+
+    let mut out = vec![root];
+    if let Some((p2, ck, axis)) = cf_plan {
+        let cf_ep = simulate_compositional_episode(
+            cf_id,
+            group_id,
+            n_agents,
+            n_objects,
+            n_locs,
+            &actor_idxs,
+            &obj_tuples,
+            &loc_idxs,
+            &init_owners,
+            &init_locs,
+            &p2,
+            vec![ContrastLink {
+                target_episode_id: base_ep_id,
+                kind: ck,
+                changed_axes: vec![axis.to_owned()],
+                preserves_meaning: false,
+            }],
+        );
+        out.push(cf_ep);
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
 // Public batch & streaming entrypoints
 // -----------------------------------------------------------------------------
 
@@ -2256,6 +3250,9 @@ fn build_group_for_family(
         }
         EpisodeFamily::WikiSourceEpistemic => {
             build_wiki_epistemic_group(group_id, base_ep_id, include_contrasts, pack, pack_index, rng)
+        }
+        EpisodeFamily::CompositionalWorld => {
+            build_compositional_world_group(group_id, base_ep_id, include_contrasts, rng)
         }
     }
 }

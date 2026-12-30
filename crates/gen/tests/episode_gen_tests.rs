@@ -338,3 +338,52 @@ fn event_boundary_role_coref_spans_and_true_compound_ood_split() {
     );
     assert!(rep.eval_compound_sigs >= 2 && rep.train_compound_sigs >= 6);
 }
+
+#[test]
+fn compositional_world_multi_phenomenon_and_large_compound_ood() {
+    let eps = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 777,
+            count: 200,
+            families: vec![EpisodeFamily::CompositionalWorld],
+            include_contrasts: true,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(eps.len(), 200);
+    let mut struct_sigs = BTreeSet::new();
+    let mut found_multi = false;
+    for ep in &eps {
+        let audit = audit_world_episode(ep);
+        assert!(audit.ok, "comp world ep {} failed audit: {:?}", ep.episode_id, audit.errors);
+        struct_sigs.insert(ep.structural_fingerprints().full_structural_hash);
+        let has_bt = ep.compound_tags.iter().any(|t| t == "bitemporal_correction" || t == "bitemporal_retraction");
+        let has_obs = ep.compound_tags.iter().any(|t| t == "nested_belief" || t == "asymmetric_observer");
+        let has_coref = ep.compound_tags.iter().any(|t| t == "coref_pronoun");
+        if has_bt && has_obs && has_coref {
+            found_multi = true;
+        }
+    }
+    assert!(found_multi, "expected at least one episode combining bitemporal + observer + coreference");
+    assert!(
+        struct_sigs.len() >= 100,
+        "expected >= 100 unique structural fingerprints in 200 CompositionalWorld eps, got {}",
+        struct_sigs.len()
+    );
+
+    let (train, eval, rep) = generate_compound_ood_split(2026, 400, 100, None, None);
+    assert!(train.len() >= 400 && eval.len() == 100);
+    assert_eq!(rep.group_overlap, 0);
+    assert_eq!(rep.compound_overlap, 0);
+    assert_eq!(
+        rep.atomic_tags_covered_in_train, rep.atomic_tags_in_eval,
+        "unseen atomic tags in large compound OOD: {rep:?}"
+    );
+    assert!(
+        rep.train_compound_sigs + rep.eval_compound_sigs >= 70,
+        "expected >= 70 distinct compound signatures, got {}",
+        rep.train_compound_sigs + rep.eval_compound_sigs
+    );
+}

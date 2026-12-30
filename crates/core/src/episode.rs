@@ -1053,6 +1053,121 @@ pub fn allows_episode_split(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StructuralFingerprints {
+    pub event_graph_hash: u64,
+    pub state_transition_hash: u64,
+    pub causal_chain_hash: u64,
+    pub epistemic_config_hash: u64,
+    pub full_structural_hash: u64,
+}
+
+#[inline]
+fn polarity_tag(p: Polarity) -> u8 {
+    match p {
+        Polarity::Positive => 0,
+        Polarity::Negative => 1,
+    }
+}
+
+#[inline]
+fn modality_tag(m: Modality) -> u8 {
+    match m {
+        Modality::Actual => 0,
+        Modality::Hypothetical => 1,
+        Modality::Planned => 2,
+        Modality::Possible => 3,
+        Modality::Obligatory => 4,
+        Modality::Counterfactual => 5,
+    }
+}
+
+#[inline]
+fn tense_tag(t: Tense) -> u8 {
+    match t {
+        Tense::Past => 0,
+        Tense::Present => 1,
+        Tense::Future => 2,
+        Tense::Timeless => 3,
+    }
+}
+
+#[inline]
+fn evid_tag(e: Evidentiality) -> u8 {
+    match e {
+        Evidentiality::Direct => 0,
+        Evidentiality::Reported => 1,
+        Evidentiality::Inferred => 2,
+        Evidentiality::Unspecified => 3,
+    }
+}
+
+#[inline]
+fn epi_tag(e: EpistemicStatus) -> u8 {
+    match e {
+        EpistemicStatus::SyntheticWorldTruth => 0,
+        EpistemicStatus::SourceSupportedClaim => 1,
+        EpistemicStatus::AgentBelief => 2,
+        EpistemicStatus::ConflictingClaims => 3,
+        EpistemicStatus::Unknown => 4,
+    }
+}
+
+#[inline]
+fn rel_tag(r: SourceReliability) -> u8 {
+    match r {
+        SourceReliability::SyntheticOracle => 0,
+        SourceReliability::VerifiedReference => 1,
+        SourceReliability::UnverifiedReport => 2,
+        SourceReliability::Conflicting => 3,
+        SourceReliability::Adversarial => 4,
+        SourceReliability::Unknown => 5,
+    }
+}
+
+#[inline]
+fn rev_tag(r: RevisionKind) -> u8 {
+    match r {
+        RevisionKind::Initial => 0,
+        RevisionKind::WorldUpdate => 1,
+        RevisionKind::Correction => 2,
+        RevisionKind::Retraction => 3,
+    }
+}
+
+#[inline]
+fn push_str_len(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_norm_value(
+    buf: &mut Vec<u8>,
+    v: &SemanticValue,
+    ent_slot: &std::collections::BTreeMap<u32, u32>,
+) {
+    match v {
+        SemanticValue::Entity(id) => {
+            buf.push(0);
+            let slot = ent_slot.get(id).copied().unwrap_or(u32::MAX);
+            buf.extend_from_slice(&slot.to_le_bytes());
+        }
+        SemanticValue::Str(_) => buf.push(1),
+        SemanticValue::Int(_) => buf.push(2),
+        SemanticValue::Rational { unit, .. } => {
+            buf.push(3);
+            buf.push(u8::from(unit.is_some()));
+        }
+        SemanticValue::Bool(b) => {
+            buf.push(4);
+            buf.push(u8::from(*b));
+        }
+        SemanticValue::Time(TimePoint::Step(_)) => buf.push(5),
+        SemanticValue::Time(TimePoint::IsoDate(_)) => buf.push(6),
+        SemanticValue::Unknown => buf.push(7),
+    }
+}
+
 impl WorldEpisode {
     /// Computes a deterministic hash over sorted, deduplicated `compound_tags`.
     pub fn compound_signature(&self) -> u64 {
@@ -1065,6 +1180,297 @@ impl WorldEpisode {
             buf.push(0x1F);
         }
         xxh3_64(&buf)
+    }
+
+    /// Computes entity-name-, surface-, and numeric-ID-normalized structural fingerprints for
+    /// measuring true semantic novelty and diversity across large synthetic corpora.
+    pub fn structural_fingerprints(&self) -> StructuralFingerprints {
+        use std::collections::BTreeMap;
+
+        let ent_kind: BTreeMap<u32, &str> =
+            self.entities.iter().map(|e| (e.id, e.kind.as_str())).collect();
+        let ent_anchor: BTreeMap<u32, u8> = self
+            .entities
+            .iter()
+            .map(|e| {
+                (
+                    e.id,
+                    match e.anchor {
+                        AnchorMode::Anchored => 0,
+                        AnchorMode::Anonymous => 1,
+                    },
+                )
+            })
+            .collect();
+
+        // Assign canonical slot indices 0, 1, 2, ... strictly by first structural appearance
+        let mut ent_slot: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut next_slot = 0u32;
+        let mut touch = |id: u32| {
+            ent_slot.entry(id).or_insert_with(|| {
+                let s = next_slot;
+                next_slot += 1;
+                s
+            });
+        };
+        for ev in &self.events {
+            let mut roles: Vec<(&str, &SemanticValue)> =
+                ev.roles.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            roles.sort_unstable_by_key(|(k, _)| *k);
+            for (_, v) in roles {
+                if let SemanticValue::Entity(id) = v {
+                    touch(*id);
+                }
+            }
+        }
+        for f in &self.facts {
+            touch(f.subject);
+            let mut args: Vec<(&str, &SemanticValue)> =
+                f.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            args.sort_unstable_by_key(|(k, _)| *k);
+            for (_, v) in args {
+                if let SemanticValue::Entity(id) = v {
+                    touch(*id);
+                }
+            }
+        }
+        for b in &self.beliefs {
+            touch(b.holder_entity_id);
+            if let Some(ah) = b.about_holder_entity_id {
+                touch(ah);
+            }
+        }
+        for o in &self.observations {
+            touch(o.observer_entity_id);
+        }
+
+        // 1. Event graph hash
+        let mut eg_buf = Vec::with_capacity(128);
+        eg_buf.extend_from_slice(&(self.events.len() as u32).to_le_bytes());
+        for (idx, ev) in self.events.iter().enumerate() {
+            eg_buf.extend_from_slice(&(idx as u32).to_le_bytes());
+            push_str_len(&mut eg_buf, &ev.relation);
+            let mut roles: Vec<(&str, &SemanticValue)> =
+                ev.roles.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            roles.sort_unstable_by_key(|(k, _)| *k);
+            eg_buf.extend_from_slice(&(roles.len() as u32).to_le_bytes());
+            for (rk, rv) in roles {
+                push_str_len(&mut eg_buf, rk);
+                push_norm_value(&mut eg_buf, rv, &ent_slot);
+                if let SemanticValue::Entity(id) = rv {
+                    push_str_len(&mut eg_buf, ent_kind.get(id).copied().unwrap_or(""));
+                    eg_buf.push(ent_anchor.get(id).copied().unwrap_or(2));
+                }
+            }
+            eg_buf.push(polarity_tag(ev.polarity));
+            eg_buf.push(modality_tag(ev.modality));
+            eg_buf.push(tense_tag(ev.tense));
+            eg_buf.push(evid_tag(ev.evidentiality));
+            eg_buf.push(epi_tag(ev.epistemic));
+            match &ev.visibility {
+                VisibilitySpec::Global => eg_buf.extend_from_slice(&[0, 0]),
+                VisibilitySpec::Hidden => eg_buf.extend_from_slice(&[2, 0]),
+                VisibilitySpec::Agents(ids) => {
+                    eg_buf.push(1);
+                    eg_buf.push(ids.len().min(u8::MAX as usize) as u8);
+                }
+            }
+            eg_buf.push(u8::from(ev.commits_world_state));
+        }
+        let event_graph_hash = xxh3_64(&eg_buf);
+
+        // 2. State transition hash (fact signatures + per-event delta structure)
+        let mut fact_sig_map: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut fact_sigs_sorted: Vec<u64> = Vec::with_capacity(self.facts.len());
+        let mut f_buf = Vec::with_capacity(64);
+        for f in &self.facts {
+            f_buf.clear();
+            push_str_len(&mut f_buf, &f.predicate);
+            let s_slot = ent_slot.get(&f.subject).copied().unwrap_or(u32::MAX);
+            f_buf.extend_from_slice(&s_slot.to_le_bytes());
+            let mut args: Vec<(&str, &SemanticValue)> =
+                f.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            args.sort_unstable_by_key(|(k, _)| *k);
+            f_buf.extend_from_slice(&(args.len() as u32).to_le_bytes());
+            for (ak, av) in args {
+                push_str_len(&mut f_buf, ak);
+                push_norm_value(&mut f_buf, av, &ent_slot);
+            }
+            f_buf.push(polarity_tag(f.polarity));
+            f_buf.push(modality_tag(f.modality));
+            f_buf.push(tense_tag(f.tense));
+            f_buf.push(epi_tag(f.epistemic));
+            f_buf.push(rev_tag(f.bitemporal.revision_kind));
+            f_buf.push(u8::from(f.bitemporal.valid_from.is_some()));
+            f_buf.push(u8::from(f.bitemporal.valid_until.is_some()));
+            f_buf.push(u8::from(f.bitemporal.recorded_from.is_some()));
+            f_buf.push(u8::from(f.bitemporal.recorded_until.is_some()));
+            let fh = xxh3_64(&f_buf);
+            fact_sig_map.insert(f.id, fh);
+            fact_sigs_sorted.push(fh);
+        }
+        fact_sigs_sorted.sort_unstable();
+
+        let mut st_buf = Vec::with_capacity(128);
+        st_buf.extend_from_slice(&(self.events.len() as u32).to_le_bytes());
+        for ev in &self.events {
+            let mut add_h: Vec<u64> = ev
+                .added_fact_ids
+                .iter()
+                .filter_map(|id| fact_sig_map.get(id).copied())
+                .collect();
+            add_h.sort_unstable();
+            st_buf.extend_from_slice(&(add_h.len() as u32).to_le_bytes());
+            for h in add_h {
+                st_buf.extend_from_slice(&h.to_le_bytes());
+            }
+            let mut cls_h: Vec<u64> = ev
+                .closed_fact_ids
+                .iter()
+                .filter_map(|id| fact_sig_map.get(id).copied())
+                .collect();
+            cls_h.sort_unstable();
+            st_buf.extend_from_slice(&(cls_h.len() as u32).to_le_bytes());
+            for h in cls_h {
+                st_buf.extend_from_slice(&h.to_le_bytes());
+            }
+            st_buf.extend_from_slice(&(ev.unchanged_entity_ids.len() as u32).to_le_bytes());
+        }
+        st_buf.extend_from_slice(&(fact_sigs_sorted.len() as u32).to_le_bytes());
+        for h in fact_sigs_sorted {
+            st_buf.extend_from_slice(&h.to_le_bytes());
+        }
+        let state_transition_hash = xxh3_64(&st_buf);
+
+        // 3. Causal chain hash (supersedes edges + event-to-event entity flow + info_trace shape)
+        let fact_pred_map: BTreeMap<u32, &str> =
+            self.facts.iter().map(|f| (f.id, f.predicate.as_str())).collect();
+        let mut sup_edges: Vec<(&str, &str, u8)> = Vec::new();
+        for f in &self.facts {
+            if let Some(sup_id) = f.bitemporal.supersedes_fact_id {
+                let prev_pred = fact_pred_map.get(&sup_id).copied().unwrap_or("");
+                sup_edges.push((prev_pred, f.predicate.as_str(), rev_tag(f.bitemporal.revision_kind)));
+            }
+        }
+        sup_edges.sort_unstable();
+        let mut cc_buf = Vec::with_capacity(128);
+        cc_buf.extend_from_slice(&(sup_edges.len() as u32).to_le_bytes());
+        for (a, b, rk) in sup_edges {
+            push_str_len(&mut cc_buf, a);
+            push_str_len(&mut cc_buf, b);
+            cc_buf.push(rk);
+        }
+        // Consecutive event entity-sharing flow edges
+        let mut flow_edges = 0u32;
+        for i in 0..self.events.len() {
+            for j in (i + 1)..self.events.len() {
+                let shared = self.events[i].roles.iter().any(|(_, v1)| {
+                    matches!(v1, SemanticValue::Entity(id1) if self.events[j].roles.iter().any(|(_, v2)| v2 == &SemanticValue::Entity(*id1)))
+                });
+                if shared {
+                    flow_edges += 1;
+                    push_str_len(&mut cc_buf, &self.events[i].relation);
+                    push_str_len(&mut cc_buf, &self.events[j].relation);
+                }
+            }
+        }
+        cc_buf.extend_from_slice(&flow_edges.to_le_bytes());
+        cc_buf.extend_from_slice(&(self.info_trace.len() as u32).to_le_bytes());
+        for info in &self.info_trace {
+            cc_buf.push(match info.role {
+                InfoStepRole::Initial => 0,
+                InfoStepRole::Informative => 1,
+                InfoStepRole::Redundant => 2,
+                InfoStepRole::Contradiction => 3,
+            });
+            cc_buf.push(u8::from(info.target_variable.is_some()));
+            cc_buf.push(u8::from(!info.optimal_next_queries.is_empty()));
+            cc_buf.push(info.unsat_core_steps.len().min(u8::MAX as usize) as u8);
+        }
+        let causal_chain_hash = xxh3_64(&cc_buf);
+
+        // 4. Epistemic config hash (sorted axis multisets + visibility + obs modes + belief depth)
+        let mut axis_tuples: Vec<[u8; 6]> = Vec::with_capacity(self.facts.len() + self.events.len());
+        for f in &self.facts {
+            axis_tuples.push([
+                epi_tag(f.epistemic),
+                polarity_tag(f.polarity),
+                modality_tag(f.modality),
+                tense_tag(f.tense),
+                evid_tag(f.evidentiality),
+                rel_tag(f.source_reliability),
+            ]);
+        }
+        for ev in &self.events {
+            axis_tuples.push([
+                epi_tag(ev.epistemic),
+                polarity_tag(ev.polarity),
+                modality_tag(ev.modality),
+                tense_tag(ev.tense),
+                evid_tag(ev.evidentiality),
+                rel_tag(ev.source_reliability),
+            ]);
+        }
+        axis_tuples.sort_unstable();
+
+        let mut obs_modes: Vec<u8> = self
+            .observations
+            .iter()
+            .map(|o| match o.mode {
+                ObservationMode::Direct => 0,
+                ObservationMode::Communicated => 1,
+                ObservationMode::Inferred => 2,
+                ObservationMode::Unobserved => 3,
+            })
+            .collect();
+        obs_modes.sort_unstable();
+
+        let belief_map: BTreeMap<u32, &BeliefRec> = self.beliefs.iter().map(|b| (b.id, b)).collect();
+        let mut belief_depths: Vec<(u8, u8, u8)> = self
+            .beliefs
+            .iter()
+            .map(|b| {
+                let mut depth = 0u8;
+                let mut cur = b.about_belief_id;
+                while let Some(nid) = cur {
+                    if depth >= 16 {
+                        break;
+                    }
+                    depth += 1;
+                    cur = belief_map.get(&nid).and_then(|nb| nb.about_belief_id);
+                }
+                (depth, epi_tag(b.epistemic), rel_tag(b.source_reliability))
+            })
+            .collect();
+        belief_depths.sort_unstable();
+
+        let mut ep_buf = Vec::with_capacity(64);
+        ep_buf.extend_from_slice(&(axis_tuples.len() as u32).to_le_bytes());
+        for t in axis_tuples {
+            ep_buf.extend_from_slice(&t);
+        }
+        ep_buf.extend_from_slice(&(obs_modes.len() as u32).to_le_bytes());
+        ep_buf.extend_from_slice(&obs_modes);
+        ep_buf.extend_from_slice(&(belief_depths.len() as u32).to_le_bytes());
+        for (d, e, r) in belief_depths {
+            ep_buf.extend_from_slice(&[d, e, r]);
+        }
+        let epistemic_config_hash = xxh3_64(&ep_buf);
+
+        let mut full = [0u8; 32];
+        full[0..8].copy_from_slice(&event_graph_hash.to_le_bytes());
+        full[8..16].copy_from_slice(&state_transition_hash.to_le_bytes());
+        full[16..24].copy_from_slice(&causal_chain_hash.to_le_bytes());
+        full[24..32].copy_from_slice(&epistemic_config_hash.to_le_bytes());
+        let full_structural_hash = xxh3_64(&full);
+
+        StructuralFingerprints {
+            event_graph_hash,
+            state_transition_hash,
+            causal_chain_hash,
+            epistemic_config_hash,
+            full_structural_hash,
+        }
     }
 
     /// Returns all facts valid at `valid_at` AND recorded/active in the knowledge log at

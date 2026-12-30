@@ -2373,7 +2373,7 @@ fn percentile_us(samples: &mut [f64], p: f64) -> f64 {
 fn cmd_episode_bench(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-bench [--count N] [--shards S] [--out-dir DIR] [--adversarial] [--seed N] [--no-contrasts]",
+        "Usage: lexq-cli episode-bench [--count N] [--shards S] [--out-dir DIR] [--families f1,f2] [--pack PATH] [--novelty-curve] [--adversarial] [--seed N] [--no-contrasts]",
     ) {
         return rc;
     }
@@ -2381,6 +2381,9 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut shards: u32 = 1;
     let mut out_dir = PathBuf::from("./tmp_ep_bench");
     let mut run_adv = false;
+    let mut novelty_curve = false;
+    let mut families: Vec<EpisodeFamily> = Vec::new();
+    let mut pack_path: Option<PathBuf> = None;
     let mut seed: u64 = 2026;
     let mut include_contrasts = true;
 
@@ -2411,6 +2414,28 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                 out_dir = PathBuf::from(v);
                 i += 2;
             }
+            "--families" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --families");
+                    return ExitCode::from(2);
+                };
+                match EpisodeFamily::parse_csv(v) {
+                    Ok(f) => families = f,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--pack" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --pack");
+                    return ExitCode::from(2);
+                };
+                pack_path = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--seed" => {
                 let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
                     eprintln!("invalid --seed");
@@ -2418,6 +2443,10 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                 };
                 seed = v;
                 i += 2;
+            }
+            "--novelty-curve" => {
+                novelty_curve = true;
+                i += 1;
             }
             "--adversarial" => {
                 run_adv = true;
@@ -2439,6 +2468,20 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         return ExitCode::from(3);
     }
 
+    let loaded_pack = if let Some(pp) = pack_path {
+        match KnowledgePack::open(&pp) {
+            Ok(p) => {
+                let idx = PackGenIndex::build(&p);
+                Some((p, idx))
+            }
+            Err(e) => return pack_err_exit(e),
+        }
+    } else {
+        None
+    };
+    let pack_ref = loaded_pack.as_ref().map(|(p, _)| p);
+    let idx_ref = loaded_pack.as_ref().map(|(_, idx)| idx);
+
     let mut total_episodes = 0u64;
     let mut gen_secs = 0.0f64;
     let mut lxep_write_secs = 0.0f64;
@@ -2452,7 +2495,19 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut unique_compound_sigs: HashSet<u64> = HashSet::new();
     let mut unique_groups: HashSet<u64> = HashSet::new();
     let mut unique_entities: HashSet<String> = HashSet::new();
+    let mut unique_event_graphs: HashSet<u64> = HashSet::new();
+    let mut unique_state_trans: HashSet<u64> = HashSet::new();
+    let mut unique_causal_chains: HashSet<u64> = HashSet::new();
+    let mut unique_epistemic_cfgs: HashSet<u64> = HashSet::new();
+    let mut unique_full_struct: HashSet<u64> = HashSet::new();
     let mut by_domain: BTreeMap<String, u64> = BTreeMap::new();
+
+    type CurvePoint = (u64, usize, usize, usize, usize, usize, usize, usize, f64);
+    let checkpoints: &[u64] = &[1_000, 10_000, 100_000, 1_000_000];
+    let mut next_cp_idx = 0usize;
+    let mut curve_points: Vec<CurvePoint> = Vec::new();
+    let mut prev_cp_eps = 0u64;
+    let mut prev_cp_full = 0usize;
 
     let mut audit_times = Vec::new();
     let mut iso_times = Vec::new();
@@ -2469,19 +2524,25 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             count,
             split: PackSplit::All,
             split_mode: EpisodeSplitMode::GroupRandom,
-            families: Vec::new(),
+            families: families.clone(),
             view_mask: EpisodeViewMask::FULL,
             include_contrasts,
         };
         let t0 = Instant::now();
-        let eps = generate_episode_batch_parallel(&cfg, false, None, None);
+        let eps = generate_episode_batch_parallel(&cfg, false, pack_ref, idx_ref);
         gen_secs += t0.elapsed().as_secs_f64();
-        total_episodes += eps.len() as u64;
 
         for ep in &eps {
+            total_episodes += 1;
             *by_domain.entry(ep.domain_id.clone()).or_default() += 1;
             unique_compound_sigs.insert(ep.compound_signature());
             unique_groups.insert(ep.episode_group_id);
+            let fp = ep.structural_fingerprints();
+            unique_event_graphs.insert(fp.event_graph_hash);
+            unique_state_trans.insert(fp.state_transition_hash);
+            unique_causal_chains.insert(fp.causal_chain_hash);
+            unique_epistemic_cfgs.insert(fp.epistemic_config_hash);
+            unique_full_struct.insert(fp.full_structural_hash);
             for surf in &ep.surfaces {
                 total_surfaces += 1;
                 unique_surfaces.insert(prompt_fingerprint(&surf.text));
@@ -2490,6 +2551,27 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                 if unique_entities.len() < 10_000 {
                     unique_entities.insert(ent.canonical.clone());
                 }
+            }
+            if novelty_curve
+                && next_cp_idx < checkpoints.len()
+                && total_episodes == checkpoints[next_cp_idx]
+            {
+                let d_ep = (total_episodes - prev_cp_eps).max(1) as f64;
+                let d_full = (unique_full_struct.len().saturating_sub(prev_cp_full)) as f64;
+                curve_points.push((
+                    total_episodes,
+                    unique_event_graphs.len(),
+                    unique_state_trans.len(),
+                    unique_causal_chains.len(),
+                    unique_epistemic_cfgs.len(),
+                    unique_full_struct.len(),
+                    unique_compound_sigs.len(),
+                    unique_surfaces.len(),
+                    d_full / d_ep,
+                ));
+                prev_cp_eps = total_episodes;
+                prev_cp_full = unique_full_struct.len();
+                next_cp_idx += 1;
             }
         }
 
@@ -2614,6 +2696,28 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         let _ = write!(out, ": {v}");
     }
     out.push_str("}\n  }");
+    let _ = write!(
+        out,
+        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }}",
+        unique_event_graphs.len(),
+        unique_state_trans.len(),
+        unique_causal_chains.len(),
+        unique_epistemic_cfgs.len(),
+        unique_full_struct.len(),
+    );
+    if novelty_curve {
+        out.push_str(",\n  \"novelty_curve\": [");
+        for (idx, &(eps_n, eg, st, cc, ec, fs, cs, us, marg)) in curve_points.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(
+                out,
+                "{{\"episodes\":{eps_n},\"unique_event_graphs\":{eg},\"unique_state_transitions\":{st},\"unique_causal_chains\":{cc},\"unique_epistemic_configs\":{ec},\"unique_full_structural\":{fs},\"unique_compound_sigs\":{cs},\"unique_surfaces\":{us},\"marginal_structural_novelty\":{marg:.6}}}"
+            );
+        }
+        out.push(']');
+    }
     if run_adv {
         let rows = run_adversarial_verifier_matrix(200);
         out.push_str(",\n  \"adversarial_matrix\": [");

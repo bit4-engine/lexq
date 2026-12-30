@@ -18,8 +18,8 @@ pub use episode::{
     CountPrecision, DescriptiveHints, EntityNode, EpistemicStatus, EpisodeQuery, EpisodeSplitMode,
     EpisodeViewMask, EventRec, Evidentiality, FactRec, InfoStepRec, InfoStepRole, MentionKind,
     Modality, ObservationMode, ObservationRec, Polarity, QueryKind, RevisionKind, SemanticValue,
-    SourceReliability, SpanTarget, SurfaceRealization, Tense, TextSpan, TimePoint, VarEntropy,
-    VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode, allows_episode_split,
+    SourceReliability, SpanTarget, StructuralFingerprints, SurfaceRealization, Tense, TextSpan,
+    TimePoint, VarEntropy, VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode, allows_episode_split,
     compute_eig_per_cost, entropy_bits_from_counts, entropy_bits_from_uniform_count,
     expected_info_gain_target, expected_info_gain_world, info_gain_bits_from_counts,
 };

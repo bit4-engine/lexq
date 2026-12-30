@@ -685,3 +685,90 @@ fn episode_split_no_leakage_and_compound_ood() {
     }
     assert!(tr > 800 && ev > 50);
 }
+
+#[test]
+fn structural_fingerprints_lexical_invariant_and_structure_sensitive() {
+    let ep = sample_rich_episode();
+    let base_fp = ep.structural_fingerprints();
+
+    // Reskin names, surface texts, aliases, external_refs, and shift entity/episode IDs
+    let mut reskinned = ep.clone();
+    reskinned.episode_id = 999_999;
+    reskinned.episode_group_id = 888_888;
+    for e in &mut reskinned.entities {
+        e.id += 100;
+        e.canonical = format!("Renamed_{}", e.id);
+        e.aliases = vec![];
+        e.external_ref = None;
+    }
+    for f in &mut reskinned.facts {
+        f.id += 200;
+        f.subject += 100;
+        for (_, v) in &mut f.args {
+            if let SemanticValue::Entity(id) = v {
+                *id += 100;
+            } else if let SemanticValue::Str(s) = v {
+                *s = "totally different literal".to_owned();
+            }
+        }
+        if let Some(sup) = &mut f.bitemporal.supersedes_fact_id {
+            *sup += 200;
+        }
+    }
+    for ev in &mut reskinned.events {
+        ev.id += 300;
+        for (_, v) in &mut ev.roles {
+            if let SemanticValue::Entity(id) = v {
+                *id += 100;
+            }
+        }
+        for id in &mut ev.added_fact_ids {
+            *id += 200;
+        }
+        for id in &mut ev.closed_fact_ids {
+            *id += 200;
+        }
+        for id in &mut ev.unchanged_entity_ids {
+            *id += 100;
+        }
+    }
+    for o in &mut reskinned.observations {
+        o.observer_entity_id += 100;
+    }
+    for b in &mut reskinned.beliefs {
+        b.holder_entity_id += 100;
+        if let Some(ah) = &mut b.about_holder_entity_id {
+            *ah += 100;
+        }
+        b.fact_id += 200;
+    }
+    reskinned.surfaces[0].text = "Completely different surface text.".to_owned();
+    assert_eq!(reskinned.structural_fingerprints(), base_fp);
+
+    // Changing polarity changes event_graph, state_transition, epistemic_config & full hash
+    let mut pol_flipped = ep.clone();
+    pol_flipped.events[0].polarity = Polarity::Negative;
+    let fp_pol = pol_flipped.structural_fingerprints();
+    assert_ne!(fp_pol.event_graph_hash, base_fp.event_graph_hash);
+    assert_ne!(fp_pol.epistemic_config_hash, base_fp.epistemic_config_hash);
+    assert_ne!(fp_pol.full_structural_hash, base_fp.full_structural_hash);
+
+    // Changing visibility changes event_graph_hash
+    let mut vis_changed = ep.clone();
+    vis_changed.events[0].visibility = VisibilitySpec::Hidden;
+    assert_ne!(
+        vis_changed.structural_fingerprints().event_graph_hash,
+        base_fp.event_graph_hash
+    );
+
+    // Adding a second event changes event_graph_hash & causal_chain_hash
+    let mut added_ev = ep;
+    let mut ev2 = added_ev.events[0].clone();
+    ev2.id = 21;
+    ev2.step = 2;
+    added_ev.events.push(ev2);
+    let fp_ev = added_ev.structural_fingerprints();
+    assert_ne!(fp_ev.event_graph_hash, base_fp.event_graph_hash);
+    assert_ne!(fp_ev.causal_chain_hash, base_fp.causal_chain_hash);
+    assert_ne!(fp_ev.full_structural_hash, base_fp.full_structural_hash);
+}
