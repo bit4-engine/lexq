@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod coach;
+pub mod episode;
 pub mod extract;
 pub mod json;
 pub mod prm;
@@ -11,6 +12,10 @@ pub use coach::{
     CoachHint, TutorRewardConfig, compute_drill_step_reward, compute_episode_reward,
     diagnose_and_coach, diagnose_and_coach_lang, per_drill_fail_penalty, per_drill_pass_bonus,
     tutor_fix_reward_for_round,
+};
+pub use episode::{
+    EpisodeAuditResult, SemanticIsoOptions, SemanticIsoResult, TwinProbeScore, VariantEval,
+    audit_world_episode, score_twin_probe, verify_semantic_state_isomorphic,
 };
 pub use extract::{extract_rlvr_answer, extract_rlvr_answer_lang};
 pub use json::{JsonVal, parse_json_bytes, write_json_str};

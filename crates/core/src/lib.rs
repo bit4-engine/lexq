@@ -1,6 +1,8 @@
 pub mod datetime;
 pub mod demonyms;
+pub mod episode;
 pub mod hash;
+pub mod json;
 pub mod pack;
 pub mod rng;
 pub mod text;
@@ -10,7 +12,18 @@ pub mod units;
 
 pub use datetime::{CivilDate, completed_years, days_from_civil, hist_to_astro, is_leap_astro};
 pub use demonyms::{COUNTRY_DEMONYMS, related_country_demonyms};
+pub use episode::{
+    AnchorMode, BeliefRec, BitemporalSpan, CandidateQuery, ContrastKind, ContrastLink,
+    CountPrecision, DescriptiveHints, EntityNode, EpistemicStatus, EpisodeQuery, EpisodeSplitMode,
+    EpisodeViewMask, EventRec, Evidentiality, FactRec, InfoStepRec, InfoStepRole, MentionKind,
+    Modality, ObservationMode, ObservationRec, Polarity, QueryKind, RevisionKind, SemanticValue,
+    SourceReliability, SpanTarget, SurfaceRealization, Tense, TextSpan, TimePoint, VarEntropy,
+    VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode, allows_episode_split,
+    compute_eig_per_cost, entropy_bits_from_counts, entropy_bits_from_uniform_count,
+    expected_info_gain_target, expected_info_gain_world, info_gain_bits_from_counts,
+};
 pub use hash::{IdentityHasher, norm_xxh3_64, prompt_fingerprint};
+pub use json::{JsonVal, parse_json_bytes, write_json_str, write_json_val};
 pub use pack::{KnowledgePack, PackHeader, PackedStr, SectionEntry, SectionKind};
 pub use rng::SplitMix64;
 pub use text::{
