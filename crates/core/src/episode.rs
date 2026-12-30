@@ -1075,6 +1075,7 @@ pub struct MinimalReasoningFingerprints {
     pub minimal_facts: u32,
     pub minimal_supporting_facts: u32,
     pub causal_depth: u32,
+    pub parallel_width: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1090,6 +1091,7 @@ pub struct PerQueryReasoningMetrics {
     pub query_irrelevant_events: u32,
     pub necessary_evidence_facts: u32,
     pub query_causal_depth: u32,
+    pub parallel_width: u32,
     pub derivation_path_count: u32,
 }
 
@@ -1554,6 +1556,7 @@ impl WorldEpisode {
                 query_irrelevant_events: fp.irrelevant_events,
                 necessary_evidence_facts: fp.minimal_facts,
                 query_causal_depth: fp.causal_depth,
+                parallel_width: fp.parallel_width,
                 derivation_path_count: path_cnt,
             });
         }
@@ -2642,6 +2645,7 @@ impl WorldEpisode {
                 minimal_facts: needed_fact_ids.len() as u32,
                 minimal_supporting_facts: support_fact_ids.len() as u32,
                 causal_depth,
+                parallel_width: max_branch_width as u32,
             },
             sorted_ev_ids,
             derivation_path_count,

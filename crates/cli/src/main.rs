@@ -2559,6 +2559,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut pq_sum_min_events = 0u64;
     let mut pq_sum_irrel_events = 0u64;
     let mut pq_sum_depth = 0u64;
+    let mut pq_sum_width = 0u64;
     let mut pq_sum_nec_facts = 0u64;
     let mut pq_sum_paths = 0u64;
     let mut pq_multi_path_queries = 0u64;
@@ -2644,6 +2645,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                 pq_sum_min_events += pq.query_minimal_events as u64;
                 pq_sum_irrel_events += pq.query_irrelevant_events as u64;
                 pq_sum_depth += pq.query_causal_depth as u64;
+                pq_sum_width += pq.parallel_width as u64;
                 pq_sum_nec_facts += pq.necessary_evidence_facts as u64;
                 pq_sum_paths += pq.derivation_path_count as u64;
                 if pq.derivation_path_count >= 2 {
@@ -2823,7 +2825,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     };
     let _ = write!(
         out,
-        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }},\n  \"reasoning_diversity\": {{\n    \"unique_minimal_dep_graphs\": {},\n    \"unique_minimal_supporting_facts\": {},\n    \"unique_solution_strategies\": {},\n    \"unique_ordered_strategies\": {},\n    \"avg_total_events\": {:.3},\n    \"avg_minimal_events\": {:.3},\n    \"avg_irrelevant_events\": {:.3},\n    \"relevant_event_ratio\": {:.4},\n    \"avg_total_facts\": {:.3},\n    \"avg_minimal_facts\": {:.3},\n    \"avg_minimal_supporting_facts\": {:.3},\n    \"avg_causal_depth\": {:.3},\n    \"max_causal_depth\": {}\n  }},\n  \"per_query_diversity\": {{\n    \"total_queries\": {pq_total_queries},\n    \"avg_per_query_minimal_events\": {:.3},\n    \"avg_per_query_irrelevant_events\": {:.3},\n    \"per_query_relevant_event_ratio\": {:.4},\n    \"avg_per_query_causal_depth\": {:.3},\n    \"avg_necessary_evidence_facts\": {:.3},\n    \"avg_derivation_paths\": {:.3},\n    \"multi_path_query_ratio\": {:.4}\n  }}",
+        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }},\n  \"reasoning_diversity\": {{\n    \"unique_minimal_dep_graphs\": {},\n    \"unique_minimal_supporting_facts\": {},\n    \"unique_solution_strategies\": {},\n    \"unique_ordered_strategies\": {},\n    \"avg_total_events\": {:.3},\n    \"avg_minimal_events\": {:.3},\n    \"avg_irrelevant_events\": {:.3},\n    \"relevant_event_ratio\": {:.4},\n    \"avg_total_facts\": {:.3},\n    \"avg_minimal_facts\": {:.3},\n    \"avg_minimal_supporting_facts\": {:.3},\n    \"avg_causal_depth\": {:.3},\n    \"max_causal_depth\": {}\n  }},\n  \"per_query_diversity\": {{\n    \"total_queries\": {pq_total_queries},\n    \"avg_per_query_minimal_events\": {:.3},\n    \"avg_per_query_irrelevant_events\": {:.3},\n    \"per_query_relevant_event_ratio\": {:.4},\n    \"avg_per_query_causal_depth\": {:.3},\n    \"avg_parallel_width\": {:.3},\n    \"avg_necessary_evidence_facts\": {:.3},\n    \"avg_derivation_paths\": {:.3},\n    \"multi_path_query_ratio\": {:.4}\n  }}",
         unique_event_graphs.len(),
         unique_state_trans.len(),
         unique_causal_chains.len(),
@@ -2846,6 +2848,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         (pq_sum_irrel_events as f64) / pq_f,
         pq_rel_ratio,
         (pq_sum_depth as f64) / pq_f,
+        (pq_sum_width as f64) / pq_f,
         (pq_sum_nec_facts as f64) / pq_f,
         (pq_sum_paths as f64) / pq_f,
         (pq_multi_path_queries as f64) / pq_f,
@@ -3204,19 +3207,23 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
         let mut min_block = String::new();
         if verify_min && !plans.is_empty() {
             let mut dep_sum = 0.0f64;
+            let mut wid_sum = 0.0f64;
+            let mut work_sum = 0.0f64;
             let mut p_sum = 0.0f64;
             let mut r_sum = 0.0f64;
             let mut exact_cnt = 0usize;
             let mut exh_checked = 0usize;
             let mut s_exact = 0usize;
             let mut s_subs_sum = 0usize;
-            let mut s_depth_sum = 0usize;
+            let mut s_sz_sum = 0usize;
             let mut u_exact = 0usize;
             let mut u_subs_sum = 0usize;
-            let mut u_depth_sum = 0usize;
+            let mut u_sz_sum = 0usize;
             for pl in &plans {
                 let mr = verify_plan_minimality(pl);
-                dep_sum += mr.dependency_depth as f64;
+                dep_sum += mr.critical_path_depth as f64;
+                wid_sum += mr.parallel_width as f64;
+                work_sum += mr.total_work as f64;
                 p_sum += mr.closure_precision;
                 r_sum += mr.closure_recall;
                 if mr.exact_intervention_match {
@@ -3228,28 +3235,30 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
                         s_exact += 1;
                     }
                     s_subs_sum += mr.single_init_minimal_subsets_count;
-                    s_depth_sum += mr.single_init_min_solution_depth;
+                    s_sz_sum += mr.single_init_min_subset_size;
                     if mr.universal_transform_closure_exact_minimal {
                         u_exact += 1;
                     }
                     u_subs_sum += mr.universal_transform_minimal_subsets_count;
-                    u_depth_sum += mr.universal_transform_min_depth;
+                    u_sz_sum += mr.universal_transform_min_subset_size;
                 }
             }
             let pn = plans.len() as f64;
             let ec_f = exh_checked.max(1) as f64;
             let _ = write!(
                 min_block,
-                ",\"minimality\":{{\"checked\":{},\"generation_depth\":{d},\"avg_dependency_depth\":{:.3},\"avg_closure_precision\":{:.4},\"avg_closure_recall\":{:.4},\"exact_intervention_match_rate\":{:.4},\"exhaustive_checked\":{exh_checked},\"avg_single_init_min_depth\":{:.2},\"single_init_exact_minimal_rate\":{:.4},\"avg_single_init_subsets\":{:.2},\"avg_universal_transform_min_depth\":{:.2},\"universal_transform_exact_minimal_rate\":{:.4},\"avg_universal_transform_subsets\":{:.2}}}",
+                ",\"minimality\":{{\"checked\":{},\"generation_depth\":{d},\"avg_critical_path_depth\":{:.3},\"avg_parallel_width\":{:.3},\"avg_total_work\":{:.3},\"avg_closure_precision\":{:.4},\"avg_closure_recall\":{:.4},\"exact_intervention_match_rate\":{:.4},\"exhaustive_checked\":{exh_checked},\"avg_single_init_min_subset_size\":{:.2},\"single_init_exact_minimal_rate\":{:.4},\"avg_single_init_subsets\":{:.2},\"avg_universal_transform_min_subset_size\":{:.2},\"universal_transform_exact_minimal_rate\":{:.4},\"avg_universal_transform_subsets\":{:.2}}}",
                 plans.len(),
                 dep_sum / pn,
+                wid_sum / pn,
+                work_sum / pn,
                 p_sum / pn,
                 r_sum / pn,
                 (exact_cnt as f64) / pn,
-                if exh_checked > 0 { (s_depth_sum as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (s_sz_sum as f64) / ec_f } else { 0.0 },
                 if exh_checked > 0 { (s_exact as f64) / ec_f } else { 0.0 },
                 if exh_checked > 0 { (s_subs_sum as f64) / ec_f } else { 0.0 },
-                if exh_checked > 0 { (u_depth_sum as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (u_sz_sum as f64) / ec_f } else { 0.0 },
                 if exh_checked > 0 { (u_exact as f64) / ec_f } else { 0.0 },
                 if exh_checked > 0 { (u_subs_sum as f64) / ec_f } else { 0.0 },
             );

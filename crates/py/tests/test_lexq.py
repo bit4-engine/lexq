@@ -474,6 +474,19 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
         assert ep["domain_id"] == "lexq.world.dag_controlled"
         assert lexq.audit_episode(ep)["ok"] is True
 
+    # Edge cases: count=0, invalid view_mask, view_mask=surfaces_only, telemetry fields
+    assert "max_single_bucket_share" in rep
+    assert "by_bucket_targeted" in rep and "by_bucket_replay" in rep
+    z_eps, z_rep = lexq.generate_curriculum_episodes({"count": 0})
+    assert z_eps == [] and z_rep["total_episodes"] == 0
+    m_eps, _ = lexq.generate_curriculum_episodes({"seed": 5, "count": 4, "view_mask": "surfaces_only"})
+    assert len(m_eps) == 4 and all(not e["facts"] and not e["events"] and e["surfaces"] for e in m_eps)
+    try:
+        lexq.generate_curriculum_episodes({"view_mask": "invalid_mask"})
+        raise AssertionError("expected ValueError for invalid view_mask")
+    except ValueError:
+        pass
+
 
 if __name__ == "__main__":
     os.environ.setdefault(

@@ -98,12 +98,52 @@ with lexq.open_episode_shard("fixtures/world_episode_v1/all_families.lxep") as s
 
 ---
 
-## 7. CLI Quick Reference
+## 7. Reasoning Depth, Work, Parallelism & Minimality Terminology
+
+To prevent conflating critical-path length with total event count, `lexq` separates four orthogonal metrics (`MinimalityAuditReport` & `PerQueryReasoningMetrics`):
+
+| Metric | Meaning | Example (`ConditionalGate`, `D = 6`) |
+|---|---|---:|
+| `generation_depth` | Requested critical-path depth passed to the DAG-first generator | `6` |
+| `critical_path_depth` | Longest directed causal hop chain in `minimal_slice_for_query(0)` (`max(d_a, d_b) + 1`) | `6` |
+| `parallel_width` | Maximum number of minimal events sharing the same DAG depth layer | `2` |
+| `total_work` | Total minimal event count in the backward-closure slice (`d_a + d_b + 1`) | `8` |
+| `single_init_min_subset_size` | Minimum cardinality subset of the **episode's existing events** reproducing the concrete initial state's outcome | `8` |
+| `universal_transform_min_subset_size` | Minimum cardinality subset of the **episode's existing events** reproducing the outcome across **all valid initial states** | `8` |
+
+> **Scope Caveat:** Exhaustive `2^n` minimality (`single_init_*` and `universal_transform_*`, run whenever `event_steps <= 10`) searches strictly over **subsets of the episode's existing event sequence**, not over arbitrary external programs. On permutation-group topologies (`LinearChain`, `ForkJoin` with `S_n` swaps), shorter equivalent subsets can exist even when 1-step leave-one-out intervention necessity is 100%. On precondition-gated `ConditionalGate` topologies, both single-init and universal-transform exhaustive minimality are uniquely 100% (`1.00` subset).
+
+`lexq` also exposes:
+- `solution_strategy_hash`: coarse unordered solver-operator set signature.
+- `ordered_strategy_hash`: RLE operator order + dependency edges (`state_chain` / `branch_join` / `epistemic_fork`) + in/out-degree histograms + parallel width + connected components + non-consecutive entity revisit indicator.
+- `derivation_path_count`: memoized causal path multiplicity (capped at `64`).
+
+---
+
+## 8. DAG-First Topologies & Parametric Curriculum API
+
+`lexq-gen::curriculum` provides six architecture-neutral DAG-first topologies under `domain_id = "lexq.world.dag_controlled"`:
+- `linear_chain`, `fork_join`, `branching_tree`, `cycle_return`, `nested_epistemic`, and `conditional_gate`.
+
+The Parametric Curriculum API (`lexq-cli episode-curriculum` / `lexq.generate_curriculum_episodes(spec)`) mixes three configurable arms (`targeted_ratio`, `exploration_ratio`, `replay_ratio`):
+- **Separated signals (no `abs(prev - curr)` conflation):**
+  - `learning_progress = max(0, prev_fail_rate - fail_rate)` drives the **targeted** arm.
+  - `forgetting_rate = max(0, fail_rate - prev_fail_rate)` automatically feeds the **replay** arm (`replay_from_forgetting_episodes`).
+  - Per-arm telemetry (`by_bucket_targeted`, `by_bucket_replay`, `max_single_bucket_share`) lets callers monitor bucket concentration directly.
+- **Hard eval-set isolation:** ALWAYS enforces `PackSplit::Train` split routing across **every** episode in a group (root + counterfactual sibling) AND rejects explicit `excluded_eval_group_ids` / `excluded_eval_compound_sigs`.
+- **Sanitization:** Non-finite (`NaN` / `±Inf`) or negative ratios/rates are safely sanitized without panicking.
+
+---
+
+## 9. CLI & Verification Quick Reference
 
 ```bash
 lexq-cli episode-gen --out-dir ./out --count 60 --format both --seed 2026
 lexq-cli episode-audit ./out/episodes_shard_0000.lxep
 lexq-cli episode-eval ./out/episodes_shard_0000.lxep ./preds.jsonl
-lexq-cli episode-bench --count 100000 --shards 1 --out-dir /tmp/ep_b --adversarial
+lexq-cli episode-bench --count 100000 --shards 1 --out-dir /tmp/ep_b --adversarial --novelty-curve
+lexq-cli episode-depth-bench --topology conditional_gate --depths 2,4,6,8,16,32 --per-depth 500 --distractors 2 --verify-minimality
+lexq-cli episode-curriculum --count 2000 --spec-json '{"seed":42,"count":2000}' --out-dir /tmp/curr
 lexq-cli episode-fixture-pack --out-dir ./fixtures/world_episode_v1 --seed 2026
+python3 scripts/verify_world_episodes_independent.py
 ```

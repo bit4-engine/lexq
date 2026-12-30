@@ -157,33 +157,49 @@ pub struct FailureBucket {
     pub frozen_on_orig_rate: f64,
 }
 
+#[inline]
+fn sanitize_unit(x: f64) -> f64 {
+    if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_nonneg(x: f64) -> f64 {
+    if x.is_finite() && x > 0.0 {
+        x
+    } else {
+        0.0
+    }
+}
+
 impl FailureBucket {
     /// Strictly positive learning-progress signal `(prev_fail - curr_fail).max(0.0)`.
     /// Never conflates regression/forgetting with learning progress.
     pub fn learning_progress_signal(&self) -> f64 {
-        self.learning_progress
-            .unwrap_or_else(|| {
-                self.prev_fail_rate
-                    .map(|p| (p.clamp(0.0, 1.0) - self.fail_rate.clamp(0.0, 1.0)).max(0.0))
-                    .unwrap_or(0.0)
-            })
-            .clamp(0.0, 1.0)
+        let raw = self.learning_progress.unwrap_or_else(|| {
+            self.prev_fail_rate
+                .map(|p| (sanitize_unit(p) - sanitize_unit(self.fail_rate)).max(0.0))
+                .unwrap_or(0.0)
+        });
+        sanitize_unit(raw)
     }
 
     /// Strictly non-negative forgetting/regression signal `(curr_fail - prev_fail).max(0.0)`.
     pub fn forgetting_signal(&self) -> f64 {
-        self.forgetting_rate
-            .unwrap_or_else(|| {
-                self.prev_fail_rate
-                    .map(|p| (self.fail_rate.clamp(0.0, 1.0) - p.clamp(0.0, 1.0)).max(0.0))
-                    .unwrap_or(0.0)
-            })
-            .clamp(0.0, 1.0)
+        let raw = self.forgetting_rate.unwrap_or_else(|| {
+            self.prev_fail_rate
+                .map(|p| (sanitize_unit(self.fail_rate) - sanitize_unit(p)).max(0.0))
+                .unwrap_or(0.0)
+        });
+        sanitize_unit(raw)
     }
 
     /// Priority weight for the targeted learning arm (uses positive learning progress only).
     pub fn targeted_priority_score(&self) -> f64 {
-        let fr = self.fail_rate.clamp(0.0, 1.0);
+        let fr = sanitize_unit(self.fail_rate);
         let lp = self.learning_progress_signal();
         let staleness = 1.0 / (1.0 + self.sample_count as f64).sqrt();
         (0.50 * fr + 0.35 * lp + 0.15 * staleness).max(0.01)
@@ -191,7 +207,7 @@ impl FailureBucket {
 
     /// Priority weight for the anti-forgetting replay arm (boosts regressing skills directly).
     pub fn replay_priority_score(&self) -> f64 {
-        let fr = self.fail_rate.clamp(0.0, 1.0);
+        let fr = sanitize_unit(self.fail_rate);
         let fg = self.forgetting_signal();
         let staleness = 1.0 / (1.0 + self.sample_count as f64).sqrt();
         (0.65 * fg + 0.20 * (1.0 - fr) + 0.15 * staleness).max(0.01)
@@ -223,11 +239,11 @@ impl Default for CurriculumMixRatios {
 
 impl CurriculumMixRatios {
     pub fn normalized(self) -> (f64, f64, f64) {
-        let t = self.targeted_ratio.max(0.0);
-        let e = self.exploration_ratio.max(0.0);
-        let r = self.replay_ratio.max(0.0);
+        let t = sanitize_nonneg(self.targeted_ratio);
+        let e = sanitize_nonneg(self.exploration_ratio);
+        let r = sanitize_nonneg(self.replay_ratio);
         let sum = t + e + r;
-        if sum <= 1e-12 {
+        if sum <= 1e-12 || !sum.is_finite() {
             (0.60, 0.20, 0.20)
         } else {
             (t / sum, e / sum, r / sum)
@@ -419,6 +435,18 @@ impl CurriculumSpec {
                 other => return Err(format!("unknown split_mode: {other}")),
             };
         }
+        if let Some(s) = v.get("view_mask").and_then(JsonVal::as_str) {
+            spec.view_mask = match s.trim().to_ascii_lowercase().as_str() {
+                "full" | "" => EpisodeViewMask::FULL,
+                "surfaces_only" => EpisodeViewMask::SURFACES_ONLY,
+                "surfaces_and_spans" | "surfaces_spans" => EpisodeViewMask::SURFACES_AND_SPANS,
+                "surfaces_and_outcomes" | "surfaces_outcomes" => {
+                    EpisodeViewMask::SURFACES_AND_OUTCOMES
+                }
+                "hide_events" => EpisodeViewMask::SURFACES_AND_STATES_HIDE_EVENTS,
+                other => return Err(format!("unknown view_mask: {other}")),
+            };
+        }
         spec.excluded_eval_group_ids = parse_u64_set(&v, "excluded_eval_group_ids");
         spec.excluded_eval_compound_sigs = parse_u64_set(&v, "excluded_eval_compound_sigs");
         Ok(spec)
@@ -438,14 +466,17 @@ pub struct CurriculumBatchReport {
     pub unique_solution_strategies: usize,
     pub unique_ordered_strategies: usize,
     pub avg_per_query_causal_depth: f64,
+    pub max_single_bucket_share: f64,
     pub by_topology: BTreeMap<String, usize>,
     pub by_bucket: BTreeMap<String, usize>,
+    pub by_bucket_targeted: BTreeMap<String, usize>,
+    pub by_bucket_replay: BTreeMap<String, usize>,
     pub by_depth: BTreeMap<usize, usize>,
 }
 
 impl CurriculumBatchReport {
     pub fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(640);
         out.push_str("{\"total_episodes\":");
         out.push_str(&self.total_episodes.to_string());
         out.push_str(",\"targeted_episodes\":");
@@ -467,8 +498,8 @@ impl CurriculumBatchReport {
         out.push_str(",\"unique_ordered_strategies\":");
         out.push_str(&self.unique_ordered_strategies.to_string());
         out.push_str(&format!(
-            ",\"avg_per_query_causal_depth\":{:.3}",
-            self.avg_per_query_causal_depth
+            ",\"avg_per_query_causal_depth\":{:.3},\"max_single_bucket_share\":{:.4}",
+            self.avg_per_query_causal_depth, self.max_single_bucket_share
         ));
         out.push_str(",\"by_topology\":{");
         for (i, (k, v)) in self.by_topology.iter().enumerate() {
@@ -481,6 +512,24 @@ impl CurriculumBatchReport {
         }
         out.push_str("},\"by_bucket\":{");
         for (i, (k, v)) in self.by_bucket.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, k);
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str("},\"by_bucket_targeted\":{");
+        for (i, (k, v)) in self.by_bucket_targeted.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, k);
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str("},\"by_bucket_replay\":{");
+        for (i, (k, v)) in self.by_bucket_replay.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -502,10 +551,21 @@ impl CurriculumBatchReport {
     }
 }
 
+/// Depth, parallelism, work, and subset-cardinality minimality report for a [`DagSimPlan`].
+///
+/// **Important scope note:** exhaustive `2^n` minimality (`single_init_*` and
+/// `universal_transform_*`) searches strictly over **subsets of the episode's existing events**,
+/// NOT over arbitrary external programs.
 #[derive(Debug, Clone)]
 pub struct MinimalityAuditReport {
+    /// Requested critical-path depth passed to the DAG-first generator.
     pub generation_depth: usize,
-    pub dependency_depth: u32,
+    /// Measured causal DAG critical-path length (`max` path hops in `minimal_slice_for_query(0)`).
+    pub critical_path_depth: u32,
+    /// Maximum number of concurrent minimal events sharing the same DAG depth layer.
+    pub parallel_width: u32,
+    /// Total number of minimal events in the backward-closure slice (`closure_steps.len()`).
+    pub total_work: usize,
     pub total_steps: usize,
     pub closure_steps: Vec<usize>,
     pub intervention_necessary_steps: Vec<usize>,
@@ -513,10 +573,12 @@ pub struct MinimalityAuditReport {
     pub closure_recall: f64,
     pub exact_intervention_match: bool,
     pub exhaustive_checked: bool,
-    pub single_init_min_solution_depth: usize,
+    /// Smallest existing-event subset cardinality preserving the single concrete initial state's outcome.
+    pub single_init_min_subset_size: usize,
     pub single_init_minimal_subsets_count: usize,
     pub single_init_closure_exact_minimal: bool,
-    pub universal_transform_min_depth: usize,
+    /// Smallest existing-event subset cardinality preserving ALL valid initial states' outcomes.
+    pub universal_transform_min_subset_size: usize,
     pub universal_transform_minimal_subsets_count: usize,
     pub universal_transform_closure_exact_minimal: bool,
 }
@@ -1480,7 +1542,14 @@ pub fn realize_dag_plan(
         format!("depth_{}", plan.target_depth),
     ];
     for p in &plan.extra_phenomena {
-        tags.push(p.as_str().to_owned());
+        // ConditionalGate only realizes NonCommittingGuard and CounterfactualSibling; never emit
+        // unrealized phenomenon tags that would mislead CompoundOod or downstream consumers.
+        if matches!(
+            p,
+            PhenomenonTag::NonCommittingGuard | PhenomenonTag::CounterfactualSibling
+        ) {
+            tags.push(p.as_str().to_owned());
+        }
     }
 
     for (s_idx, step) in plan.steps.iter().enumerate() {
@@ -2195,7 +2264,14 @@ fn realize_conditional_gate_plan(
         format!("depth_{}", plan.target_depth),
     ];
     for p in &plan.extra_phenomena {
-        tags.push(p.as_str().to_owned());
+        // ConditionalGate only realizes NonCommittingGuard and CounterfactualSibling; never emit
+        // unrealized phenomenon tags that would mislead CompoundOod or downstream consumers.
+        if matches!(
+            p,
+            PhenomenonTag::NonCommittingGuard | PhenomenonTag::CounterfactualSibling
+        ) {
+            tags.push(p.as_str().to_owned());
+        }
     }
 
     for (s_idx, step) in plan.steps.iter().enumerate() {
@@ -2552,14 +2628,14 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
     let ev_to_step: BTreeMap<u32, usize> =
         step_to_ev.iter().map(|(&si, &eid)| (eid, si)).collect();
 
-    let (dep_depth, closure_set): (u32, BTreeSet<usize>) = ep
+    let (critical_path_depth, parallel_width, closure_set): (u32, u32, BTreeSet<usize>) = ep
         .minimal_slice_for_query(0)
         .map(|(fp, ev_ids, _)| {
             let s = ev_ids
                 .into_iter()
                 .filter_map(|eid| ev_to_step.get(&eid).copied())
                 .collect();
-            (fp.causal_depth, s)
+            (fp.causal_depth, fp.parallel_width, s)
         })
         .unwrap_or_default();
 
@@ -2671,9 +2747,12 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
         )
     };
 
+    let total_work = closure_set.len();
     MinimalityAuditReport {
         generation_depth: plan.target_depth,
-        dependency_depth: dep_depth,
+        critical_path_depth,
+        parallel_width,
+        total_work,
         total_steps: n,
         closure_steps: closure_set.into_iter().collect(),
         intervention_necessary_steps: necessary_set.into_iter().collect(),
@@ -2681,10 +2760,10 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
         closure_recall: recall,
         exact_intervention_match,
         exhaustive_checked,
-        single_init_min_solution_depth,
+        single_init_min_subset_size: single_init_min_solution_depth,
         single_init_minimal_subsets_count,
         single_init_closure_exact_minimal,
-        universal_transform_min_depth,
+        universal_transform_min_subset_size: universal_transform_min_depth,
         universal_transform_minimal_subsets_count,
         universal_transform_closure_exact_minimal,
     }
@@ -2897,6 +2976,10 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                 0 => {
                     done_t += 1;
                     report.targeted_episodes += 1;
+                    *report
+                        .by_bucket_targeted
+                        .entry(bucket_label.clone())
+                        .or_default() += 1;
                 }
                 1 => {
                     done_e += 1;
@@ -2905,6 +2988,10 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                 _ => {
                     done_r += 1;
                     report.replay_episodes += 1;
+                    *report
+                        .by_bucket_replay
+                        .entry(bucket_label.clone())
+                        .or_default() += 1;
                     if is_forgetting_replay {
                         report.replay_from_forgetting_episodes += 1;
                     }
@@ -2923,6 +3010,12 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
     report.unique_ordered_strategies = ord_strat_set.len();
     report.avg_per_query_causal_depth = if pq_cnt > 0 {
         depth_sum as f64 / pq_cnt as f64
+    } else {
+        0.0
+    };
+    let max_b = report.by_bucket.values().copied().max().unwrap_or(0);
+    report.max_single_bucket_share = if report.total_episodes > 0 {
+        (max_b as f64) / (report.total_episodes as f64)
     } else {
         0.0
     };

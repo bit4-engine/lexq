@@ -218,7 +218,9 @@ fn conditional_gate_100pct_exhaustive_single_and_universal_minimality() {
             );
             let mrep = verify_plan_minimality(&plan);
             assert_eq!(mrep.generation_depth, depth);
-            assert_eq!(mrep.dependency_depth, depth as u32);
+            assert_eq!(mrep.critical_path_depth, depth as u32);
+            assert_eq!(mrep.total_work, mrep.closure_steps.len());
+            assert!(mrep.parallel_width >= 1);
             assert!(mrep.exact_intervention_match);
             assert!(mrep.exhaustive_checked);
             assert!(
@@ -229,13 +231,15 @@ fn conditional_gate_100pct_exhaustive_single_and_universal_minimality() {
                 mrep.universal_transform_closure_exact_minimal && mrep.universal_transform_minimal_subsets_count == 1,
                 "d={depth} dist={distractors}: {mrep:?}"
             );
+            assert_eq!(mrep.single_init_min_subset_size, mrep.total_work);
+            assert_eq!(mrep.universal_transform_min_subset_size, mrep.total_work);
         }
     }
     for &depth in &[8usize, 16, 32] {
         let mut rng = SplitMix64::from_coords(8888, depth as u32, 0, 1);
         let plan = build_dag_sim_plan(TopologyKind::ConditionalGate, depth, 2, &[], &mut rng);
         let mrep = verify_plan_minimality(&plan);
-        assert_eq!(mrep.dependency_depth, depth as u32);
+        assert_eq!(mrep.critical_path_depth, depth as u32);
         assert!(mrep.exact_intervention_match);
     }
 }
@@ -291,4 +295,124 @@ fn learning_progress_and_forgetting_separated_in_curriculum() {
         "expected regressing bucket to automatically populate replay arm: {}",
         rep.to_json_string()
     );
+    assert_eq!(
+        rep.by_bucket_targeted.values().sum::<usize>(),
+        rep.targeted_episodes
+    );
+    assert_eq!(
+        rep.by_bucket_replay.values().sum::<usize>(),
+        rep.replay_episodes
+    );
+    assert!(rep.max_single_bucket_share > 0.0 && rep.max_single_bucket_share <= 1.0);
+}
+
+#[test]
+fn hardening_edge_cases_nan_bounds_truthful_tags_and_determinism() {
+    use lexq_core::episode_bin::write_lxep_shard;
+    use lexq_gen::episode_gen::{EpisodeGenConfig, generate_episode_batch_parallel};
+
+    // 1. NaN / Inf / negative mix & bucket signals must never panic or poison reports
+    let nan_spec = CurriculumSpec {
+        seed: 9,
+        count: 20,
+        mix: CurriculumMixRatios {
+            targeted_ratio: f64::NAN,
+            exploration_ratio: f64::INFINITY,
+            replay_ratio: -1.0,
+        },
+        failure_buckets: vec![FailureBucket {
+            bucket_id: "nan_b".to_owned(),
+            target_depth: Some(4),
+            topology: Some(TopologyKind::ConditionalGate),
+            required_phenomena: vec![PhenomenonTag::BitemporalCorrection],
+            fail_rate: f64::NAN,
+            prev_fail_rate: Some(f64::NEG_INFINITY),
+            learning_progress: Some(f64::NAN),
+            forgetting_rate: Some(f64::INFINITY),
+            sample_count: 0,
+            frozen_on_orig_rate: f64::NAN,
+        }],
+        include_contrasts: false,
+        ..CurriculumSpec::default()
+    };
+    let (nan_eps, nan_rep) = generate_curriculum_episodes(&nan_spec);
+    assert_eq!(nan_eps.len(), 20);
+    assert_eq!(nan_rep.audit_failed, 0);
+    assert!(nan_rep.max_single_bucket_share.is_finite());
+
+    // 2. count=0 returns cleanly
+    let zero_spec = CurriculumSpec {
+        count: 0,
+        ..CurriculumSpec::default()
+    };
+    let (z_eps, z_rep) = generate_curriculum_episodes(&zero_spec);
+    assert!(z_eps.is_empty());
+    assert_eq!(z_rep.total_episodes, 0);
+
+    // 3. Truthful ConditionalGate tags (never emit unrealized bitemporal/source_claim tags)
+    let mut rng = SplitMix64::from_coords(77, 1, 2, 3);
+    let (cg_grp, _) = build_dag_first_world_group(
+        TopologyKind::ConditionalGate,
+        4,
+        2,
+        &[PhenomenonTag::BitemporalCorrection, PhenomenonTag::SourceClaim],
+        false,
+        50,
+        60,
+        &mut rng,
+    );
+    assert!(!cg_grp[0].compound_tags.iter().any(|t| t == "bitemporal_correction"));
+    assert!(!cg_grp[0].compound_tags.iter().any(|t| t == "source_claim"));
+
+    // 4. Boundary depths (1 and 48) + heavy distractors across all 6 topologies
+    for &topo in &TopologyKind::ALL {
+        for &(d, dist) in &[(1usize, 0usize), (48usize, 10usize)] {
+            let mut brng = SplitMix64::from_coords(333, d as u32, dist as u64, topo as u32);
+            let (grp, _) =
+                build_dag_first_world_group(topo, d, dist, &[], false, 100, 200, &mut brng);
+            let ep = &grp[0];
+            assert!(
+                audit_world_episode(ep).ok,
+                "boundary topo={} d={d} dist={dist} failed audit: {:?}",
+                topo.as_str(),
+                audit_world_episode(ep).errors
+            );
+            assert_eq!(ep.per_query_reasoning_metrics()[0].query_causal_depth, d as u32);
+        }
+    }
+
+    // 5. view_mask parsing from JSON
+    let masked_spec = CurriculumSpec::from_json_bytes(
+        br#"{"seed":5,"count":4,"view_mask":"surfaces_only","target_depth_min":2,"target_depth_max":2}"#,
+    )
+    .expect("valid view_mask JSON");
+    let (m_eps, m_rep) = generate_curriculum_episodes(&masked_spec);
+    assert_eq!(m_eps.len(), 4);
+    assert_eq!(m_rep.audit_failed, 0);
+    assert!(m_eps.iter().all(|e| e.facts.is_empty() && e.events.is_empty() && !e.surfaces.is_empty()));
+    assert!(CurriculumSpec::from_json_bytes(br#"{"view_mask":"bogus"}"#).is_err());
+
+    // 6. Curriculum determinism & Rayon thread-count invariance
+    let det_spec = CurriculumSpec {
+        seed: 2026,
+        count: 60,
+        target_depth_min: 2,
+        target_depth_max: 8,
+        distractor_count: 2,
+        ..CurriculumSpec::default()
+    };
+    let (d1, _) = generate_curriculum_episodes(&det_spec);
+    let (d2, _) = generate_curriculum_episodes(&det_spec);
+    assert_eq!(write_lxep_shard(&d1), write_lxep_shard(&d2));
+
+    let ep_cfg = EpisodeGenConfig {
+        seed: 2026,
+        count: 100,
+        ..EpisodeGenConfig::default()
+    };
+    let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let p4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let b1 = p1.install(|| generate_episode_batch_parallel(&ep_cfg, false, None, None));
+    let b4 = p4.install(|| generate_episode_batch_parallel(&ep_cfg, false, None, None));
+    assert_eq!(write_lxep_shard(&b1), write_lxep_shard(&b4));
 }
