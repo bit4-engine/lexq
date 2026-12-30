@@ -18,18 +18,18 @@ Verified independently by `scripts/verify_world_episodes_independent.py` (`988/9
 | File | SHA-256 |
 |---|---|
 | `manifest.json` | `306332ed8a2e844693d555df28a8259e4edae249822528fc4c9f77907075c8af` |
-| `all_families.jsonl` | `432fcd08872768b296122545de828cde32d2fa8453673e80fa665a4868e1b078` |
-| `all_families.lxep` | `f9a3869085c3f9e76ef7f11b0fa1506288b7b7a68745567d5cc5c377b09aefe8` |
-| `stage2d_curriculum.jsonl` | `83872df99ffbe080a812cb7a911650289400aa04249210c581b464557a59244f` |
-| `stage2d_curriculum.lxep` | `23d7a663ff53bc788c555ad7a2397f1dc2177d4532e0015934b9951f635ce2a8` |
-| `masked_views/surfaces_only.jsonl` | `3dba002b78a3fdf670e96cc25b973d2f8707a94117ddaa6e16c78b435030dcba` |
-| `masked_views/surfaces_and_spans.jsonl` | `6ac81fe57882a1446d2336f044e7b57a5800b2de467d78c5e89be7be16a38736` |
-| `masked_views/surfaces_and_outcomes.jsonl` | `726eb944eaa9d7a11d659001bb2230de14a0d31a37e6fb2efcf5b007334d5a8b` |
-| `masked_views/hide_events.jsonl` | `46c8cace2674642eb5fd28d223b03f3458eb72432f53ae3e35e37c638ad63dae` |
-| `compound_ood/train.jsonl` | `4adab1eedb4cc7b976dfadf3845d0295b769bde45a3f33a6c013e3d8c97716ab` |
-| `compound_ood/train.lxep` | `5922fb7ee392badf300959b69c5e5bcde41822f01d3048ccd6cc94ba6525a3da` |
-| `compound_ood/eval_ood.jsonl` | `f52677e6ea02569803a2ecb4bbfcb82efe4d0f68a8e9a172cc6a92637a608010` |
-| `compound_ood/eval_ood.lxep` | `c2b73082bb1eb81d7069e9f6ff7c0993b30682d3e3a8f11980da0e74926ab462` |
+| `all_families.jsonl` | `f75b9b5e04c1c9c693825900d1955a7477f208051b8f68567f88dcc5d26286fe` |
+| `all_families.lxep` | `1cfe07277b72c677dc4813b43bc17104f70462ef47f7503370117e8ae855573b` |
+| `stage2d_curriculum.jsonl` | `c329c834502be326bd4cfaebd796355c6cf66aa8fbef5b326868ea1b082f18b3` |
+| `stage2d_curriculum.lxep` | `19c789864b5780b3da769c54781b0b94cf145d05429cff48c96328fbf223d70f` |
+| `masked_views/surfaces_only.jsonl` | `f21f5598f687af684531dcdefeaf4a071e9a241ddcd5408d3a689e2a313b3a71` |
+| `masked_views/surfaces_and_spans.jsonl` | `a09cb91c08106d8549a91ad67e83fa8cfec0ae6da5525d03817115a7c8c077f7` |
+| `masked_views/surfaces_and_outcomes.jsonl` | `ecc43f08e47c7a80bcd2edd9626c89d6e01a719bbb40f46b033e706eded82081` |
+| `masked_views/hide_events.jsonl` | `cfd601ac13c5d758ee394ffb8d40ea0c3d34e800472cd38427fcc02422a41c5b` |
+| `compound_ood/train.jsonl` | `6bb8cae31790c2d9a0be20795739d6e09ca599af6088200c5e4e647dff121548` |
+| `compound_ood/train.lxep` | `8cda56b68c93b6a9827e47e6593d653fef1714504c5d2599b7e614aa57222be8` |
+| `compound_ood/eval_ood.jsonl` | `4ff9e4d269a8473d209488b2c90101a117217d5486fe3f54e9f46ee7812d62bf` |
+| `compound_ood/eval_ood.lxep` | `09eff8437f52712483bc60e4c21a4ee699ff836a41ac450ec4ef18fbeaf7eba4` |
 | `compound_ood/split_audit.json` | `ed72642ffb278cad8c383e336848ccffc88a0536060b7edcbda07cd0fd298e95` |
 
 Stage 2D Compound OOD guarantees: `train = 60 groups` (`121` episodes), `eval_ood = 19 groups` (`30` episodes), `group_overlap = 0`, `compound_overlap = 0`, **`all_episode_compound_overlap = 0`**, `32/32` root atomic tags (`37` total incl. sibling tags) covered in train.

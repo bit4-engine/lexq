@@ -42,7 +42,7 @@ impl TrVowelClass {
 
 #[inline]
 const fn is_voiceless_consonant(ch: char) -> bool {
-    matches!(ch, 'f' | 's' | 't' | 'k' | 'ç' | 'ş' | 'h' | 'p')
+    matches!(ch, 'f' | 's' | 't' | 'k' | 'ç' | 'ş' | 'h' | 'p' | 'x')
 }
 
 #[inline]
@@ -81,6 +81,23 @@ pub fn classify_final_phonology(word: &str) -> (TrVowelClass, bool, bool) {
 
     let lower = tr_to_lowercase(trimmed);
     let last_word = lower.split_whitespace().last().unwrap_or(lower.as_str());
+
+    // Spoken Turkish phonology for foreign proper nouns with silent final 'e' or '-x' (/ks/).
+    match last_word {
+        "alice" | "beatrice" | "maurice" | "grace" | "chase" | "kate" | "jake" | "blake" => {
+            return (TrVowelClass::FrontUnrounded, false, true);
+        }
+        "bruce" | "luke" => return (TrVowelClass::BackRounded, false, true),
+        "mike" => return (TrVowelClass::BackUnrounded, false, true),
+        "claire" | "jane" | "steve" | "dave" | "george" => {
+            return (TrVowelClass::FrontUnrounded, false, false);
+        }
+        "charles" | "james" => return (TrVowelClass::FrontUnrounded, false, true),
+        "felix" | "alex" => return (TrVowelClass::FrontUnrounded, false, true),
+        "max" => return (TrVowelClass::BackUnrounded, false, true),
+        _ => {}
+    }
+
     let last_alpha = last_word.chars().rev().find(|c| c.is_alphabetic());
     let ends_vowel = last_alpha.is_some_and(|c| vowel_class_of(c).is_some());
     let ends_voiceless = last_alpha.is_some_and(is_voiceless_consonant);

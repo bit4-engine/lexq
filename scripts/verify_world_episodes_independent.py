@@ -484,10 +484,18 @@ def verify_fresh_batch_invariants(episodes: list[dict[str, Any]], label: str) ->
             # 3. Turkish morphology sanity
             if surf["lang"] == "tr":
                 txt = surf["text"]
+                silent_e_front = {
+                    "alice", "grace", "beatrice", "maurice", "chase", "claire",
+                    "kate", "jane", "jake", "blake", "steve", "dave", "george",
+                }
                 assert not bad_common_apos.search(txt), f"{label}: bogus TR common-noun apostrophe in {txt!r}"
                 for nm in bad_gen.findall(txt):
-                    assert nm[-1].lower() in ("e", "i"), f"{label}: wrong TR genitive {nm}'nin"
+                    assert nm[-1].lower() in ("e", "i") and nm.lower() not in silent_e_front, (
+                        f"{label}: wrong TR genitive {nm}'nin"
+                    )
                 for nm in bad_dat.findall(txt):
+                    if nm.lower() in silent_e_front:
+                        continue
                     last_ch = nm[-1].lower()
                     last_v = next((c for c in reversed(nm) if c in vowels), "e")
                     assert last_ch not in vowels and last_v not in back_vowels, (

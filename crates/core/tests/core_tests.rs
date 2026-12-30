@@ -332,6 +332,9 @@ fn test_tr_morph_multiword_loanwords_and_actors() {
         ("Defne", "Defne'nin", "Defne'ye", "Defne'den", "Defne'de", "Defne'yle"),
         ("Kaan", "Kaan'ın", "Kaan'a", "Kaan'dan", "Kaan'da", "Kaan'la"),
         ("Sena", "Sena'nın", "Sena'ya", "Sena'dan", "Sena'da", "Sena'yla"),
+        ("Alice", "Alice'in", "Alice'e", "Alice'ten", "Alice'te", "Alice'le"),
+        ("Grace", "Grace'in", "Grace'e", "Grace'ten", "Grace'te", "Grace'le"),
+        ("Felix", "Felix'in", "Felix'e", "Felix'ten", "Felix'te", "Felix'le"),
     ];
     for (name, gen_exp, dat, abl, loc, com) in actor_cases {
         assert_eq!(tr_genitive(name, true), gen_exp, "gen({name})");

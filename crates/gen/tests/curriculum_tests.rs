@@ -1043,10 +1043,16 @@ fn all_11_fixes_grammar_cond_join_roles_mid_state_tr_antirecency_and_coverage() 
         }
         if en_s.style_tags.iter().any(|t| t == "pro_drop") {
             assert!(
-                !tr.contains("onunla birbirine") && !tr.contains("onunla karşılıklı"),
-                "reciprocal verb leaked into TR pro_drop: {tr}"
+                !tr.contains("onunla birbirine")
+                    && !tr.contains("onunla karşılıklı")
+                    && !tr.contains("onunla takas yap"),
+                "unnatural verb leaked into TR pro_drop: {tr}"
             );
         }
+        assert!(
+            !tr.contains("Alice'nin") && !tr.contains("Grace'nin"),
+            "orthographic silent-e suffix leaked into TR: {tr}"
+        );
         for ev in &ep.events {
             if ev.relation == "cond_join" {
                 let rnames: BTreeSet<&str> = ev.roles.iter().map(|(k, _)| k.as_str()).collect();

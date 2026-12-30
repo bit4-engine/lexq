@@ -1737,7 +1737,7 @@ fn render_swap_sentence(
         ("değiştirdi", "değiştirmedi", "değiştirmeyi planladı", "değiştirebilir"),
         ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir"),
         ("trampa etti", "trampa etmedi", "trampa etmeyi planladı", "trampa edebilir"),
-        ("takas yaptı", "takas yapmadı", "takas yapmayı planladı", "takas yapabilir"),
+        ("değişti", "değişmedi", "değişmeyi planladı", "değişebilir"),
     ];
     let vi = if opts.lexical_verbs {
         (opts.verb_seed.wrapping_add(content_key)) % EN_VERBS.len()
