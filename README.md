@@ -11,9 +11,10 @@
 
 Compact edge models (such as 1.58-bit, 0-KV DeltaNet **Bit4** architectures) fail under bloated multi-thousand-token `<think>` monologues and get corrupted by off-pillar PRM reward hacking. `lexq` replaces LLM-as-a-judge pipelines with:
 
-1. **Backwards `O(1)` Synthetic Data Factory (`lexq-gen`):** Compiles Wikidata, English Wikipedia Leads, WordNet 3.1, Kaikki, and ConceptNet into a single zero-copy `xxh3_64`-checksummed CSR binary pack (`lexq-ingest`), generating snapshot-verified reasoning traces across **4 Pillars × 18 Families** and **18 distinct domain skins**, with full Markovian `0-KV` entity-state checkpoints, multi-schema JSON, multi-format RAG/KV outputs, progressive **P-Stage 0–4** synthetic pretraining (`stage0`..`stage4`) with companion `.verify.jsonl[.zst]` manifests, and deterministic `--split train|eval` holdout isolation.
+1. **Backwards `O(1)` Synthetic Data Factory (`lexq-gen`):** Compiles Wikidata, Wikipedia Leads (EN + TR), WordNet 3.1, Kaikki, and ConceptNet into a single zero-copy `xxh3_64`-checksummed CSR binary pack (`lexq-ingest`), generating snapshot-verified reasoning traces across **4 Pillars × 18 Families** (native **EN + TR** with `tr_morph` vowel harmony & foreign silent-`e`/`-x` phonology, plus QID-aligned EN↔TR cross-topic lessons via `lesson-gen`) and **18 distinct domain skins**, with full Markovian `0-KV` entity-state checkpoints, multi-schema JSON, multi-format RAG/KV outputs, progressive **P-Stage 0–4** synthetic pretraining (`stage0`..`stage4`) with companion `.verify.jsonl[.zst]` manifests, and deterministic `--split train|eval` holdout isolation.
 2. **Default-Deny Anti-Reward-Hacking Verifier & 3-Axis PRM (`lexq-verify`):** Validates responses across **11 `VerifierSpec` variants** in microseconds, rejects `<think>`, JSON-escaped `\u003cthink\u003e`, `\boxed{}`, negation traps (`not Paris`), whole-passage copies, non-Latin scripts, and dense non-EN prose — capping wrong-outcome PRM credit at `<= 0.02` — while cleanly supporting **Latin-1 + Latin Extended-A** proper nouns (`München`, `François`, `København`, `Łódź`, `Dvořák`, `Erdoğan`) and **SI symbols** (`µ μ Ω Ω ° ± ² ³`).
 3. **Diagnostic Tutor & Mastery Exam (`coach` / `lexq.tutor.MasteryExamSession`):** Diagnoses concrete constraint/schema/format failures (`<= 30` words, `answer_leaked == false`), checks transfer on `K=6` unseen tutor-free drills (`pass = min(0.05, 0.35/K)`, symmetric fail `-2 × pass`), and gates offline NLL distillation (`distill_records`, Turn-1 fails/hints stripped) strictly on `PASSED_MASTERY` (or clean 1st-try `PASSED_CLEAN`).
+4. **Architecture-Agnostic `WorldEpisode` v1 / `.lxep` & Stage 2D Curriculum (`episode-*`):** Generates grounded worlds with orthogonal semantic/epistemic axes, bitemporal intervals, dynamic nested observer beliefs, exact/bounded EIG traces, 6 DAG-first controlled-depth topologies, Stage 2D orthogonal variance (6 EN+TR syntactic styles, BoW-invariant `order_perm`, 6-topology `equifinal`, calibrated `0:50%/1:25%/2:25%` `anti_recency_tail_swaps`), and zero-copy `.lxep` shards — imposing zero downstream opcodes, registers, or VM format.
 
 ---
 
@@ -21,13 +22,13 @@ Compact edge models (such as 1.58-bit, 0-KV DeltaNet **Bit4** architectures) fai
 
 | Crate | Path | `unsafe` Policy | Responsibility |
 | --- | --- | --- | --- |
-| `lexq-core` | `crates/core` | `isolated (mmap only)` | Zero-copy CSR `KnowledgePack`, `from_bytes()` WASM loader, Hinnant BCE calendar, SI rational units, SplitMix64, EN + Latin-A + SI allowlist |
-| `lexq-ingest` | `crates/ingest` | `forbid` | Streaming compiler for Wikidata, Wikipedia leads, WordNet 3.1, Kaikki, and ConceptNet |
-| `lexq-verify` | `crates/verify` | `forbid` | Anti-reward-hacking `VerifierSpec` engine, default-deny 3-axis PRM, and `<= 30w` Zero-Token-Leak Coach |
-| `lexq-gen` | `crates/gen` | `forbid` | `PackGenIndex`, 18-family RLVR/Pretrain generators across 18 skins, Rayon streaming, curriculum/tier/family filters, deduped drill generator |
-| `lexq-wasm` | `crates/wasm` | `allow (FFI)` | `wasm-bindgen` browser runtime with embedded demo pack (`~210 KiB` gzipped) |
-| `lexq-py` | `crates/py` | `allow (FFI)` | C-ABI + `ctypes` Python wrapper (`pip install -e crates/py`), `audit_dataset`, `split="train|eval"` cache, & `MasteryExamSession` |
-| `lexq-cli` | `crates/cli` | `forbid` | Unified CLI: `ingest`, `gen`, `verify`, `prm`, `bench`, `eval-set`, `eval-score`, `filter`, `audit`, `coach`, `pack-info` |
+| `lexq-core` | `crates/core` | `isolated (mmap only)` | Zero-copy CSR `KnowledgePack`, `from_bytes()` WASM loader, `WorldEpisode` v1 / `.lxep` codec, `tr_morph` (EN+TR morphology + spoken foreign `-e`/`-x`), Hinnant BCE calendar, SI rational units, SplitMix64 |
+| `lexq-ingest` | `crates/ingest` | `forbid` | Streaming compiler for Wikidata, EN+TR Wikipedia leads/sections, WordNet 3.1, Kaikki, and ConceptNet |
+| `lexq-verify` | `crates/verify` | `forbid` | Anti-reward-hacking `VerifierSpec` engine, default-deny 3-axis PRM, `<= 30w` Zero-Token-Leak Coach, `audit_world_episode`, anchored alpha-equivalence & strict Twin Probe |
+| `lexq-gen` | `crates/gen` | `forbid` | `PackGenIndex`, 18-family EN+TR generators, cross-topic `lesson-gen`, 6 DAG-first topologies, Stage 2D orthogonal variance, Parametric Curriculum API, Rayon streaming |
+| `lexq-wasm` | `crates/wasm` | `allow (FFI)` | `wasm-bindgen` browser runtime with embedded demo pack (`~221 KiB` gzipped) |
+| `lexq-py` | `crates/py` | `allow (FFI)` | C-ABI + `ctypes` Python wrapper (`pip install -e crates/py`), `audit_dataset`, `MasteryExamSession`, `open_episode_shard`, `generate_curriculum_episodes`, `verify_semantic_state`, `score_twin_probe` |
+| `lexq-cli` | `crates/cli` | `forbid` | Unified CLI: `ingest`, `gen`, `lesson-gen`, `verify`, `prm`, `bench`, `eval-set`, `eval-score`, `filter`, `audit`, `coach`, `pack-info`, `episode-{gen,audit,eval,bench,depth-bench,curriculum,fixture-pack}` |
 
 ---
 
@@ -147,23 +148,31 @@ distill_batch = session.distill_records
 
 ---
 
-## WorldEpisode & `.lxep` (Architecture-Agnostic Semantic Universe)
+## `WorldEpisode` v1, `.lxep` & Stage 2D (Architecture-Agnostic Semantic Universe)
 
-`WorldEpisode` (`schema_version = 1`) exports grounded worlds, orthogonal semantic/epistemic axes (`Polarity`, `Modality`, `Tense`, `Evidentiality`, `EpistemicStatus`, `SourceReliability`), bitemporal intervals (`valid_from`/`valid_until` and `recorded_from`/`recorded_until`), observer visibility/observation/belief separation (with 2nd-order nesting), exact-or-bounded `InfoGainTrace` (world + target EIG, query cost, minimal UNSAT core), bilingual EN+TR surfaces with UTF-8 byte spans, and linked contrast siblings sharing a single `episode_group_id`. It imposes no downstream opcodes, registers, or VM format.
+`WorldEpisode` (`schema_version = 1`) exports grounded worlds, orthogonal semantic/epistemic axes (`Polarity`, `Modality`, `Tense`, `Evidentiality`, `EpistemicStatus`, `SourceReliability`), bitemporal intervals (`valid_from`/`valid_until` and `recorded_from`/`recorded_until`), observer visibility (`{"kind": "agents", "ids": [...]}`), observation, and dynamic nested belief tracking (including post-private global swaps via `EpistemicStatus::AgentBelief`), exact-or-bounded `InfoGainTrace` (world + target EIG, query cost, minimal UNSAT core), bilingual EN+TR surfaces with UTF-8 byte spans, and linked contrast siblings sharing a single `episode_group_id`. It imposes no downstream opcodes, registers, or VM format.
+
+- **Specs & Handoff:** [docs/WORLD_EPISODE_INTEGRATION_SPEC.md](docs/WORLD_EPISODE_INTEGRATION_SPEC.md) · [docs/MAYA_INTEGRATION_HANDOFF.md](docs/MAYA_INTEGRATION_HANDOFF.md)
+- **Stage 2D Orthogonal Variance & DAG-First Topologies:** 6 controlled-depth topologies (`linear_chain`, `fork_join`, `branching_tree`, `cycle_return`, `nested_epistemic`, `conditional_gate`), 6 EN+TR syntactic styles (`canonical`, `passive`, `inverted`, `object_fronted`, `pronoun_coref`, `pro_drop`), BoW-invariant `order_perm`, 6-topology `equifinal`, and calibrated `(0: 50%, 1: 25%, 2: 25%)` `anti_recency_tail_swaps` eliminating both positive and inverse recency shortcuts.
+- **Fixture Packs:** Recommended clean Stage 2D pack [`fixtures/world_episode_stage2d_v1/`](fixtures/world_episode_stage2d_v1/README.md) (`all_episode_compound_overlap == 0`, `32/32` root atomic tags covered); frozen legacy [`fixtures/world_episode_v1/`](fixtures/world_episode_v1/README.md) preserved untouched for backward compatibility.
 
 ```bash
 # Generate JSONL + zero-copy .lxep binary shards across all 6 families
 lexq-cli episode-gen --out-dir ./data/episodes --count 60 --format both --seed 2026
 
-# Audit both JSONL and .lxep shards
-lexq-cli episode-audit ./data/episodes/episodes_shard_0000.jsonl
+# Audit both JSONL and .lxep shards & evaluate via anchored alpha-equivalence + strict Twin Probe
 lexq-cli episode-audit ./data/episodes/episodes_shard_0000.lxep
-
-# Evaluate predictions using anchored alpha-equivalence + strict Twin Probe
 lexq-cli episode-eval ./data/episodes/episodes_shard_0000.lxep ./preds.jsonl
+
+# Generate failure-driven Stage 2D curriculum or clean versioned fixture pack
+lexq-cli episode-curriculum --count 200 --depths 2,4,6 --distractors 2 --anti-recency --order-perm --equifinal --out-dir ./data/curr
+lexq-cli episode-fixture-pack --stage2d --out-dir ./fixtures/world_episode_stage2d_v1 --seed 2027
+
+# Independent pure-Python cross-verifier (988 episodes, 296 counterfactual pairs, shortcut audit gate)
+python3 scripts/verify_world_episodes_independent.py
 ```
 
-In Python, `lexq.open_episode_shard(path)` provides zero-copy `mmap` + `memoryview` index inspection (`index_entry`, `raw_record_view`, `group_indices`) alongside `generate_episodes`, `audit_episode`, `verify_semantic_state`, and `score_twin_probe`.
+In Python, `lexq.open_episode_shard(path)` provides zero-copy `mmap` + `memoryview` index inspection (`index_entry`, `raw_record_view`, `group_indices`) alongside `generate_episodes`, `generate_curriculum_episodes`, `audit_episode`, `verify_semantic_state`, and `score_twin_probe`.
 
 ---
 

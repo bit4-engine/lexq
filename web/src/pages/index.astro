@@ -12,13 +12,13 @@ const wasmGzKib = (gzipSync(wasmBytes).length / 1024).toFixed(1);
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const crates = [
-  { name: 'lexq-core', path: 'crates/core', unsafeMode: 'isolated (mmap only)', role: 'Zero-copy KnowledgePack CSR reader, from_bytes() WASM loader, 4 pillars / 18 families, Hinnant BCE calendar, SI rational units, SplitMix64, EN + Latin-A allowlist' },
-  { name: 'lexq-ingest', path: 'crates/ingest', unsafeMode: 'forbid', role: 'Streaming compiler ingesting Wikidata, Wikipedia leads, WordNet 3.1, Kaikki, and ConceptNet into a single xxh3_64-checksummed pack' },
-  { name: 'lexq-verify', path: 'crates/verify', unsafeMode: 'forbid', role: 'Anti-reward-hacking VerifierSpec engine (11 specs), 3-axis PRM, and zero-answer-token-leak Diagnostic Tutor (<=30w) + TutorRewardConfig' },
-  { name: 'lexq-gen', path: 'crates/gen', unsafeMode: 'forbid', role: 'O(1) PackGenIndex + 18-family RLVR & P-Stage 0-4 pretrain generators, full Markovian 0-KV state traces, --split train/eval isolation, and deduped drills' },
+  { name: 'lexq-core', path: 'crates/core', unsafeMode: 'isolated (mmap only)', role: 'Zero-copy KnowledgePack CSR reader, from_bytes() WASM loader, WorldEpisode v1 / .lxep codec, tr_morph (EN+TR + silent-e/-x phonology), Hinnant BCE calendar, SI rational units, SplitMix64' },
+  { name: 'lexq-ingest', path: 'crates/ingest', unsafeMode: 'forbid', role: 'Streaming compiler ingesting Wikidata, EN+TR Wikipedia leads/sections, WordNet 3.1, Kaikki, and ConceptNet into a single xxh3_64-checksummed pack' },
+  { name: 'lexq-verify', path: 'crates/verify', unsafeMode: 'forbid', role: 'Anti-reward-hacking VerifierSpec engine (11 specs), 3-axis PRM, <=30w Zero-Token-Leak Coach, audit_world_episode, anchored alpha-equivalence & strict Twin Probe' },
+  { name: 'lexq-gen', path: 'crates/gen', unsafeMode: 'forbid', role: 'O(1) PackGenIndex, 18-family EN+TR generators, cross-topic lesson-gen, 6 DAG-first topologies, Stage 2D orthogonal variance & Parametric Curriculum API' },
   { name: 'lexq-wasm', path: 'crates/wasm', unsafeMode: 'allow (FFI)', role: `wasm-bindgen browser sandbox with embedded demo KnowledgePack (${wasmGzKib} KiB gzipped)` },
-  { name: 'lexq-py', path: 'crates/py', unsafeMode: 'allow (FFI)', role: 'C-ABI + Python ctypes wrapper (split & audit_dataset parity) + PASSED_MASTERY-gated MasteryExamSession' },
-  { name: 'lexq-cli', path: 'crates/cli', unsafeMode: 'forbid', role: 'Unified CLI: ingest, gen, verify, prm, bench, filter, audit (--mode pretrain), eval-set, eval-score (95% CI), pack-info, and coach' },
+  { name: 'lexq-py', path: 'crates/py', unsafeMode: 'allow (FFI)', role: 'C-ABI + Python ctypes wrapper, audit_dataset, MasteryExamSession, open_episode_shard, generate_curriculum_episodes, verify_semantic_state & score_twin_probe' },
+  { name: 'lexq-cli', path: 'crates/cli', unsafeMode: 'forbid', role: 'Unified CLI: ingest, gen, lesson-gen, verify, prm, bench, filter, audit, eval-set, eval-score, pack-info, coach & episode-{gen,audit,eval,bench,depth-bench,curriculum,fixture-pack}' },
 ];
 
 const pillarCards = [
@@ -102,6 +102,7 @@ const bibtex = `@software{bit4_lexq_2026,
         <a href={`${base}/studio`} class="hover:text-[var(--ink)] transition-colors font-semibold text-[var(--emerald)]">Studio</a>
         <a href="#architecture" class="hover:text-[var(--ink)] transition-colors">Architecture</a>
         <a href="#verification" class="hover:text-[var(--ink)] transition-colors">Tutor &amp; RLVR</a>
+        <a href="#world-episode" class="hover:text-[var(--ink)] transition-colors">WorldEpisode</a>
         <a href="#benchmarks" class="hover:text-[var(--ink)] transition-colors">Benchmarks</a>
         <a href="#quickstart" class="hover:text-[var(--ink)] transition-colors">Quickstart</a>
       </nav>
@@ -142,7 +143,7 @@ const bibtex = `@software{bit4_lexq_2026,
         </h1>
 
         <p class="text-base sm:text-lg leading-relaxed text-[var(--ink-muted)] max-w-3xl">
-          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> models, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, snapshot-verified reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>—replacing unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT with bounded &le;28w verifiable checkpoints, and training models via a <strong class="font-medium text-[var(--ink)]">Remediation &amp; Mastery Exam</strong> loop compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
+          Purpose-built for <strong class="font-medium text-[var(--ink)]">Bit4 (1.58-bit, 0-KV DeltaNet)</strong> and cognitive-frontend research, <code class="font-mono-code text-sm text-[var(--ink)]">lexq</code> synthesizes deterministic, snapshot-verified bilingual (<strong class="font-medium text-[var(--ink)]">EN + TR</strong>) reasoning traces across <strong class="font-medium text-[var(--ink)]">4 Pillars &amp; 18 Families</strong>, cross-topic <code class="font-mono-code text-xs">lesson-gen</code> curricula, and an architecture-agnostic <strong class="font-medium text-[var(--ink)]"><code class="font-mono-code text-xs">WorldEpisode</code> v1 / <code class="font-mono-code text-xs">.lxep</code> / Stage 2D</strong> semantic universe—compiled to <strong class="font-medium text-[var(--ink)]">{wasmGzKib} KiB gzipped WebAssembly</strong>.
         </p>
 
         <div class="flex flex-wrap items-center gap-3 pt-1">
@@ -215,7 +216,7 @@ const bibtex = `@software{bit4_lexq_2026,
           Abstract
         </div>
         <p class="text-sm sm:text-[15px] leading-relaxed text-[var(--ink)]">
-          Training compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires snapshot-verified English reasoning across logic, linguistics, factual arithmetic, and grounded retrieval—banning unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT bloat and <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> wrappers in favor of bounded &le;28w verifiable full-state Markovian checkpoints (<code class="font-mono-code text-xs">Step 1:</code>, <code class="font-mono-code text-xs">Assign:</code>). <code class="font-mono-code text-xs">lexq</code> compiles five structured sources (Wikidata, Wikipedia Leads, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack (with Latin-1 + Latin Extended-A names and SI symbols <code class="font-mono-code text-xs">µ Ω ° ± ² ³</code>), supports staged <strong>P-Stage 0–4</strong> synthetic pretraining with <code class="font-mono-code text-xs">--split train|eval</code> holdout isolation and companion <code class="font-mono-code text-xs">.verify.jsonl</code> audit manifests, and scores OOD benchmarks with Bootstrap 95% confidence intervals. In the budgeted <em>Diagnostic Tutor + Mastery Exam</em> loop, Turn-1 failure (−0.25) triggers a &le;30w zero-answer-token-leak structural hint, Turn-2 fix scores +0.75 (Round 2: +0.50 with no second −0.25, hard-capped at <code class="font-mono-code text-xs">max_remediation_rounds=2</code>), and <em>K=6 tutor-free drills</em> score <code class="font-mono-code text-xs">+0.05</code> pass / symmetric <code class="font-mono-code text-xs">−2×pass</code> fail (+0.80 at K=6, &le;+0.85 cap) as <strong>multi-turn RL / curriculum telemetry</strong>. Offline NLL distillation (<code class="font-mono-code text-xs">distill_records</code>) prevents tutor dependency structurally by <strong>stripping Turn-1 fails/hints</strong> and staging records strictly until <code class="font-mono-code text-xs">PASSED_MASTERY</code>.
+          Training compact <code class="font-mono-code text-xs">Bit4</code> (0-KV DeltaNet) models requires snapshot-verified <strong>EN + TR</strong> reasoning across logic, linguistics, factual arithmetic, and grounded retrieval—banning unbounded <code class="font-mono-code text-xs">&lt;think&gt;</code> CoT bloat and <code class="font-mono-code text-xs">\boxed&#123;&#125;</code> wrappers in favor of bounded &le;28w verifiable full-state Markovian checkpoints (<code class="font-mono-code text-xs">Step 1:</code>, <code class="font-mono-code text-xs">Assign:</code>). <code class="font-mono-code text-xs">lexq</code> compiles five structured sources (Wikidata, EN+TR Wikipedia Leads/Sections, WordNet 3.1, Kaikki, ConceptNet) into an <code class="font-mono-code text-xs">xxh3_64</code>-checksummed CSR pack (with <code class="font-mono-code text-xs">tr_morph</code> vowel harmony, foreign silent-<code class="font-mono-code text-xs">e</code>/<code class="font-mono-code text-xs">-x</code> phonology, Latin-1 + Latin Extended-A names, and SI symbols <code class="font-mono-code text-xs">µ Ω ° ± ² ³</code>), supports cross-topic <code class="font-mono-code text-xs">lesson-gen</code> bridges, staged <strong>P-Stage 0–4</strong> pretraining with <code class="font-mono-code text-xs">--split train|eval</code> isolation, and an architecture-agnostic <strong><code class="font-mono-code text-xs">WorldEpisode</code> v1 / <code class="font-mono-code text-xs">.lxep</code> / Stage 2D</strong> semantic universe (6 DAG-first controlled-depth topologies, calibrated <code class="font-mono-code text-xs">0:50%/1:25%/2:25%</code> anti-recency equilibrium, dynamic nested observer beliefs, and zero-leakage <code class="font-mono-code text-xs">compound_ood</code> splits). In the budgeted <em>Diagnostic Tutor + Mastery Exam</em> loop, Turn-1 failure (−0.25) triggers a &le;30w zero-answer-token-leak structural hint, Turn-2 fix scores +0.75 (Round 2: +0.50 with no second −0.25, <code class="font-mono-code text-xs">max_remediation_rounds=2</code>), and <em>K=6 tutor-free drills</em> score <code class="font-mono-code text-xs">+0.05</code> pass / symmetric <code class="font-mono-code text-xs">−2×pass</code> fail (+0.80 at K=6, &le;+0.85 cap) while offline NLL distillation (<code class="font-mono-code text-xs">distill_records</code>) strips Turn-1 fails/hints until <code class="font-mono-code text-xs">PASSED_MASTERY</code>.
         </p>
       </div>
     </section>
@@ -497,6 +498,76 @@ const bibtex = `@software{bit4_lexq_2026,
       </div>
     </section>
 
+    <!-- Architecture-Agnostic Semantic Universe: WorldEpisode v1 & Stage 2D -->
+    <section id="world-episode" class="space-y-5">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <span class="text-xs uppercase tracking-wider font-semibold text-[var(--cobalt)]">
+            Cognitive Frontend Substrate
+          </span>
+          <h2 class="font-serif-display text-2xl sm:text-3xl font-medium text-[var(--ink)] mt-0.5">
+            Architecture-Agnostic <code class="font-mono-code text-xl">WorldEpisode</code> v1, <code class="font-mono-code text-xl">.lxep</code> &amp; Stage 2D
+          </h2>
+        </div>
+        <div class="flex flex-wrap gap-2 text-xs font-mono-code">
+          <a
+            href="https://github.com/bit4-engine/lexq/blob/main/docs/WORLD_EPISODE_INTEGRATION_SPEC.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="rounded-md border border-[var(--border-hair)] bg-[var(--surface)] px-2.5 py-1 text-[var(--cobalt)] hover:border-[var(--cobalt)] transition-colors"
+          >
+            Integration Spec &rarr;
+          </a>
+          <a
+            href="https://github.com/bit4-engine/lexq/blob/main/docs/MAYA_INTEGRATION_HANDOFF.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="rounded-md border border-[var(--border-hair)] bg-[var(--surface)] px-2.5 py-1 text-[var(--emerald)] hover:border-[var(--emerald)] transition-colors"
+          >
+            Handoff &amp; SHA-256 &rarr;
+          </a>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--cobalt)]">
+            1 · Zero-Copy <code class="font-mono-code">.lxep</code> v1 &amp; Orthogonal Epistemics
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            64 B header + 40 B fixed index entries + <code class="font-mono-code text-xs">xxh3_64</code> payload checksum read via zero-copy Python <code class="font-mono-code text-xs">mmap</code>. Separates <code class="font-mono-code text-xs">Polarity</code>, <code class="font-mono-code text-xs">Modality</code>, <code class="font-mono-code text-xs">Tense</code>, <code class="font-mono-code text-xs">Evidentiality</code>, <code class="font-mono-code text-xs">EpistemicStatus</code>, bitemporal intervals (<code class="font-mono-code text-xs">valid_*</code>/<code class="font-mono-code text-xs">recorded_*</code>), exact/bounded <code class="font-mono-code text-xs">InfoGainTrace</code>, and <code class="font-mono-code text-xs">visibility: &#123;"kind":"agents","ids":[...]&#125;</code> with zero downstream VM or opcode assumptions.
+          </p>
+        </div>
+
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--emerald)]">
+            2 · 6 DAG-First Topologies &amp; Parametric Curriculum
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            Controlled-depth generation across <code class="font-mono-code text-xs">linear_chain</code>, <code class="font-mono-code text-xs">fork_join</code>, <code class="font-mono-code text-xs">branching_tree</code>, <code class="font-mono-code text-xs">cycle_return</code>, <code class="font-mono-code text-xs">nested_epistemic</code>, and <code class="font-mono-code text-xs">conditional_gate</code> (100% unique exhaustive universal minimality on D=2,4,6). Curriculum API separates <code class="font-mono-code text-xs">learning_progress</code> (targeted arm) from <code class="font-mono-code text-xs">forgetting_rate</code> (replay arm) with hard <code class="font-mono-code text-xs">PackSplit::Train</code> eval isolation.
+          </p>
+        </div>
+
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--amber)]">
+            3 · Stage 2D Orthogonal Variance &amp; Shortcut Hygiene
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            Decoupled RNG streams drive 6 EN+TR syntactic styles (incl. natural <code class="font-mono-code text-xs">pro_drop</code> and spoken foreign silent-<code class="font-mono-code text-xs">e</code>/<code class="font-mono-code text-xs">-x</code> morphology), BoW-invariant <code class="font-mono-code text-xs">order_perm</code> pairs, 6-topology <code class="font-mono-code text-xs">equifinal</code> pairs, dynamic <code class="font-mono-code text-xs">obs_belief_holder</code> tracking across post-private global swaps, and calibrated <code class="font-mono-code text-xs">(0:50%, 1:25%, 2:25%)</code> <code class="font-mono-code text-xs">anti_recency_tail_swaps</code> eliminating both positive (<code class="font-mono-code text-xs">27.0%</code>) and inverse (<code class="font-mono-code text-xs">22.3%</code>) recency shortcuts.
+          </p>
+        </div>
+
+        <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
+          <div class="font-mono-code text-xs font-semibold text-[var(--ink)]">
+            4 · Clean Fixtures &amp; Pure-Python Cross-Verification
+          </div>
+          <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
+            Clean versioned <code class="font-mono-code text-xs">fixtures/world_episode_stage2d_v1/</code> ships with <code class="font-mono-code text-xs">all_episode_compound_overlap == 0</code> and 32/32 root atomic tags covered (frozen legacy <code class="font-mono-code text-xs">world_episode_v1/</code> untouched). Audited by <code class="font-mono-code text-xs">scripts/verify_world_episodes_independent.py</code> (<strong>988/988 episodes</strong>, 296 counterfactual pairs, AFLite-style shortcut gate, <strong>101/101 Rust tests</strong>, <strong>9/9 Python tests</strong>).
+          </p>
+        </div>
+      </div>
+    </section>
+
     <!-- Measured Systems Benchmarks & Empirical Status -->
     <section id="benchmarks" class="space-y-5">
       <div>
@@ -553,6 +624,21 @@ const bibtex = `@software{bit4_lexq_2026,
                   <td class="px-4 py-2.5 text-[var(--ink)] font-semibold">lexq-ingest (5-source .pack)</td>
                   <td class="px-4 py-2.5 text-[var(--ink-muted)]">50K Wikidata · 50K leads · 20K Kaikki · 50K ConceptNet · WordNet (<code class="text-[11px]">--min-sitelinks 3</code>)</td>
                   <td class="px-4 py-2.5 text-[var(--emerald)]">27.78 MiB (29.13 MB) .pack · 0.656 s ingest</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 text-[var(--ink)] font-semibold">CompositionalWorld (1M)</td>
+                  <td class="px-4 py-2.5 text-[var(--ink-muted)]">1M episodes · structural novelty curve</td>
+                  <td class="px-4 py-2.5 text-[var(--cobalt)]">84,817 eps/s · 726,403 unique dep graphs</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 text-[var(--ink)] font-semibold">ConditionalGate (DAG-first)</td>
+                  <td class="px-4 py-2.5 text-[var(--ink-muted)]">D=2..6 (<code class="text-[11px]">distractors=2</code>) · 100% universal minimal</td>
+                  <td class="px-4 py-2.5 text-[var(--emerald)]">116K–149K eps/s · audit 2.5–10 µs p50</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 text-[var(--ink)] font-semibold">Adversarial Episode Verifier</td>
+                  <td class="px-4 py-2.5 text-[var(--ink-muted)]">1,600-case mutation matrix + 988 py cross-verify</td>
+                  <td class="px-4 py-2.5 text-[var(--emerald)]">0.0000 FA · 0.0000 FR · 0 sibling leak</td>
                 </tr>
               </tbody>
             </table>

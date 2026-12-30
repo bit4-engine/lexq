@@ -37,6 +37,9 @@ jobs:
           pip install -e crates/py --no-build-isolation
           pytest -v crates/py/tests/test_lexq.py
 
+      - name: Independent pure-Python cross-verifier (988 episodes + shortcut gate)
+        run: python3 scripts/verify_world_episodes_independent.py
+
       - name: CLI eval-set and eval-score self-check
         run: |
           ./target/release/lexq-cli eval-set --domain logic --per-family 5 --out /tmp/eval.jsonl

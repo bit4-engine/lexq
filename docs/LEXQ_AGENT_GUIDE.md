@@ -4,6 +4,8 @@
 **Target Repository:** `/Users/mapletechnologies/Desktop/big_projects/lexq` (standalone, decoupled from `qedx`)  
 **Companion Blueprint:** `docs/LEXQ_SPEC.md`
 
+> **Scope Note (Current Repo State):** This handbook covers the core 4-Pillar RLVR/SFT/Pretrain pipeline. The repository now spans **7 crates** (adding `lexq-wasm`), native bilingual **EN + TR** generation & verification (`lexq-core::tr_morph` + QID-aligned EN↔TR bridge), cross-topic lessons (`lesson-gen`), and the architecture-agnostic **`WorldEpisode` v1 / `.lxep` / Stage 2D** subsystem (`episode-*`, clean `fixtures/world_episode_stage2d_v1/` pack). See [WORLD_EPISODE_INTEGRATION_SPEC.md](WORLD_EPISODE_INTEGRATION_SPEC.md) and [MAYA_INTEGRATION_HANDOFF.md](MAYA_INTEGRATION_HANDOFF.md) for current integration contracts.
+
 This handbook is the single operational playbook for two distinct agent roles working with `lexq`:
 
 1. **Implementation Agents** building the 6-crate `lexq` Rust workspace across **strictly sequential Milestones 1 -> 2 -> 3** (with hard stop-and-verify gates that prevent cross-milestone sprawl).

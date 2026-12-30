@@ -5,6 +5,8 @@
 **Sister Parity Reference:** `qedx` / `qedx-gen v2` (read-only operational & ABI parity; zero compile-time coupling)  
 **Target Consumer:** `Bit4` (232 MB / `0-KV` context models, Pretrain Layer A/B, SFT, and GRPO/RLVR loops)
 
+> **Scope Note (Current Repo State):** This document specifies the core 4-Pillar RLVR/SFT/Pretrain architecture. The workspace has since grown to **7 crates** (adding `lexq-wasm`), native bilingual **EN + TR** support (`lexq-core::tr_morph` with spoken foreign `-e`/`-x` phonology), cross-topic lessons (`lesson-gen`), and the architecture-agnostic **`WorldEpisode` v1 / `.lxep` / Stage 2D** semantic universe (`episode-*`). For those contracts, see [WORLD_EPISODE_INTEGRATION_SPEC.md](WORLD_EPISODE_INTEGRATION_SPEC.md) and [MAYA_INTEGRATION_HANDOFF.md](MAYA_INTEGRATION_HANDOFF.md).
+
 ---
 
 ## 1. Overview, Standalone Repository & Dependency DAG

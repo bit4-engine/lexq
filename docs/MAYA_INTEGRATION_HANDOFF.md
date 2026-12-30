@@ -69,8 +69,8 @@ Compound OOD guarantees: `train = 61 groups`, `eval_ood = 13 groups`, `group_ove
 ```python
 import lexq
 
-# 1. Zero-copy mmap read over .lxep v1
-with lexq.open_episode_shard("fixtures/world_episode_v1/all_families.lxep") as shard:
+# 1. Zero-copy mmap read over .lxep v1 (clean Stage 2D pack)
+with lexq.open_episode_shard("fixtures/world_episode_stage2d_v1/stage2d_curriculum.lxep") as shard:
     for i in range(len(shard)):
         idx = shard.index_entry(i)
         with shard.raw_record_view(i) as mv:
@@ -132,7 +132,7 @@ twin = lexq.score_twin_probe(orig_ok=True, variants=variant_evals)
 `lexq` makes **no prior assumptions** about model architecture expressivity (Transformers, SSMs, negative-eigenvalue linear RNNs such as Grazzi et al. ICLR 2025, rank-`n_h` Householder models such as DeltaProduct, or MAYA). Run all five axes neutrally:
 
 1. **Invariant / Counterfactual Twin Probe:** `lexq-cli episode-eval` on EN↔TR paraphrases and polarity/modality/precondition flips (`strict_twin_pass` requires every variant to match its *own* gold).
-2. **Compound OOD Generalization:** train on `fixtures/world_episode_v1/compound_ood/train.lxep`, evaluate zero-shot on `eval_ood.lxep` (100% seen atoms, 0% seen combinations).
+2. **Compound OOD Generalization:** train on `fixtures/world_episode_stage2d_v1/compound_ood/train.lxep`, evaluate zero-shot on `eval_ood.lxep` (100% seen atoms, 0% seen combinations, `all_episode_compound_overlap = 0`).
 3. **Permutation / State-Tracking Depth Ladder (`2, 4, 8, 16, 32`):** `lexq-cli episode-depth-bench --topology linear_chain` / `cycle_return` / `fork_join` (non-shortcuttable item swaps where surface text never names the item).
 4. **Precondition-Gated Universal-Minimal Depth Ladder (`2, 4, 6, 8, 16, 32`):** `ConditionalGate` (`critical_path_depth == D`, `100%` unique minimal subset under both single-init and universal-transform `2^n` checks on `D = 2, 4, 6`).
 5. **Bitemporal & Nested Epistemic Reasoning:** `BitemporalAsOf` (`valid_at`, `recorded_at`), `AgentBelief` (stale & 2nd-order nested beliefs), and strict `SourceSupportedClaim` vs `SyntheticWorldTruth` separation.
@@ -142,13 +142,13 @@ twin = lexq.score_twin_probe(orig_ok=True, variants=variant_evals)
 ## 4. Hardening Verification Summary
 
 - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**.
-- `cargo check -p lexq-wasm`: **0 warnings**.
-- `cargo test --workspace`: **91/91 passed** (incl. adversarial verifier 1,600-case matrix **0.0000 FA / 0.0000 FR**, NaN/Inf/boundary/determinism hardening, and exact `ConditionalGate` universal minimality).
+- `cargo check -p lexq-wasm` & `wasm32-unknown-unknown` `wasm-release` build: **0 warnings** (`write_lxep_file` gated behind `#[cfg(not(target_arch = "wasm32"))]`).
+- `cargo test --workspace`: **101/101 passed** (incl. adversarial verifier 1,600-case matrix **0.0000 FA / 0.0000 FR**, NaN/Inf/boundary/determinism hardening, exact `ConditionalGate` universal minimality, calibrated `anti_recency_tail_swaps` equilibrium, and TR silent-`e`/`-x` spoken phonology).
 - `crates/py/tests/test_lexq.py`: **9/9 passed (`ALL_PYTHON_TESTS_OK`)**.
-- `scripts/verify_world_episodes_independent.py`: **519/519 episodes independently verified** (pure Python `stdlib`, zero shared Rust logic).
+- `scripts/verify_world_episodes_independent.py`: **988/988 episodes independently verified** + **296 counterfactual surface pairs** (pure Python `stdlib`, zero shared Rust logic; shortcut audit gate: `anti_recency_d0_last_swap_rate = 0.4875`, `pick_last = 0.2700`, `elim_last = 0.2225`, `linear_ranker = 0.4125`, `swap_order_blind_degree_acc = 0.2077`, `stage2d_ood_all_ep_overlap = 0`, 12/12 legacy v1 SHA-256 preserved).
 - **Thread-Count Invariance (`RAYON_NUM_THREADS=1` vs `8`, 200 episodes, seed `2026`):**
-  - `.jsonl` SHA-256: `0b4189c3898e737e36beb566b048ba55d6b7bf1b9635ba5d3db1f8d67220cf6d`
-  - `.lxep` SHA-256: `c7137b7c05088b6c9b2119088747019150d10d720ffbf4b325d010e4e2049e43`
+  - `.jsonl` SHA-256: `805690368f5ed2865c4138fcb66a04dc39e4b05586585fc5a53a9030f43f9316`
+  - `.lxep` SHA-256: `6f0b7d5ae90e535b863012f21b44af357de089e3a353d33ab42de78bca392d42`
 - **Release Throughput Snapshot:**
   - `CompositionalWorld` 1M: `84,817 eps/s`, `726,403` unique minimal dep graphs (`71.25%` marginal novelty at 1M).
   - `ConditionalGate` (`distractors=2`): `116K–149K eps/s` (`D=2..6`), `110K eps/s` (`D=8`), `82K eps/s` (`D=16`), `39K eps/s` (`D=32`).

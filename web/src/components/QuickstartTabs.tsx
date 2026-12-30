@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
-type TabKey = 'wasm' | 'python' | 'rust' | 'cli';
+type TabKey = 'wasm' | 'python' | 'episodes' | 'rust' | 'cli';
 
 const SNIPPETS: Record<TabKey, { label: string; lang: string; code: string }> = {
   wasm: {
@@ -57,6 +57,33 @@ for idx, q in enumerate(t2.drill_questions):
 clean_distill = session.distill_records
 rep = lexq.audit_dataset("./data/pstage0/shard_00000.txt.zst", mode="pretrain")`,
   },
+  episodes: {
+    label: 'WorldEpisode & Stage 2D',
+    lang: 'python',
+    code: `import lexq
+
+# 1. Zero-copy mmap read over clean Stage 2D .lxep v1 shard (0 sibling sig leak)
+with lexq.open_episode_shard("fixtures/world_episode_stage2d_v1/stage2d_curriculum.lxep") as shard:
+    ep = shard[0]
+    for ev in ep["events"]:
+        vis = ev["visibility"]
+        viewers = vis["ids"] if vis["kind"] == "agents" else ([] if vis["kind"] == "hidden" else None)
+
+# 2. Failure-driven DAG-first curriculum with calibrated anti-recency equilibrium
+eps, report = lexq.generate_curriculum_episodes({
+    "seed": 42, "count": 200, "target_depth_min": 2, "target_depth_max": 6, "distractor_count": 2,
+    "variance": {
+        "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
+        "lexical_verb_diversity": True, "epistemic_rate": 0.5, "allow_asymmetric_visibility": True,
+        "counterfactual_rate": 1.0, "emit_order_permutation_sibling": True, "emit_equifinal_sibling": True,
+        "anti_recency_tail_swaps": True,  # calibrated (0:50%, 1:25%, 2:25%)
+    },
+})
+
+# 3. Anchored alpha-equivalence & strict Twin Probe scoring
+iso = lexq.verify_semantic_state(gold_entities, gold_facts, pred_entities, pred_facts)
+twin = lexq.score_twin_probe(orig_ok=True, variants=variant_evals)`,
+  },
   rust: {
     label: 'Rust Workspace',
     lang: 'rust',
@@ -96,17 +123,19 @@ assert!(!hint.answer_leaked);`,
   --wordnet wordnet_dict --kaikki kaikki.jsonl.zst --conceptnet assertions.csv.gz \\
   --out lexq_pack.bin
 
-# 2. Stream P-Stage 0 pretraining textbook shards + companion .verify.jsonl.zst and audit
+# 2. Stream P-Stage 0 pretraining shards + EN/TR cross-topic lessons & audit
 ./target/release/lexq-cli gen --pack lexq_pack.bin --domain mixed --format textbook --mode pretrain --curriculum stage0 --split train --target-tokens 50000000 --out-dir ./data/pstage0
+./target/release/lexq-cli lesson-gen --lang tr --pack lexq_pack_tr.bin --bridge-pack lexq_pack.bin --target-tokens 5000000 --out-dir ./data/lessons_tr_en
 ./target/release/lexq-cli audit --input ./data/pstage0/shard_00000.txt.zst --mode pretrain
 
 # 3. Disjoint held-out eval + Bootstrap 95% CI scoring
 ./target/release/lexq-cli eval-set --pack lexq_pack.bin --domain mixed --per-family 25 --split eval --exclude-fps ./data/pstage0/shard_00000.verify.jsonl.zst --out ./eval_ood.jsonl
 ./target/release/lexq-cli eval-score --eval-set ./eval_ood.jsonl --preds ./preds.jsonl
 
-# 4. Run zero-token-leak Diagnostic Tutor on a candidate trace
-./target/release/lexq-cli coach --response "5 kg" --steps "Start: convert.||Unit: 5 kg" \\
-  --spec '{"kind":"ExactQty","expected_num":5000,"expected_den":1,"unit":"m",...}'`,
+# 4. Stage 2D WorldEpisode curriculum, fixture pack & independent pure-Python verifier
+./target/release/lexq-cli episode-curriculum --count 200 --depths 2,4,6 --distractors 2 --anti-recency --order-perm --equifinal --out-dir ./data/curr
+./target/release/lexq-cli episode-fixture-pack --stage2d --out-dir ./fixtures/world_episode_stage2d_v1 --seed 2027
+python3 scripts/verify_world_episodes_independent.py`,
   },
 };
 

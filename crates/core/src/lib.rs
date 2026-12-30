@@ -26,8 +26,10 @@ pub use episode::{
 pub use episode_bin::{
     LXEP_ENDIAN_BOM, LXEP_FORMAT_VERSION, LXEP_HEADER_LEN, LXEP_INDEX_ENTRY_LEN, LXEP_MAGIC,
     LxepError, LxepHeader, LxepIndexEntry, LxepShard, LxepShardRef, decode_episode_bin,
-    encode_episode_bin, write_lxep_file, write_lxep_shard,
+    encode_episode_bin, write_lxep_shard,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use episode_bin::write_lxep_file;
 pub use hash::{IdentityHasher, norm_xxh3_64, prompt_fingerprint};
 pub use json::{JsonVal, parse_json_bytes, write_json_str, write_json_val};
 pub use pack::{KnowledgePack, PackHeader, PackedStr, SectionEntry, SectionKind};
