@@ -1,0 +1,109 @@
+# `WorldEpisode` v1 — Architecture-Agnostic Integration Spec
+
+**Status:** Stable Contract (`schema_version = 1`)  
+**Scope:** Independent semantic universe, grounding spans, state transitions, epistemic/bitemporal records, exact/bounded information-gain traces, and verification APIs for learned frontends (e.g., MAYA Compiler, Bit4 semantic parsers, or any other cognitive architecture).
+
+> **Boundary Invariant:** `lexq` owns the *world*, its ground-truth transitions, its multilingual surface realizations, and its verifiers. Downstream consumers own their own internal representations, compression codecs, primitive operators, registers, VM execution, and training objectives. `lexq` imposes **zero** opcode, register, `.mya`, or VM schema requirements.
+
+---
+
+## 1. Envelope & Formats
+
+### 1.1 JSONL Reference Format (Debug, Audit, Small Fixtures)
+One UTF-8 JSON object per line. To prevent IEEE-754 precision loss across Python/JS/Rust:
+- All `u64` identifiers (`episode_id`, `episode_group_id`, `target_episode_id`, `world_count_before/after`, `candidate_values`) are encoded as **decimal strings**.
+- All `SemanticValue::Rational` values (`num: i128`, `den: u128`) are encoded as **decimal strings**.
+
+### 1.2 `.lxep` Zero-Copy Binary Shard Format (Training & Large-Scale Reads)
+Little-endian layout, validated by `xxh3_64` payload checksum:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| `0..64` | 64 B | Header: `magic="LXEP"`, `format_version=1`, `schema_version=1`, `flags=0`, `endian_bom=0x01020304`, `episode_count`, `index_offset=64`, `payload_offset`, `payload_len`, `payload_xxh3_64`, `reserved` |
+| `64..payload_offset` | `N × 40` B | Fixed-size index entries: `episode_id (u64)`, `episode_group_id (u64)`, `compound_sig (u64)`, `record_offset (u64)`, `record_len (u32)`, `surface_count (u16)`, `entity_count (u16)` |
+| `payload_offset..EOF` | variable | Concatenated little-endian binary `WorldEpisode` records |
+
+### 1.3 Zero-Copy Python Consumer
+```python
+import lexq
+
+with lexq.open_episode_shard("fixtures/world_episode_v1/all_families.lxep") as shard:
+    for i in range(len(shard)):
+        idx = shard.index_entry(i)          # zero-copy struct.unpack_from on mmap
+        with shard.raw_record_view(i) as mv:
+            assert len(mv) == idx["record_len"]
+        ep = shard[i]                       # decoded dict matching JSONL 1:1
+```
+
+---
+
+## 2. Semantic Signals Exposed (All Optional / Independently Maskable)
+
+| Field | Purpose | Key Guarantees |
+|---|---|---|
+| `entities[]` | Entity pool with `AnchorMode` | `anchored` entities MUST preserve identity during verification; `anonymous` entities match up to bijection |
+| `facts[]` | Grounded & claimed facts | Orthogonally factored `polarity`, `modality`, `tense`, `evidentiality`, `epistemic`, `source_reliability` |
+| `events[]` | Ordered events & frame axioms | `commits_world_state == true` **iff** `Positive && Actual && SyntheticWorldTruth`; includes `unchanged_entity_ids` |
+| `bitemporal` | Two independent time axes | Half-open `[valid_from, valid_until)` + `[recorded_from, recorded_until)` + `supersedes_fact_id` + `revision_kind` |
+| `observations[]` / `beliefs[]` | Observer / DEL layer | Visibility (`Global`/`Agents`/`Hidden`), observation (`Direct`/`Communicated`/`Inferred`), and nested belief (`about_holder_entity_id`, `about_belief_id`) are independent |
+| `info_trace[]` | World-space narrowing & EIG | Explicit `CountPrecision` (`exact` \| `lower_bound` \| `estimated`); world & target-variable entropy/IG; `optimal_next_queries` with `query_cost` and `eig_per_cost`; minimal `unsat_core_steps` on contradictions |
+| `surfaces[]` | Parallel EN + TR realizations | Exact UTF-8 `is_char_boundary`-verified byte spans: `Entity`, `Event` boundaries, `Role { event_id, role }`, `Fact`, `SourceEvidence`, and `MentionKind::Pronoun` coreference |
+| `queries[]` | Evaluation targets | `FinalState`, `BitemporalAsOf`, `AgentBelief`, `EpistemicStatus`, `MissingInfoBestQuery`, `Ordering`, `ExactFact` |
+| `contrasts[]` | Sibling links | Links paraphrases, cross-lingual pairs, role swaps, polarity/modality flips, span mutations, and polysemy contrasts sharing `episode_group_id` |
+| `descriptive_hints` | Non-binding metadata | Explicitly informational; never prescribes representation or execution |
+| `domain_ext` | Producer extension slot | Opaque `JsonVal` for sibling producers (`qedx`, `codeq`, `toolq`, `sysq`) |
+
+---
+
+## 3. Orthogonal Epistemic Separation
+
+`EpistemicStatus` strictly separates:
+- `synthetic_world_truth`: closed-world ground truth authored by a simulator/CSP engine.
+- `source_supported_claim`: claim supported by a cited document/Wikipedia span (**never** conflated with absolute truth).
+- `agent_belief`: an actor's subjective/observed belief (possibly stale or nested).
+- `conflicting_claims`: incompatible claims across distinct sources.
+- `unknown`: missing or undetermined status.
+
+`Polarity` (`positive` / `negative`), `Modality` (`actual` / `hypothetical` / `planned` / `possible` / `obligatory` / `counterfactual`), `Tense`, `Evidentiality`, and `SourceReliability` are independent axes and never collapse into a single label.
+
+---
+
+## 4. Maskable Supervision Views (`EpisodeViewMask`)
+
+| Preset | Surfaces | Spans | Entities | Facts | Events | Queries/Answers | Use Case |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|---|
+| `surfaces_only` | ✓ | — | — | — | — | — | Self-supervised frontend discovery |
+| `surfaces_and_spans` | ✓ | ✓ | ✓ | — | — | — | Mention / event-boundary / coref grounding |
+| `surfaces_and_outcomes` | ✓ | — | — | — | — | ✓ | Outcome-only RLVR / latent induction |
+| `hide_events` | ✓ | — | ✓ | ✓ | — | ✓ | State-transition discovery without explicit event labels |
+| `full` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | Supervised upper-bound & diagnostic audits |
+
+---
+
+## 5. Leakage-Free Splits & True Compound OOD
+
+1. **Group isolation (`episode_group_id`):** Every paraphrase, EN↔TR translation, counterfactual sibling, and bitemporal revision of a root episode shares one non-zero `episode_group_id`. Splits always route entire groups together.
+2. **Compound OOD (`generate_compound_ood_split` / `fixtures/world_episode_v1/compound_ood/`):**
+   - `group_overlap == 0`
+   - `compound_overlap == 0` (no root `compound_signature` appears in both train and eval)
+   - `atomic_tags_covered_in_train == atomic_tags_in_eval` (100% of atomic tags in `eval_ood` were seen in `train`, only their combinations are novel).
+
+---
+
+## 6. Verification & Twin Probe Contract
+
+- **Integrity:** `lexq_verify::audit_world_episode` / `lexq-cli episode-audit` / `lexq.audit_episode`.
+- **Semantic Equivalence:** `lexq_verify::verify_episode_state_isomorphic` (belief-aware anchored alpha-equivalence). Rejects anchored swaps (`Ahmet ↔ Mehmet`), role corruptions, bitemporal mismatches, belief holder/nesting swaps, polarity/modality flips, and epistemic conflation while accepting anonymous entity renumbering and ordering permutations.
+- **Strict Twin Probe:** `lexq_verify::score_twin_probe` requires the original episode, every paraphrase/cross-lingual variant, **and** every counterfactual variant to match **its own** ground-truth gold. Merely changing away from the original answer never passes.
+
+---
+
+## 7. CLI Quick Reference
+
+```bash
+lexq-cli episode-gen --out-dir ./out --count 60 --format both --seed 2026
+lexq-cli episode-audit ./out/episodes_shard_0000.lxep
+lexq-cli episode-eval ./out/episodes_shard_0000.lxep ./preds.jsonl
+lexq-cli episode-bench --count 100000 --shards 1 --out-dir /tmp/ep_b --adversarial
+lexq-cli episode-fixture-pack --out-dir ./fixtures/world_episode_v1 --seed 2026
+```

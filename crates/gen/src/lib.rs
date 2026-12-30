@@ -19,9 +19,15 @@ pub mod skins;
 pub mod stream;
 pub mod tr;
 
-pub use episode_gen::{EpisodeFamily, EpisodeGenConfig, generate_episode_batch};
+pub use episode_gen::{
+    CompoundOodReport, EpisodeFamily, EpisodeGenConfig, generate_compound_ood_split,
+    generate_episode_batch,
+};
 #[cfg(feature = "native")]
-pub use episode_gen::{EpisodeManifest, generate_episode_stream, read_episodes_file};
+pub use episode_gen::{
+    EpisodeManifest, generate_episode_batch_parallel, generate_episode_stream, read_episodes_file,
+    write_episodes_jsonl_file,
+};
 
 #[cfg(feature = "native")]
 pub use filter::{

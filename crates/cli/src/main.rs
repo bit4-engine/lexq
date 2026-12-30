@@ -12,22 +12,25 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, ContrastKind, CurriculumProfile, Domain, EpisodeSplitMode, EpisodeViewMask,
-    FamilyId, GenMode, KnowledgePack, Lang, OutputFormat, PackError, PackSplit, QueryKind,
-    SplitMix64, WorldEpisode, approx_tokens, prompt_fingerprint,
+    FamilyId, GenMode, KnowledgePack, Lang, LxepShardRef, OutputFormat, PackError, PackSplit,
+    QueryKind, SplitMix64, WorldEpisode, approx_tokens, prompt_fingerprint, write_lxep_file,
 };
 use lexq_gen::{
     AuditConfig, EpisodeFamily, EpisodeGenConfig, FilterConfig, GenerateConfig, LessonConfig,
     PackGenIndex, audit_dataset_with_mode_lang, collect_prompt_fingerprints, filter_dataset,
     format_sample, generate_batch_with_pack, generate_batch_with_pack_and_index,
-    generate_episode_batch, generate_episode_stream, generate_lesson_batch_with_pack_and_index,
+    generate_compound_ood_split, generate_episode_batch, generate_episode_batch_parallel,
+    generate_episode_stream, generate_lesson_batch_with_pack_and_index,
     generate_lesson_stream_with_pack_and_index, generate_stream_with_pack, read_episodes_file,
+    write_episodes_jsonl_file,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
     LexqErrorKind, NliLabel, SemanticIsoOptions, VariantEval, VerifierSpec, VerifyScratch,
     audit_world_episode, compute_grpo_reward_for_spec, diagnose_and_coach_lang, parse_json_bytes,
-    score_lexq_steps_lang, score_twin_probe, verify_bytes, verify_bytes_lang,
-    verify_semantic_state_isomorphic, verify_with_steps, verify_with_steps_lang, write_json_str,
+    run_adversarial_verifier_matrix, score_lexq_steps_lang, score_twin_probe, verify_bytes,
+    verify_bytes_lang, verify_episode_state_isomorphic, verify_semantic_state_isomorphic,
+    verify_with_steps, verify_with_steps_lang, write_json_str,
 };
 
 fn main() -> ExitCode {
@@ -53,6 +56,8 @@ fn main() -> ExitCode {
         "episode-gen" => cmd_episode_gen(&args[1..]),
         "episode-audit" => cmd_episode_audit(&args[1..]),
         "episode-eval" => cmd_episode_eval(&args[1..]),
+        "episode-bench" => cmd_episode_bench(&args[1..]),
+        "episode-fixture-pack" => cmd_episode_fixture_pack(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage();
@@ -80,7 +85,9 @@ fn print_usage() {
            eval-score Score model predictions JSONL against an eval-set and print OOD breakdown\n  \
            episode-gen   Generate architecture-agnostic WorldEpisode records (JSONL / .lxep)\n  \
            episode-audit Audit WorldEpisode .jsonl, .jsonl.zst, or .lxep integrity\n  \
-           episode-eval  Evaluate semantic state predictions via anchored isomorphism & Twin Probe"
+           episode-eval  Evaluate semantic state predictions via anchored isomorphism & Twin Probe\n  \
+           episode-bench Stress-test WorldEpisode throughput, size, mmap, verify & adversarial matrix\n  \
+           episode-fixture-pack Generate deterministic CompoundOOD & integration fixture pack"
     );
 }
 
@@ -2122,12 +2129,18 @@ fn cmd_episode_audit(args: &[String]) -> ExitCode {
     };
     let mut passed = 0u64;
     let mut failed = 0u64;
+    let mut episodes_with_info_trace = 0u64;
+    let mut total_info_steps = 0u64;
     let mut by_domain: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_precision: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut sample_errors: Vec<String> = Vec::new();
 
     for ep in &episodes {
         *by_domain.entry(ep.domain_id.clone()).or_default() += 1;
+        if !ep.info_trace.is_empty() {
+            episodes_with_info_trace += 1;
+            total_info_steps += ep.info_trace.len() as u64;
+        }
         for step in &ep.info_trace {
             *by_precision.entry(step.precision.as_str()).or_default() += 1;
         }
@@ -2145,7 +2158,7 @@ fn cmd_episode_audit(args: &[String]) -> ExitCode {
     let mut out = String::with_capacity(256);
     let _ = write!(
         out,
-        "{{\"total\":{},\"passed\":{passed},\"failed\":{failed},\"by_domain\":{{",
+        "{{\"total\":{},\"passed\":{passed},\"failed\":{failed},\"episodes_with_info_trace\":{episodes_with_info_trace},\"total_info_steps\":{total_info_steps},\"by_domain\":{{",
         episodes.len()
     );
     for (i, (k, v)) in by_domain.iter().enumerate() {
@@ -2345,5 +2358,394 @@ fn cmd_episode_eval(args: &[String]) -> ExitCode {
     out.push_str("}}");
     println!("{out}");
     let _ = ContrastKind::Paraphrase;
+    ExitCode::from(0)
+}
+
+fn percentile_us(samples: &mut [f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let idx = (((samples.len() - 1) as f64) * p).round() as usize;
+    samples[idx.min(samples.len() - 1)]
+}
+
+fn cmd_episode_bench(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli episode-bench [--count N] [--shards S] [--out-dir DIR] [--adversarial] [--seed N] [--no-contrasts]",
+    ) {
+        return rc;
+    }
+    let mut count: usize = 100_000;
+    let mut shards: u32 = 1;
+    let mut out_dir = PathBuf::from("./tmp_ep_bench");
+    let mut run_adv = false;
+    let mut seed: u64 = 2026;
+    let mut include_contrasts = true;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--count" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --count");
+                    return ExitCode::from(2);
+                };
+                count = v;
+                i += 2;
+            }
+            "--shards" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("invalid --shards");
+                    return ExitCode::from(2);
+                };
+                shards = v.max(1);
+                i += 2;
+            }
+            "--out-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --out-dir");
+                    return ExitCode::from(2);
+                };
+                out_dir = PathBuf::from(v);
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                seed = v;
+                i += 2;
+            }
+            "--adversarial" => {
+                run_adv = true;
+                i += 1;
+            }
+            "--no-contrasts" => {
+                include_contrasts = false;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown episode-bench flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        eprintln!("mkdir failed: {e}");
+        return ExitCode::from(3);
+    }
+
+    let mut total_episodes = 0u64;
+    let mut gen_secs = 0.0f64;
+    let mut lxep_write_secs = 0.0f64;
+    let mut lxep_total_bytes = 0u64;
+    let mut jsonl_bytes = 0u64;
+    let mut jsonl_zst_bytes = 0u64;
+    let mut shard0_count = 0usize;
+
+    let mut unique_surfaces: HashSet<u64> = HashSet::new();
+    let mut total_surfaces = 0u64;
+    let mut unique_compound_sigs: HashSet<u64> = HashSet::new();
+    let mut unique_groups: HashSet<u64> = HashSet::new();
+    let mut unique_entities: HashSet<String> = HashSet::new();
+    let mut by_domain: BTreeMap<String, u64> = BTreeMap::new();
+
+    let mut audit_times = Vec::new();
+    let mut iso_times = Vec::new();
+    let mut audit_eps_per_sec = 0.0f64;
+    let mut iso_eps_per_sec = 0.0f64;
+    let mut mmap_idx_eps_per_sec = 0.0f64;
+    let mut bin_decode_eps_per_sec = 0.0f64;
+    let mut audit_failed = 0u64;
+
+    for s in 0..shards {
+        let cfg = EpisodeGenConfig {
+            seed,
+            shard_id: s,
+            count,
+            split: PackSplit::All,
+            split_mode: EpisodeSplitMode::GroupRandom,
+            families: Vec::new(),
+            view_mask: EpisodeViewMask::FULL,
+            include_contrasts,
+        };
+        let t0 = Instant::now();
+        let eps = generate_episode_batch_parallel(&cfg, false, None, None);
+        gen_secs += t0.elapsed().as_secs_f64();
+        total_episodes += eps.len() as u64;
+
+        for ep in &eps {
+            *by_domain.entry(ep.domain_id.clone()).or_default() += 1;
+            unique_compound_sigs.insert(ep.compound_signature());
+            unique_groups.insert(ep.episode_group_id);
+            for surf in &ep.surfaces {
+                total_surfaces += 1;
+                unique_surfaces.insert(prompt_fingerprint(&surf.text));
+            }
+            for ent in &ep.entities {
+                if unique_entities.len() < 10_000 {
+                    unique_entities.insert(ent.canonical.clone());
+                }
+            }
+        }
+
+        let lxep_path = out_dir.join(format!("bench_shard_{s:04}.lxep"));
+        let tw = Instant::now();
+        if let Err(e) = write_lxep_file(&lxep_path, &eps) {
+            eprintln!("write_lxep_file failed: {e}");
+            return ExitCode::from(3);
+        }
+        lxep_write_secs += tw.elapsed().as_secs_f64();
+        lxep_total_bytes += fs::metadata(&lxep_path).map(|m| m.len()).unwrap_or(0);
+
+        if s == 0 {
+            shard0_count = eps.len();
+            let j_path = out_dir.join("bench_shard_0000.jsonl");
+            let jz_path = out_dir.join("bench_shard_0000.jsonl.zst");
+            jsonl_bytes = write_episodes_jsonl_file(&j_path, &eps, Compression::None).unwrap_or(0);
+            jsonl_zst_bytes =
+                write_episodes_jsonl_file(&jz_path, &eps, Compression::Zstd).unwrap_or(0);
+
+            // Benchmark audit & belief-aware anchored iso verifier on up to 2,000 episodes
+            let sample_n = eps.len().min(2000);
+            let ta = Instant::now();
+            for ep in &eps[..sample_n] {
+                let ts = Instant::now();
+                if !audit_world_episode(ep).ok {
+                    audit_failed += 1;
+                }
+                audit_times.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            let a_secs = ta.elapsed().as_secs_f64();
+            if a_secs > 0.0 {
+                audit_eps_per_sec = (sample_n as f64) / a_secs;
+            }
+
+            let opts = SemanticIsoOptions::default();
+            let ti = Instant::now();
+            for ep in &eps[..sample_n] {
+                let ts = Instant::now();
+                let _ = verify_episode_state_isomorphic(
+                    &ep.entities,
+                    &ep.facts,
+                    &ep.beliefs,
+                    &ep.entities,
+                    &ep.facts,
+                    &ep.beliefs,
+                    opts,
+                );
+                iso_times.push(ts.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            let i_secs = ti.elapsed().as_secs_f64();
+            if i_secs > 0.0 {
+                iso_eps_per_sec = (sample_n as f64) / i_secs;
+            }
+
+            // Benchmark zero-copy LxepShardRef index scan & random record decode
+            if let Ok(raw) = fs::read(&lxep_path)
+                && let Ok(shard_ref) = LxepShardRef::from_slice(&raw)
+            {
+                let ts_idx = Instant::now();
+                let mut sink = 0u64;
+                for idx in 0..shard_ref.len() {
+                    if let Some(e) = shard_ref.index_entry(idx) {
+                        sink = sink.wrapping_add(e.episode_group_id);
+                    }
+                }
+                let idx_secs = ts_idx.elapsed().as_secs_f64();
+                if idx_secs > 0.0 {
+                    mmap_idx_eps_per_sec = (shard_ref.len() as f64) / idx_secs;
+                }
+                let _ = sink;
+
+                let dec_n = shard_ref.len().min(10_000);
+                let mut rng = SplitMix64::from_coords(seed, 99, 0, 0);
+                let ts_dec = Instant::now();
+                let mut dec_sink = 0usize;
+                for _ in 0..dec_n {
+                    let idx = rng.gen_range_usize(shard_ref.len());
+                    if let Ok(ep) = shard_ref.get(idx) {
+                        dec_sink += ep.entities.len();
+                    }
+                }
+                let dec_secs = ts_dec.elapsed().as_secs_f64();
+                if dec_secs > 0.0 {
+                    bin_decode_eps_per_sec = (dec_n as f64) / dec_secs;
+                }
+                let _ = dec_sink;
+            }
+        }
+    }
+
+    let tot_f = (total_episodes.max(1)) as f64;
+    let s0_f = (shard0_count.max(1)) as f64;
+    let gen_eps_per_sec = if gen_secs > 0.0 { tot_f / gen_secs } else { 0.0 };
+    let uniq_ratio = if total_surfaces > 0 {
+        (unique_surfaces.len() as f64) / (total_surfaces as f64)
+    } else {
+        0.0
+    };
+
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "{{\n  \"total_episodes\": {total_episodes},\n  \"shards\": {shards},\n  \"gen_secs\": {gen_secs:.4},\n  \"gen_eps_per_sec\": {gen_eps_per_sec:.2},\n  \"lxep_total_bytes\": {lxep_total_bytes},\n  \"lxep_bytes_per_ep\": {:.2},\n  \"lxep_write_secs\": {lxep_write_secs:.4},\n  \"jsonl_bytes_shard0\": {jsonl_bytes},\n  \"jsonl_bytes_per_ep\": {:.2},\n  \"jsonl_zst_bytes_shard0\": {jsonl_zst_bytes},\n  \"jsonl_zst_bytes_per_ep\": {:.2},\n  \"slice_index_scan_eps_per_sec\": {mmap_idx_eps_per_sec:.2},\n  \"bin_random_decode_eps_per_sec\": {bin_decode_eps_per_sec:.2},\n  \"audit_failed_in_sample\": {audit_failed},\n  \"audit_p50_us\": {:.3},\n  \"audit_p99_us\": {:.3},\n  \"audit_eps_per_sec\": {audit_eps_per_sec:.2},\n  \"iso_verify_p50_us\": {:.3},\n  \"iso_verify_p99_us\": {:.3},\n  \"iso_verify_eps_per_sec\": {iso_eps_per_sec:.2},\n  \"semantic_diversity\": {{\n    \"unique_surface_texts\": {},\n    \"total_surface_texts\": {total_surfaces},\n    \"surface_uniqueness_ratio\": {uniq_ratio:.4},\n    \"unique_compound_sigs\": {},\n    \"unique_groups\": {},\n    \"unique_entity_canonicals\": {},\n    \"by_domain\": {{",
+        (lxep_total_bytes as f64) / tot_f,
+        (jsonl_bytes as f64) / s0_f,
+        (jsonl_zst_bytes as f64) / s0_f,
+        percentile_us(&mut audit_times, 0.50),
+        percentile_us(&mut audit_times, 0.99),
+        percentile_us(&mut iso_times, 0.50),
+        percentile_us(&mut iso_times, 0.99),
+        unique_surfaces.len(),
+        unique_compound_sigs.len(),
+        unique_groups.len(),
+        unique_entities.len(),
+    );
+    for (idx, (k, v)) in by_domain.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        write_json_str(&mut out, k);
+        let _ = write!(out, ": {v}");
+    }
+    out.push_str("}\n  }");
+    if run_adv {
+        let rows = run_adversarial_verifier_matrix(200);
+        out.push_str(",\n  \"adversarial_matrix\": [");
+        for (idx, r) in rows.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let fa = if r.is_positive {
+                0.0
+            } else {
+                (r.accepted as f64) / (r.total.max(1) as f64)
+            };
+            let fr = if r.is_positive {
+                (r.rejected as f64) / (r.total.max(1) as f64)
+            } else {
+                0.0
+            };
+            out.push_str("{\"category\":");
+            write_json_str(&mut out, r.category);
+            let _ = write!(
+                out,
+                ",\"is_positive\":{},\"total\":{},\"accepted\":{},\"rejected\":{},\"false_accept_rate\":{fa:.4},\"false_reject_rate\":{fr:.4}}}",
+                if r.is_positive { "true" } else { "false" },
+                r.total,
+                r.accepted,
+                r.rejected,
+            );
+        }
+        out.push(']');
+    }
+    out.push_str("\n}");
+    println!("{out}");
+    ExitCode::from(0)
+}
+
+fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli episode-fixture-pack --out-dir DIR [--seed N]",
+    ) {
+        return rc;
+    }
+    let mut out_dir = PathBuf::from("./fixtures/world_episode_v1");
+    let mut seed = 2026u64;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --out-dir");
+                    return ExitCode::from(2);
+                };
+                out_dir = PathBuf::from(v);
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                seed = v;
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown episode-fixture-pack flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let masked_dir = out_dir.join("masked_views");
+    let ood_dir = out_dir.join("compound_ood");
+    if let Err(e) = fs::create_dir_all(&masked_dir).and_then(|_| fs::create_dir_all(&ood_dir)) {
+        eprintln!("mkdir failed: {e}");
+        return ExitCode::from(3);
+    }
+
+    let all_cfg = EpisodeGenConfig {
+        seed,
+        count: 48,
+        include_contrasts: true,
+        ..EpisodeGenConfig::default()
+    };
+    let all_eps = generate_episode_batch(&all_cfg, None, None);
+    let _ = write_episodes_jsonl_file(&out_dir.join("all_families.jsonl"), &all_eps, Compression::None);
+    if let Err(e) = write_lxep_file(&out_dir.join("all_families.lxep"), &all_eps) {
+        eprintln!("write all_families.lxep failed: {e}");
+        return ExitCode::from(3);
+    }
+
+    // Masked supervision views over the first 12 episodes
+    let sample12 = &all_eps[..all_eps.len().min(12)];
+    for (fname, mask) in [
+        ("surfaces_only.jsonl", EpisodeViewMask::SURFACES_ONLY),
+        ("surfaces_and_spans.jsonl", EpisodeViewMask::SURFACES_AND_SPANS),
+        ("surfaces_and_outcomes.jsonl", EpisodeViewMask::SURFACES_AND_OUTCOMES),
+        ("hide_events.jsonl", EpisodeViewMask::SURFACES_AND_STATES_HIDE_EVENTS),
+    ] {
+        let masked: Vec<WorldEpisode> = sample12.iter().map(|e| e.masked_view(mask)).collect();
+        let _ = write_episodes_jsonl_file(&masked_dir.join(fname), &masked, Compression::None);
+    }
+
+    // True Compound OOD split (100% atomic tag coverage in train, 0 compound/group overlap)
+    let (train_ood, eval_ood, rep) = generate_compound_ood_split(seed, 120, 30, None, None);
+    let _ = write_episodes_jsonl_file(&ood_dir.join("train.jsonl"), &train_ood, Compression::None);
+    let _ = write_lxep_file(&ood_dir.join("train.lxep"), &train_ood);
+    let _ = write_episodes_jsonl_file(&ood_dir.join("eval_ood.jsonl"), &eval_ood, Compression::None);
+    let _ = write_lxep_file(&ood_dir.join("eval_ood.lxep"), &eval_ood);
+
+    let split_audit = format!(
+        "{{\n  \"seed\": {seed},\n  \"train_episodes\": {},\n  \"eval_episodes\": {},\n  \"train_groups\": {},\n  \"eval_groups\": {},\n  \"train_compound_sigs\": {},\n  \"eval_compound_sigs\": {},\n  \"atomic_tags_in_eval\": {},\n  \"atomic_tags_covered_in_train\": {},\n  \"group_overlap\": {},\n  \"compound_overlap\": {}\n}}\n",
+        rep.train_episodes,
+        rep.eval_episodes,
+        rep.train_groups,
+        rep.eval_groups,
+        rep.train_compound_sigs,
+        rep.eval_compound_sigs,
+        rep.atomic_tags_in_eval,
+        rep.atomic_tags_covered_in_train,
+        rep.group_overlap,
+        rep.compound_overlap,
+    );
+    let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
+
+    let manifest = format!(
+        "{{\n  \"schema_version\": 1,\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {}\n}}\n",
+        all_eps.len(),
+        sample12.len(),
+        rep.train_episodes,
+        rep.eval_episodes,
+    );
+    let _ = fs::write(out_dir.join("manifest.json"), manifest);
+    print!("{split_audit}");
     ExitCode::from(0)
 }

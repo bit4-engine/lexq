@@ -8,8 +8,8 @@ use lexq_core::episode::{
 };
 use lexq_core::types::Lang;
 use lexq_verify::episode::{
-    SemanticIsoOptions, VariantEval, audit_world_episode, score_twin_probe,
-    verify_semantic_state_isomorphic,
+    SemanticIsoOptions, VariantEval, audit_world_episode, run_adversarial_verifier_matrix,
+    score_twin_probe, verify_semantic_state_isomorphic,
 };
 
 fn make_base_episode() -> WorldEpisode {
@@ -427,4 +427,25 @@ fn strict_twin_probe_scoring() {
     assert!(s3.strict_twin_pass);
     assert_eq!(s3.paraphrase_passed, 2);
     assert_eq!(s3.counterfactual_passed, 1);
+}
+
+#[test]
+fn adversarial_verifier_confusion_matrix_zero_fa_zero_fr() {
+    let rows = run_adversarial_verifier_matrix(100);
+    assert_eq!(rows.len(), 8);
+    for r in &rows {
+        if r.is_positive {
+            assert_eq!(
+                r.rejected, 0,
+                "false rejects in {}: {}/{}",
+                r.category, r.rejected, r.total
+            );
+        } else {
+            assert_eq!(
+                r.accepted, 0,
+                "false accepts in {}: {}/{}",
+                r.category, r.accepted, r.total
+            );
+        }
+    }
 }

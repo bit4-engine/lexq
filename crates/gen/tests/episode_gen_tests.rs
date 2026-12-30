@@ -1,11 +1,14 @@
 use std::collections::BTreeSet;
 
 use lexq_core::episode::{
-    ContrastKind, EpistemicStatus, EpisodeSplitMode, InfoStepRole, QueryKind, WorldEpisode,
+    ContrastKind, EpistemicStatus, EpisodeSplitMode, InfoStepRole, MentionKind, QueryKind,
+    SpanTarget, WorldEpisode,
 };
 use lexq_core::episode_bin::{LxepShard, write_lxep_shard};
 use lexq_core::types::PackSplit;
-use lexq_gen::episode_gen::{EpisodeFamily, EpisodeGenConfig, generate_episode_batch};
+use lexq_gen::episode_gen::{
+    EpisodeFamily, EpisodeGenConfig, generate_compound_ood_split, generate_episode_batch,
+};
 use lexq_verify::episode::{
     SemanticIsoOptions, VariantEval, audit_world_episode, score_twin_probe,
     verify_semantic_state_isomorphic,
@@ -292,4 +295,46 @@ fn episode_split_isolation_group_and_compound_ood() {
     let tr_sigs = root_sigs(&tr_c);
     let ev_sigs = root_sigs(&ev_c);
     assert!(tr_sigs.is_disjoint(&ev_sigs));
+}
+
+#[test]
+fn event_boundary_role_coref_spans_and_true_compound_ood_split() {
+    let eps = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 42,
+            count: 24,
+            families: vec![EpisodeFamily::StateTransferCounterfactual],
+            include_contrasts: true,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let root = &eps[0];
+    let has_event_span = root
+        .surfaces
+        .iter()
+        .any(|s| s.spans.iter().any(|sp| matches!(sp.target, SpanTarget::Event(_))));
+    let has_role_span = root
+        .surfaces
+        .iter()
+        .any(|s| s.spans.iter().any(|sp| matches!(sp.target, SpanTarget::Role { .. })));
+    let has_pronoun_span = root
+        .surfaces
+        .iter()
+        .any(|s| s.spans.iter().any(|sp| sp.mention_kind == MentionKind::Pronoun));
+    assert!(has_event_span, "missing SpanTarget::Event boundary span");
+    assert!(has_role_span, "missing SpanTarget::Role span");
+    assert!(has_pronoun_span, "missing Pronoun coreference span");
+
+    let (train, eval, rep) = generate_compound_ood_split(2026, 120, 30, None, None);
+    assert!(train.len() >= 120);
+    assert_eq!(eval.len(), 30);
+    assert_eq!(rep.group_overlap, 0);
+    assert_eq!(rep.compound_overlap, 0);
+    assert_eq!(
+        rep.atomic_tags_covered_in_train, rep.atomic_tags_in_eval,
+        "every atomic tag in eval_ood must appear in train: {rep:?}"
+    );
+    assert!(rep.eval_compound_sigs >= 2 && rep.train_compound_sigs >= 6);
 }

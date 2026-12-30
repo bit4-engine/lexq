@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lexq_core::episode::{
-    AnchorMode, BitemporalSpan, ContrastKind, CountPrecision, EntityNode, EpistemicStatus,
-    Evidentiality, FactRec, InfoStepRole, Modality, Polarity, SemanticValue, SourceReliability,
-    SpanTarget, Tense, VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode,
-    compute_eig_per_cost, entropy_bits_from_uniform_count, info_gain_bits_from_counts,
+    AnchorMode, BeliefRec, BitemporalSpan, ContrastKind, CountPrecision, DescriptiveHints,
+    EntityNode, EpistemicStatus, EventRec, Evidentiality, FactRec, InfoStepRole, Modality,
+    Polarity, RevisionKind, SemanticValue, SourceReliability, SpanTarget, Tense, TimePoint,
+    VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode, compute_eig_per_cost,
+    entropy_bits_from_uniform_count, info_gain_bits_from_counts,
 };
 
 // -----------------------------------------------------------------------------
@@ -623,6 +624,185 @@ pub fn verify_semantic_state_isomorphic(
     pred_facts: &[FactRec],
     opts: SemanticIsoOptions,
 ) -> SemanticIsoResult {
+    verify_episode_state_isomorphic(
+        gold_entities,
+        gold_facts,
+        &[],
+        pred_entities,
+        pred_facts,
+        &[],
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn belief_struct_matches(
+    pb: &BeliefRec,
+    gb: &BeliefRec,
+    pred_fact_map: &BTreeMap<u32, &FactRec>,
+    gold_fact_map: &BTreeMap<u32, &FactRec>,
+    pred_belief_map: &BTreeMap<u32, &BeliefRec>,
+    gold_belief_map: &BTreeMap<u32, &BeliefRec>,
+    mapping: &BTreeMap<u32, u32>,
+    opts: SemanticIsoOptions,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if mapping.get(&pb.holder_entity_id) != Some(&gb.holder_entity_id) {
+        return false;
+    }
+    let mapped_about_holder = match pb.about_holder_entity_id {
+        Some(eid) => match mapping.get(&eid) {
+            Some(&m) => Some(m),
+            None => return false,
+        },
+        None => None,
+    };
+    if mapped_about_holder != gb.about_holder_entity_id {
+        return false;
+    }
+    if pb.epistemic != gb.epistemic {
+        return false;
+    }
+    if opts.check_source_reliability && pb.source_reliability != gb.source_reliability {
+        return false;
+    }
+    if opts.check_bitemporal && !bitemporal_matches_eq(&pb.bitemporal, &gb.bitemporal) {
+        return false;
+    }
+    let (Some(&pf), Some(&gf)) = (pred_fact_map.get(&pb.fact_id), gold_fact_map.get(&gb.fact_id))
+    else {
+        return false;
+    };
+    if fact_compatible_under_mapping(pf, gf, mapping, opts) != Some(true) {
+        return false;
+    }
+    match (pb.about_belief_id, gb.about_belief_id) {
+        (None, None) => true,
+        (Some(pab), Some(gab)) => {
+            let (Some(&p_inner), Some(&g_inner)) =
+                (pred_belief_map.get(&pab), gold_belief_map.get(&gab))
+            else {
+                return false;
+            };
+            belief_struct_matches(
+                p_inner,
+                g_inner,
+                pred_fact_map,
+                gold_fact_map,
+                pred_belief_map,
+                gold_belief_map,
+                mapping,
+                opts,
+                depth + 1,
+            )
+        }
+        _ => false,
+    }
+}
+
+fn verify_beliefs_bijection(
+    pred_beliefs: &[BeliefRec],
+    gold_beliefs: &[BeliefRec],
+    pred_facts: &[FactRec],
+    gold_facts: &[FactRec],
+    mapping: &BTreeMap<u32, u32>,
+    opts: SemanticIsoOptions,
+) -> bool {
+    if pred_beliefs.len() != gold_beliefs.len() {
+        return false;
+    }
+    if pred_beliefs.is_empty() {
+        return true;
+    }
+    let pred_fact_map: BTreeMap<u32, &FactRec> = pred_facts.iter().map(|f| (f.id, f)).collect();
+    let gold_fact_map: BTreeMap<u32, &FactRec> = gold_facts.iter().map(|f| (f.id, f)).collect();
+    let pred_belief_map: BTreeMap<u32, &BeliefRec> =
+        pred_beliefs.iter().map(|b| (b.id, b)).collect();
+    let gold_belief_map: BTreeMap<u32, &BeliefRec> =
+        gold_beliefs.iter().map(|b| (b.id, b)).collect();
+
+    #[allow(clippy::too_many_arguments)]
+    fn bt_beliefs(
+        idx: usize,
+        pred_beliefs: &[BeliefRec],
+        gold_beliefs: &[BeliefRec],
+        used_gold: &mut [bool],
+        pred_fact_map: &BTreeMap<u32, &FactRec>,
+        gold_fact_map: &BTreeMap<u32, &FactRec>,
+        pred_belief_map: &BTreeMap<u32, &BeliefRec>,
+        gold_belief_map: &BTreeMap<u32, &BeliefRec>,
+        mapping: &BTreeMap<u32, u32>,
+        opts: SemanticIsoOptions,
+    ) -> bool {
+        if idx == pred_beliefs.len() {
+            return true;
+        }
+        let pb = &pred_beliefs[idx];
+        for (gi, gb) in gold_beliefs.iter().enumerate() {
+            if used_gold[gi] {
+                continue;
+            }
+            if belief_struct_matches(
+                pb,
+                gb,
+                pred_fact_map,
+                gold_fact_map,
+                pred_belief_map,
+                gold_belief_map,
+                mapping,
+                opts,
+                0,
+            ) {
+                used_gold[gi] = true;
+                if bt_beliefs(
+                    idx + 1,
+                    pred_beliefs,
+                    gold_beliefs,
+                    used_gold,
+                    pred_fact_map,
+                    gold_fact_map,
+                    pred_belief_map,
+                    gold_belief_map,
+                    mapping,
+                    opts,
+                ) {
+                    return true;
+                }
+                used_gold[gi] = false;
+            }
+        }
+        false
+    }
+
+    let mut used_gold = vec![false; gold_beliefs.len()];
+    bt_beliefs(
+        0,
+        pred_beliefs,
+        gold_beliefs,
+        &mut used_gold,
+        &pred_fact_map,
+        &gold_fact_map,
+        &pred_belief_map,
+        &gold_belief_map,
+        mapping,
+        opts,
+    )
+}
+
+/// Belief-aware anchored alpha-equivalence verifier: checks `FactRec`s AND nested `BeliefRec`s
+/// under the exact same anchored-preserving entity bijection.
+pub fn verify_episode_state_isomorphic(
+    gold_entities: &[EntityNode],
+    gold_facts: &[FactRec],
+    gold_beliefs: &[BeliefRec],
+    pred_entities: &[EntityNode],
+    pred_facts: &[FactRec],
+    pred_beliefs: &[BeliefRec],
+    opts: SemanticIsoOptions,
+) -> SemanticIsoResult {
     let mut anchored_mismatches = Vec::new();
     let mut mapping: BTreeMap<u32, u32> = BTreeMap::new();
     let mut used_gold: BTreeSet<u32> = BTreeSet::new();
@@ -789,6 +969,8 @@ pub fn verify_semantic_state_isomorphic(
     struct SearchState<'a> {
         gold_facts: &'a [FactRec],
         pred_facts: &'a [FactRec],
+        gold_beliefs: &'a [BeliefRec],
+        pred_beliefs: &'a [BeliefRec],
         pred_anon: &'a [&'a EntityNode],
         gold_anon: &'a [&'a EntityNode],
         opts: SemanticIsoOptions,
@@ -846,7 +1028,15 @@ pub fn verify_semantic_state_isomorphic(
             return false;
         }
         if idx == state.pred_anon.len() {
-            return verify_complete_bijection(state, mapping);
+            return verify_complete_bijection(state, mapping)
+                && verify_beliefs_bijection(
+                    state.pred_beliefs,
+                    state.gold_beliefs,
+                    state.pred_facts,
+                    state.gold_facts,
+                    mapping,
+                    state.opts,
+                );
         }
         let pe = state.pred_anon[idx];
         for ge in state.gold_anon {
@@ -872,6 +1062,8 @@ pub fn verify_semantic_state_isomorphic(
     let mut state = SearchState {
         gold_facts,
         pred_facts,
+        gold_beliefs,
+        pred_beliefs,
         pred_anon: &pred_anon,
         gold_anon: &gold_anon,
         opts,
@@ -989,4 +1181,491 @@ pub fn score_twin_probe(orig_ok: bool, variants: &[VariantEval]) -> TwinProbeSco
         counterfactual_frozen_on_orig,
         strict_twin_pass,
     }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Adversarial Verifier Confusion Matrix (False Accept / False Reject)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdversarialCategoryStats {
+    pub category: &'static str,
+    pub is_positive: bool,
+    pub total: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+}
+
+fn adv_base_fixture(idx: usize) -> (Vec<EntityNode>, Vec<FactRec>, Vec<BeliefRec>) {
+    let t0 = (idx % 7) as i64;
+    let t1 = t0 + 3;
+    let entities = vec![
+        EntityNode {
+            id: 0,
+            kind: "person".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: format!("AgentA_{}", idx % 11),
+            aliases: vec![format!("A{}_alias", idx % 11)],
+            external_ref: Some(format!("agent:a:{}", idx % 11)),
+        },
+        EntityNode {
+            id: 1,
+            kind: "person".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: format!("AgentB_{}", idx % 13),
+            aliases: vec![],
+            external_ref: Some(format!("agent:b:{}", idx % 13)),
+        },
+        EntityNode {
+            id: 10,
+            kind: "object".to_owned(),
+            anchor: AnchorMode::Anonymous,
+            canonical: "obj_1".to_owned(),
+            aliases: vec![],
+            external_ref: None,
+        },
+        EntityNode {
+            id: 11,
+            kind: "object".to_owned(),
+            anchor: AnchorMode::Anonymous,
+            canonical: "obj_2".to_owned(),
+            aliases: vec![],
+            external_ref: None,
+        },
+    ];
+    let facts = vec![
+        FactRec {
+            id: 1,
+            predicate: "owner".to_owned(),
+            subject: 10,
+            args: vec![
+                ("holder".to_owned(), SemanticValue::Entity(0)),
+                ("color".to_owned(), SemanticValue::Str("red".to_owned())),
+            ],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            tense: Tense::Past,
+            evidentiality: Evidentiality::Direct,
+            epistemic: EpistemicStatus::SyntheticWorldTruth,
+            source_reliability: SourceReliability::SyntheticOracle,
+            source_id: None,
+            bitemporal: BitemporalSpan {
+                valid_from: Some(TimePoint::Step(t0)),
+                valid_until: Some(TimePoint::Step(t1)),
+                recorded_from: Some(TimePoint::Step(t0)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        },
+        FactRec {
+            id: 2,
+            predicate: "owner".to_owned(),
+            subject: 11,
+            args: vec![
+                ("holder".to_owned(), SemanticValue::Entity(1)),
+                ("color".to_owned(), SemanticValue::Str("blue".to_owned())),
+            ],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            tense: Tense::Past,
+            evidentiality: Evidentiality::Reported,
+            epistemic: EpistemicStatus::SourceSupportedClaim,
+            source_reliability: SourceReliability::VerifiedReference,
+            source_id: Some("wiki:src".to_owned()),
+            bitemporal: BitemporalSpan {
+                valid_from: Some(TimePoint::Step(t0)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(t0 + 1)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        },
+    ];
+    let beliefs = vec![
+        BeliefRec {
+            id: 100,
+            holder_entity_id: 0,
+            about_holder_entity_id: None,
+            about_belief_id: None,
+            fact_id: 1,
+            epistemic: EpistemicStatus::AgentBelief,
+            source_reliability: SourceReliability::VerifiedReference,
+            bitemporal: BitemporalSpan {
+                valid_from: Some(TimePoint::Step(t0)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(t0)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        },
+        BeliefRec {
+            id: 101,
+            holder_entity_id: 1,
+            about_holder_entity_id: Some(0),
+            about_belief_id: Some(100),
+            fact_id: 1,
+            epistemic: EpistemicStatus::AgentBelief,
+            source_reliability: SourceReliability::VerifiedReference,
+            bitemporal: BitemporalSpan {
+                valid_from: Some(TimePoint::Step(t0 + 1)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(t0 + 1)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        },
+    ];
+    (entities, facts, beliefs)
+}
+
+/// Runs a deterministic adversarial suite measuring False Rejects on valid semantic equivalences
+/// and False Accepts across 7 targeted corruption categories.
+pub fn run_adversarial_verifier_matrix(
+    iterations_per_category: usize,
+) -> Vec<AdversarialCategoryStats> {
+    let opts = SemanticIsoOptions::default();
+    let n = iterations_per_category.max(1);
+    let mut stats = Vec::with_capacity(8);
+
+    // 1. Positive: exact match, anonymous renumbering, arg/fact reorder, belief ID renumbering, alias match
+    let mut pos_acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let mut pe = ge.clone();
+        let mut pf = gf.clone();
+        let mut pb = gb.clone();
+        match i % 4 {
+            0 => {
+                pe[2].id = 900 + i as u32;
+                pe[3].id = 700 + i as u32;
+                pf[0].subject = pe[2].id;
+                pf[1].subject = pe[3].id;
+            }
+            1 => {
+                pf.swap(0, 1);
+                pf[0].args.reverse();
+                pf[1].args.reverse();
+            }
+            2 => {
+                pb[0].id = 500;
+                pb[1].id = 501;
+                pb[1].about_belief_id = Some(500);
+                pb.reverse();
+            }
+            _ => {
+                pe[0].external_ref = None;
+                let mut ge_alias = ge.clone();
+                ge_alias[0].external_ref = None;
+                pe[0].canonical = ge[0].aliases[0].clone();
+                let ok = verify_episode_state_isomorphic(&ge_alias, &gf, &gb, &pe, &pf, &pb, opts)
+                    .matched;
+                if ok {
+                    pos_acc += 1;
+                }
+                continue;
+            }
+        }
+        if verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched {
+            pos_acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "positive_clean_and_alpha_renaming",
+        is_positive: true,
+        total: n,
+        accepted: pos_acc,
+        rejected: n - pos_acc,
+    });
+
+    // 2. Entity binding corruption
+    let mut acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let mut pe = ge.clone();
+        let mut pf = gf.clone();
+        let pb = gb.clone();
+        match i % 3 {
+            0 => {
+                // Swap anchored AgentA <-> AgentB in facts
+                pf[0].args[0].1 = SemanticValue::Entity(1);
+                pf[1].args[0].1 = SemanticValue::Entity(0);
+            }
+            1 => {
+                // Unknown anchored external_ref
+                pe[0].external_ref = Some("agent:impostor".to_owned());
+            }
+            _ => {
+                // Anchored entity downgraded to Anonymous
+                pe[0].anchor = AnchorMode::Anonymous;
+            }
+        }
+        if verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_entity_binding",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    // 3. Temporal interval corruption
+    let mut acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let pe = ge.clone();
+        let mut pf = gf.clone();
+        let pb = gb.clone();
+        let ok = match i % 5 {
+            0 => {
+                pf[0].bitemporal.valid_from = Some(TimePoint::Step(99));
+                verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched
+            }
+            1 => {
+                pf[0].bitemporal.valid_until = Some(TimePoint::Step(99));
+                verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched
+            }
+            2 => {
+                pf[1].bitemporal.recorded_from = Some(TimePoint::Step(77));
+                verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched
+            }
+            3 => {
+                pf[0].bitemporal.revision_kind = RevisionKind::Correction;
+                verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched
+            }
+            _ => {
+                // Inverted bounds caught by audit_world_episode
+                pf[0].bitemporal.valid_from = Some(TimePoint::Step(10));
+                pf[0].bitemporal.valid_until = Some(TimePoint::Step(1));
+                let ep = WorldEpisode {
+                    schema_version: WORLD_EPISODE_SCHEMA_VERSION,
+                    episode_id: 1,
+                    episode_group_id: 1,
+                    producer: "adv".to_owned(),
+                    domain_id: "adv.temporal".to_owned(),
+                    compound_tags: vec![],
+                    entities: pe,
+                    facts: pf,
+                    events: vec![],
+                    observations: vec![],
+                    beliefs: vec![],
+                    info_trace: vec![],
+                    surfaces: vec![],
+                    queries: vec![],
+                    contrasts: vec![],
+                    descriptive_hints: DescriptiveHints::default(),
+                    domain_ext: None,
+                };
+                audit_world_episode(&ep).ok
+            }
+        };
+        if ok {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_temporal_interval",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    // 4. Role corruption
+    let mut acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let pe = ge.clone();
+        let mut pf = gf.clone();
+        let pb = gb.clone();
+        match i % 3 {
+            0 => pf[0].args[0].0 = "recipient".to_owned(),
+            1 => pf[0].args[0].1 = SemanticValue::Entity(1),
+            _ => {
+                pf[0].args.pop();
+            }
+        }
+        if verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_role_corruption",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    // 5. Belief & epistemic corruption
+    let mut acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let pe = ge.clone();
+        let mut pf = gf.clone();
+        let mut pb = gb.clone();
+        match i % 5 {
+            0 => pb[0].holder_entity_id = 1,
+            1 => pb[1].about_holder_entity_id = Some(1),
+            2 => pb[1].about_belief_id = None,
+            3 => pb[0].epistemic = EpistemicStatus::SyntheticWorldTruth,
+            _ => pf[1].epistemic = EpistemicStatus::SyntheticWorldTruth,
+        }
+        if verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_belief_corruption",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    // 6. Polarity flip
+    let mut acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let pe = ge.clone();
+        let mut pf = gf.clone();
+        let pb = gb.clone();
+        let ok = if i % 2 == 0 {
+            pf[0].polarity = Polarity::Negative;
+            verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched
+        } else {
+            let ep = WorldEpisode {
+                schema_version: WORLD_EPISODE_SCHEMA_VERSION,
+                episode_id: 1,
+                episode_group_id: 1,
+                producer: "adv".to_owned(),
+                domain_id: "adv.pol".to_owned(),
+                compound_tags: vec![],
+                entities: pe,
+                facts: pf,
+                events: vec![EventRec {
+                    id: 1,
+                    step: 1,
+                    relation: "transfer".to_owned(),
+                    roles: vec![("agent".to_owned(), SemanticValue::Entity(0))],
+                    polarity: Polarity::Negative,
+                    modality: Modality::Actual,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: true,
+                    added_fact_ids: vec![],
+                    closed_fact_ids: vec![],
+                    unchanged_entity_ids: vec![],
+                }],
+                observations: vec![],
+                beliefs: vec![],
+                info_trace: vec![],
+                surfaces: vec![],
+                queries: vec![],
+                contrasts: vec![],
+                descriptive_hints: DescriptiveHints::default(),
+                domain_ext: None,
+            };
+            audit_world_episode(&ep).ok
+        };
+        if ok {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_polarity_flip",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    // 7. Modality / tense / evidentiality flip
+    let mut acc = 0usize;
+    for i in 0..n {
+        let (ge, gf, gb) = adv_base_fixture(i);
+        let pe = ge.clone();
+        let mut pf = gf.clone();
+        let pb = gb.clone();
+        match i % 6 {
+            0 => pf[0].modality = Modality::Hypothetical,
+            1 => pf[0].modality = Modality::Planned,
+            2 => pf[0].modality = Modality::Possible,
+            3 => pf[0].modality = Modality::Counterfactual,
+            4 => pf[0].tense = Tense::Future,
+            _ => pf[0].evidentiality = Evidentiality::Inferred,
+        }
+        if verify_episode_state_isomorphic(&ge, &gf, &gb, &pe, &pf, &pb, opts).matched {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_modality_flip",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    // 8. Counterfactual Twin Probe strict rejections
+    let mut acc = 0usize;
+    for i in 0..n {
+        let variants = match i % 3 {
+            0 => vec![
+                VariantEval {
+                    episode_id: 2,
+                    kind: ContrastKind::Paraphrase,
+                    matched_own_gold: true,
+                    matched_orig_gold: true,
+                },
+                VariantEval {
+                    episode_id: 3,
+                    kind: ContrastKind::RoleSwap,
+                    matched_own_gold: false,
+                    matched_orig_gold: true,
+                },
+            ],
+            1 => vec![VariantEval {
+                episode_id: 4,
+                kind: ContrastKind::PolarityFlip,
+                matched_own_gold: false,
+                matched_orig_gold: false,
+            }],
+            _ => vec![
+                VariantEval {
+                    episode_id: 5,
+                    kind: ContrastKind::CrossLingual,
+                    matched_own_gold: false,
+                    matched_orig_gold: false,
+                },
+                VariantEval {
+                    episode_id: 6,
+                    kind: ContrastKind::RoleSwap,
+                    matched_own_gold: true,
+                    matched_orig_gold: false,
+                },
+            ],
+        };
+        if score_twin_probe(true, &variants).strict_twin_pass {
+            acc += 1;
+        }
+    }
+    stats.push(AdversarialCategoryStats {
+        category: "neg_counterfactual_twin_probe",
+        is_positive: false,
+        total: n,
+        accepted: acc,
+        rejected: n - acc,
+    });
+
+    stats
 }

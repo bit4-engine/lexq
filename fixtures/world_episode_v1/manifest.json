@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "seed": 2026,
+  "all_families_count": 48,
+  "masked_view_count": 12,
+  "compound_ood_train": 121,
+  "compound_ood_eval": 30
+}

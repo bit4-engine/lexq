@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -403,6 +404,46 @@ def test_world_episodes_lxep_mmap_audit_iso_and_twin_probe() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_world_episode_fixture_pack_integrity() -> None:
+    fx = Path(__file__).resolve().parents[3] / "fixtures" / "world_episode_v1"
+    assert fx.is_dir(), f"fixture pack missing: {fx}"
+
+    all_jsonl = [json.loads(line) for line in (fx / "all_families.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    with lexq.open_episode_shard(fx / "all_families.lxep") as shard:
+        assert len(shard) == len(all_jsonl) == 48
+        for i, j_ep in enumerate(all_jsonl):
+            assert shard[i] == j_ep
+            assert lexq.audit_episode(j_ep)["ok"] is True
+
+    # Verify masked views exist and redact requested fields
+    surf_only = [json.loads(l) for l in (fx / "masked_views" / "surfaces_only.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(surf_only) == 12
+    assert all(not e["facts"] and not e["events"] and not e["queries"] for e in surf_only)
+
+    # Verify true Compound OOD split invariants from disk
+    def load_roots(p: Path) -> tuple[set[str], set[tuple[str, ...]], set[str]]:
+        groups: set[str] = set()
+        sigs: set[tuple[str, ...]] = set()
+        tags: set[str] = set()
+        with lexq.open_episode_shard(p) as sh:
+            for i in range(len(sh)):
+                ep = sh[i]
+                assert lexq.audit_episode(ep)["ok"] is True
+                gid = ep["episode_group_id"]
+                if gid not in groups:
+                    groups.add(gid)
+                    t_sorted = tuple(sorted(set(ep["compound_tags"])))
+                    sigs.add(t_sorted)
+                    tags.update(t_sorted)
+        return groups, sigs, tags
+
+    tr_g, tr_s, tr_t = load_roots(fx / "compound_ood" / "train.lxep")
+    ev_g, ev_s, ev_t = load_roots(fx / "compound_ood" / "eval_ood.lxep")
+    assert tr_g.isdisjoint(ev_g), "group overlap in compound_ood fixture"
+    assert tr_s.isdisjoint(ev_s), "compound signature overlap in compound_ood fixture"
+    assert ev_t.issubset(tr_t), f"unseen atomic tags in eval_ood: {ev_t - tr_t}"
+
+
 if __name__ == "__main__":
     os.environ.setdefault(
         "LEXQ_LIB_PATH",
@@ -416,6 +457,7 @@ if __name__ == "__main__":
         test_cross_topic_lessons_and_audit,
         test_multilingual_tr_and_bilingual_bridge,
         test_world_episodes_lxep_mmap_audit_iso_and_twin_probe,
+        test_world_episode_fixture_pack_integrity,
     ):
         fn()
         print(f"PASS {fn.__name__}")

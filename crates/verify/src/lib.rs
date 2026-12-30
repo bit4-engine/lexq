@@ -14,8 +14,9 @@ pub use coach::{
     tutor_fix_reward_for_round,
 };
 pub use episode::{
-    EpisodeAuditResult, SemanticIsoOptions, SemanticIsoResult, TwinProbeScore, VariantEval,
-    audit_world_episode, score_twin_probe, verify_semantic_state_isomorphic,
+    AdversarialCategoryStats, EpisodeAuditResult, SemanticIsoOptions, SemanticIsoResult,
+    TwinProbeScore, VariantEval, audit_world_episode, run_adversarial_verifier_matrix,
+    score_twin_probe, verify_episode_state_isomorphic, verify_semantic_state_isomorphic,
 };
 pub use extract::{extract_rlvr_answer, extract_rlvr_answer_lang};
 pub use json::{JsonVal, parse_json_bytes, write_json_str};
