@@ -10,7 +10,7 @@ use lexq_core::pack::schema::{
     WN_POS_ADJ, WN_POS_ADV, WN_POS_NOUN, WN_POS_VERB,
 };
 use lexq_core::{
-    PackError, fold_latin_to_ascii_lower, indefinite_article, is_valid_en_text,
+    Lang, PackError, fold_latin_to_ascii_lower, indefinite_article, is_valid_text, tr_to_lowercase,
 };
 
 use crate::wikidata::open_compressed_reader;
@@ -45,18 +45,40 @@ const STATIVE_VERBS: &[&str] = &[
     "understand", "remember", "forget", "exist", "appear",
 ];
 
+pub const TR_ACTION_TRANSITIVE_VERBS: &[&str] = &[
+    "kes", "hazırla", "onar", "incele", "temizle", "taşı", "ölç", "boya", "yaz", "çiz", "topla",
+    "paketle", "düzenle", "kaydet", "pişir", "dik", "sür", "kur", "aç", "kapat", "gönder", "oku",
+    "üret", "işle", "tasarla", "güncelle", "yıka", "sırala", "imzala", "kopyala", "işaretle",
+    "arşivle", "filtrele", "etiketle", "mühürle", "doğrula", "kontrol et", "test et", "inşa et",
+    "tamir et",
+    // common infinitive citation forms in Kaikki TR
+    "kesmek", "hazırlamak", "onarmak", "incelemek", "temizlemek", "taşımak", "ölçmek", "boyamak",
+    "yazmak", "çizmek", "toplamak", "paketlemek", "düzenlemek", "kaydetmek", "pişirmek", "dikmek",
+    "sürmek", "kurmak", "açmak", "kapatmak", "göndermek", "okumak", "üretmek", "işlemek",
+    "tasarlamak", "güncellemek", "yıkamak", "sıralamak", "imzalamak", "kopyalamak", "doğrulamak",
+];
+
 pub fn ingest_kaikki_stream(
     path: &Path,
     wn_lookup: &HashMap<(String, u8), u32>,
     arena: &mut StringArenaBuilder,
 ) -> Result<(Vec<KaikkiEntryRec>, Vec<KaikkiSenseRec>), PackError> {
-    ingest_kaikki_stream_with_telemetry(path, wn_lookup, arena).map(|(e, s, _)| (e, s))
+    ingest_kaikki_stream_with_telemetry_lang(path, wn_lookup, arena, Lang::En).map(|(e, s, _)| (e, s))
 }
 
 pub fn ingest_kaikki_stream_with_telemetry(
     path: &Path,
     wn_lookup: &HashMap<(String, u8), u32>,
     arena: &mut StringArenaBuilder,
+) -> Result<(Vec<KaikkiEntryRec>, Vec<KaikkiSenseRec>, u64), PackError> {
+    ingest_kaikki_stream_with_telemetry_lang(path, wn_lookup, arena, Lang::En)
+}
+
+pub fn ingest_kaikki_stream_with_telemetry_lang(
+    path: &Path,
+    wn_lookup: &HashMap<(String, u8), u32>,
+    arena: &mut StringArenaBuilder,
+    lang: Lang,
 ) -> Result<(Vec<KaikkiEntryRec>, Vec<KaikkiSenseRec>, u64), PackError> {
     let mut reader = open_compressed_reader(path)?;
     let mut line = String::with_capacity(4096);
@@ -83,15 +105,23 @@ pub fn ingest_kaikki_stream_with_telemetry(
             .get("lang_code")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let lang = val.get("lang").and_then(|v| v.as_str()).unwrap_or("");
-        if lang_code != "en" && !lang.eq_ignore_ascii_case("English") {
+        let lang_name = val.get("lang").and_then(|v| v.as_str()).unwrap_or("");
+        let lang_ok = match lang {
+            Lang::En => lang_code == "en" || lang_name.eq_ignore_ascii_case("English"),
+            Lang::Tr => {
+                lang_code == "tr"
+                    || lang_name.eq_ignore_ascii_case("Turkish")
+                    || lang_name.eq_ignore_ascii_case("Türkçe")
+            }
+        };
+        if !lang_ok {
             continue;
         }
 
         let Some(word) = val.get("word").and_then(|v| v.as_str()).map(str::trim) else {
             continue;
         };
-        if word.is_empty() || word.len() > 48 || !is_valid_en_text(word.as_bytes()) {
+        if word.is_empty() || word.len() > 48 || !is_valid_text(word.as_bytes(), lang) {
             continue;
         }
 
@@ -105,16 +135,24 @@ pub fn ingest_kaikki_stream_with_telemetry(
         };
 
         let mut morph_flags = 0u32;
-        let word_low = fold_latin_to_ascii_lower(word);
+        let word_low = if lang == Lang::Tr {
+            tr_to_lowercase(word)
+        } else {
+            fold_latin_to_ascii_lower(word)
+        };
         if !seen_word_pos.insert((word_low.clone(), pos)) {
             continue;
         }
-        if indefinite_article(word, None) == "an" {
+        if lang == Lang::En && indefinite_article(word, None) == "an" {
             morph_flags |= KAIKKI_STARTS_VOWEL;
         }
 
         if pos == WN_POS_VERB {
-            if word_low.contains(' ') {
+            if lang == Lang::Tr {
+                if TR_ACTION_TRANSITIVE_VERBS.contains(&word_low.as_str()) {
+                    morph_flags |= KAIKKI_ACTION_TRANSITIVE;
+                }
+            } else if word_low.contains(' ') {
                 morph_flags |= KAIKKI_PHRASAL;
             } else if STATIVE_VERBS.contains(&word_low.as_str()) {
                 morph_flags |= KAIKKI_STATIVE;
@@ -175,7 +213,7 @@ pub fn ingest_kaikki_stream_with_telemetry(
             else {
                 continue;
             };
-            if gloss.len() < 8 || gloss.len() > 240 || !is_valid_en_text(gloss.as_bytes()) {
+            if gloss.len() < 8 || gloss.len() > 240 || !is_valid_text(gloss.as_bytes(), lang) {
                 continue;
             }
             let gloss_ps = arena.intern(gloss)?;
@@ -209,7 +247,7 @@ pub fn ingest_kaikki_stream_with_telemetry(
             sense_len,
             morph_flags,
             pos,
-            is_en_only: 1,
+            is_en_only: if lang == Lang::En { 1 } else { 0 },
             _pad: [0; 2],
         });
     }

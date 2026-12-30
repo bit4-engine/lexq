@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use lexq_core::units::{parse_decimal_rational, parse_unit, scale_only_to_si_rational, to_si_rational};
+use lexq_core::tr_morph::tr_strip_proper_suffix;
 use lexq_core::{
-    RationalQty, contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
-    count_words_bytes, fold_latin_char, fold_latin_to_ascii_lower, fold_latin_to_ascii_lower_into,
-    has_forbidden_tag, is_valid_en_text,
+    Lang, RationalQty, contains_word_bounded_folded, contains_word_bounded_str,
+    count_sentences_bytes, count_words_bytes, fold_latin_char, fold_latin_to_ascii_lower,
+    fold_latin_to_ascii_lower_into, has_forbidden_tag, is_valid_en_text, is_valid_text,
+    tr_to_lowercase,
 };
 
-use crate::extract::extract_rlvr_answer;
+use crate::extract::{extract_rlvr_answer, extract_rlvr_answer_lang, starts_with_ci_tr};
 use crate::json::{JsonVal, parse_json_bytes};
 use crate::spec::{
     JsonExpectedVal, JsonFieldType, LexqErrorKind, NliLabel, VerifierSpec, VerifyResult,
@@ -34,8 +36,12 @@ impl VerifyScratch {
 }
 
 pub fn verify_response(response: &str, spec: &VerifierSpec) -> VerifyResult {
+    verify_response_lang(response, spec, Lang::En)
+}
+
+pub fn verify_response_lang(response: &str, spec: &VerifierSpec, lang: Lang) -> VerifyResult {
     let mut scratch = VerifyScratch::new();
-    verify_bytes(response.as_bytes(), spec, &mut scratch)
+    verify_bytes_lang(response.as_bytes(), spec, lang, &mut scratch)
 }
 
 pub fn verify_with_steps(
@@ -44,7 +50,17 @@ pub fn verify_with_steps(
     spec: &VerifierSpec,
     scratch: &mut VerifyScratch,
 ) -> VerifyResult {
-    let mut res = verify_bytes(response, spec, scratch);
+    verify_with_steps_lang(response, steps, spec, Lang::En, scratch)
+}
+
+pub fn verify_with_steps_lang(
+    response: &[u8],
+    steps: Option<&[&str]>,
+    spec: &VerifierSpec,
+    lang: Lang,
+    scratch: &mut VerifyScratch,
+) -> VerifyResult {
+    let mut res = verify_bytes_lang(response, spec, lang, scratch);
     if !res.format_ok {
         return res;
     }
@@ -58,7 +74,7 @@ pub fn verify_with_steps(
                 res.prm_score = 0.0;
                 return res;
             }
-            if !is_valid_en_text(s.as_bytes()) {
+            if !is_valid_text(s.as_bytes(), lang) {
                 res.format_ok = false;
                 res.outcome_ok = false;
                 res.error_kind = LexqErrorKind::NonEnglishText;
@@ -68,7 +84,7 @@ pub fn verify_with_steps(
             }
         }
         if st.len() >= 2 {
-            let prm = crate::prm::score_lexq_steps(st, Some(spec));
+            let prm = crate::prm::score_lexq_steps_lang(st, Some(spec), lang);
             res.prm_score = prm.overall_score;
             res.first_error_step = prm.first_error_step;
             if let Some(err_idx) = prm.first_error_step
@@ -100,9 +116,79 @@ fn json_val_has_forbidden_tag(val: &JsonVal) -> bool {
     }
 }
 
+fn map_tr_nli_label(raw: &str) -> Option<NliLabel> {
+    let low = tr_to_lowercase(raw.trim());
+    match low.as_str() {
+        "destekleniyor" | "destekli" | "doğru" | "dogru" => Some(NliLabel::Supported),
+        "çürütülüyor" | "curutuluyor" | "çelişiyor" | "celisiyor" | "yanlış" | "yanlis" => {
+            Some(NliLabel::Refuted)
+        }
+        "belirtilmemiş" | "belirtilmemis" | "bilinmiyor" | "yetersiz bilgi" | "bahsedilmiyor" => {
+            Some(NliLabel::NotMentioned)
+        }
+        _ => NliLabel::parse_wire(raw),
+    }
+}
+
+fn rewrite_tr_response_lines(resp: &str, spec: &VerifierSpec) -> String {
+    let mut lines = Vec::new();
+    for line in resp.lines() {
+        let l = line.trim();
+        let mut replaced: Option<String> = None;
+        for (tr_p, en_p) in [
+            ("son cevap:", "Final answer:"),
+            ("nihai cevap:", "Final answer:"),
+            ("son karar:", "Final verdict:"),
+            ("cevap:", "Answer:"),
+            ("sonuç:", "Result:"),
+            ("karar:", "Verdict:"),
+            ("kanıt:", "Span:"),
+            ("özellik:", "Attribute:"),
+            ("kaynak a:", "Doc A:"),
+            ("kaynak b:", "Doc B:"),
+        ] {
+            if let Some(after_raw) = starts_with_ci_tr(l, tr_p) {
+                let after = after_raw.trim();
+                if en_p == "Verdict:" && matches!(spec, VerifierSpec::NliWithSpan { .. }) {
+                    if let Some(lbl) = map_tr_nli_label(after) {
+                        replaced = Some(format!("Verdict: {}", lbl.as_wire()));
+                    } else {
+                        replaced = Some(format!("Verdict: {after}"));
+                    }
+                } else if en_p == "Span:" && matches!(spec, VerifierSpec::NliWithSpan { .. }) {
+                    let up = tr_to_lowercase(strip_outer_span_quotes(after));
+                    if up == "yok" || up == "none" {
+                        replaced = Some("Span: NONE".to_owned());
+                    } else {
+                        replaced = Some(format!("Span: {after}"));
+                    }
+                } else {
+                    replaced = Some(format!("{en_p} {after}"));
+                }
+                break;
+            }
+        }
+        if let Some(r) = replaced {
+            lines.push(r);
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn verify_bytes(
     response: &[u8],
     spec: &VerifierSpec,
+    scratch: &mut VerifyScratch,
+) -> VerifyResult {
+    verify_bytes_lang(response, spec, Lang::En, scratch)
+}
+
+pub fn verify_bytes_lang(
+    response: &[u8],
+    spec: &VerifierSpec,
+    lang: Lang,
     scratch: &mut VerifyScratch,
 ) -> VerifyResult {
     let Ok(resp_str) = core::str::from_utf8(response) else {
@@ -113,10 +199,213 @@ pub fn verify_bytes(
         return fail_format(LexqErrorKind::ForbiddenTag);
     }
 
-    if !is_valid_en_text(response) {
+    if !is_valid_text(response, lang) {
         return fail_format(LexqErrorKind::NonEnglishText);
     }
 
+    if lang == Lang::Tr {
+        return verify_tr_str(resp_str, spec, scratch);
+    }
+
+    let _ = is_valid_en_text; // retained import usage check
+    verify_bytes_inner(resp_str, spec, scratch)
+}
+
+fn verify_tr_str(
+    resp_str: &str,
+    spec: &VerifierSpec,
+    scratch: &mut VerifyScratch,
+) -> VerifyResult {
+    let rewritten = rewrite_tr_response_lines(resp_str, spec);
+    let res = match spec {
+        VerifierSpec::ExactEntityAlias {
+            canonical,
+            aliases,
+            case_sensitive,
+        } => {
+            let extracted = match extract_rlvr_answer_lang(resp_str, false, Lang::Tr) {
+                Ok(v) => v,
+                Err(k) => return finish_grade_res(Err((true, k))),
+            };
+            let cleaned = strip_punct_edges(&extracted);
+            let stripped = tr_strip_proper_suffix(cleaned);
+            let direct = matches_norm_or_folded(cleaned, strip_punct_edges(canonical), *case_sensitive, scratch)
+                || aliases
+                    .iter()
+                    .any(|a| matches_norm_or_folded(cleaned, strip_punct_edges(a), *case_sensitive, scratch));
+            let via_strip = stripped != cleaned
+                && (matches_norm_or_folded(stripped, strip_punct_edges(canonical), *case_sensitive, scratch)
+                    || aliases.iter().any(|a| {
+                        matches_norm_or_folded(stripped, strip_punct_edges(a), *case_sensitive, scratch)
+                    }));
+            if direct || via_strip {
+                Ok(())
+            } else {
+                Err((true, LexqErrorKind::AliasMismatch))
+            }
+        }
+        VerifierSpec::ExactIntOrYear {
+            expected,
+            allow_year_suffix,
+            min_val,
+            max_val,
+        } => {
+            let extracted = match extract_rlvr_answer_lang(resp_str, false, Lang::Tr) {
+                Ok(v) => v,
+                Err(k) => return finish_grade_res(Err((true, k))),
+            };
+            let cleaned = strip_punct_edges(&extracted);
+            let stripped = tr_strip_proper_suffix(cleaned);
+            let direct = grade_exact_int_or_year(
+                &format!("Final answer: {cleaned}"),
+                *expected,
+                *allow_year_suffix,
+                *min_val,
+                *max_val,
+            );
+            if direct.is_ok() || stripped == cleaned {
+                direct
+            } else {
+                grade_exact_int_or_year(
+                    &format!("Final answer: {stripped}"),
+                    *expected,
+                    *allow_year_suffix,
+                    *min_val,
+                    *max_val,
+                )
+            }
+        }
+        VerifierSpec::ExactLabel {
+            expected,
+            allowed_labels,
+            case_sensitive,
+        } => {
+            let extracted = match extract_rlvr_answer_lang(resp_str, false, Lang::Tr) {
+                Ok(v) => v,
+                Err(k) => return finish_grade_res(Err((true, k))),
+            };
+            grade_exact_label(
+                &format!("Final answer: {extracted}"),
+                expected,
+                allowed_labels,
+                *case_sensitive,
+                scratch,
+            )
+        }
+        VerifierSpec::AbstentionCheck {
+            should_abstain: true,
+            forbidden_leak_terms,
+            abstention_phrases,
+            ..
+        } => {
+            if has_leak_term(resp_str, forbidden_leak_terms) {
+                Err((true, LexqErrorKind::ParametricLeak))
+            } else {
+                let extracted = match extract_rlvr_answer_lang(resp_str, false, Lang::Tr) {
+                    Ok(v) => v,
+                    Err(k) => return finish_grade_res(Err((true, k))),
+                };
+                let norm = tr_to_lowercase(strip_punct_edges(&extracted));
+                let default_tr = [
+                    "metinde belirtilmemiştir",
+                    "metinde belirtilmemiş",
+                    "verilen metinde belirtilmemiştir",
+                    "verilen metinde yer almamaktadır",
+                    "pasajda geçmemektedir",
+                    "metinden belirlenemez",
+                    "yeterli bilgi yoktur",
+                    "metinde geçmiyor",
+                    "not stated in the provided text",
+                    "not mentioned",
+                ];
+                let ok = if abstention_phrases.is_empty() {
+                    default_tr.iter().any(|p| norm.contains(p))
+                } else {
+                    abstention_phrases.iter().any(|p| norm.contains(&tr_to_lowercase(strip_punct_edges(p))))
+                        || default_tr.iter().any(|p| norm.contains(p))
+                };
+                if ok && count_words_bytes(norm.as_bytes()) <= 16 {
+                    Ok(())
+                } else {
+                    Err((true, LexqErrorKind::ExactMismatch))
+                }
+            }
+        }
+        VerifierSpec::AbstentionCheck {
+            should_abstain: false,
+            expected_answer,
+            aliases,
+            ..
+        } => {
+            let exp = match expected_answer.as_deref() {
+                Some(e) => e,
+                None => return fail_format(LexqErrorKind::ParseFailure),
+            };
+            let extracted = match extract_rlvr_answer_lang(resp_str, false, Lang::Tr) {
+                Ok(v) => v,
+                Err(k) => return finish_grade_res(Err((true, k))),
+            };
+            let cleaned = strip_punct_edges(&extracted);
+            let stripped = tr_strip_proper_suffix(cleaned);
+            let matched = matches_norm_or_folded(cleaned, strip_punct_edges(exp), false, scratch)
+                || aliases
+                    .iter()
+                    .any(|a| matches_norm_or_folded(cleaned, strip_punct_edges(a), false, scratch))
+                || (stripped != cleaned
+                    && (matches_norm_or_folded(stripped, strip_punct_edges(exp), false, scratch)
+                        || aliases.iter().any(|a| {
+                            matches_norm_or_folded(stripped, strip_punct_edges(a), false, scratch)
+                        })));
+            if matched {
+                Ok(())
+            } else {
+                Err((true, LexqErrorKind::AliasMismatch))
+            }
+        }
+        _ => {
+            let en_res = verify_bytes_inner(&rewritten, spec, scratch);
+            return en_res;
+        }
+    };
+    finish_grade_res(res)
+}
+
+fn finish_grade_res(res: Result<(), (bool, LexqErrorKind)>) -> VerifyResult {
+    match res {
+        Ok(()) => VerifyResult {
+            outcome_ok: true,
+            prm_score: 1.0,
+            format_ok: true,
+            error_kind: LexqErrorKind::None,
+            first_error_step: None,
+        },
+        Err((raw_format_ok, kind)) => {
+            let format_ok = raw_format_ok
+                && !matches!(
+                    kind,
+                    LexqErrorKind::FormatViolation
+                        | LexqErrorKind::ForbiddenTag
+                        | LexqErrorKind::NonEnglishText
+                        | LexqErrorKind::SchemaViolation
+                        | LexqErrorKind::ConstraintViolation
+                        | LexqErrorKind::ParseFailure
+                );
+            VerifyResult {
+                outcome_ok: false,
+                prm_score: 0.0,
+                format_ok,
+                error_kind: kind,
+                first_error_step: None,
+            }
+        }
+    }
+}
+
+fn verify_bytes_inner(
+    resp_str: &str,
+    spec: &VerifierSpec,
+    scratch: &mut VerifyScratch,
+) -> VerifyResult {
     let res = match spec {
         VerifierSpec::ExactLabel {
             expected,
@@ -144,51 +433,12 @@ pub fn verify_bytes(
             aliases,
             require_all_keys,
         } => grade_key_value_map(resp_str, expected, aliases, *require_all_keys, scratch),
-        VerifierSpec::NliWithSpan {
-            label,
-            passage,
-            gold_spans,
-            max_span_chars,
-            max_passage_ratio,
-            forbidden_leak_terms,
-        } => grade_nli_with_span(
-            resp_str,
-            *label,
-            passage,
-            gold_spans,
-            *max_span_chars,
-            *max_passage_ratio,
-            forbidden_leak_terms,
-            scratch,
-        ),
-        VerifierSpec::AbstentionCheck {
-            should_abstain,
-            expected_answer,
-            aliases,
-            abstention_phrases,
-            passage: _,
-            forbidden_leak_terms,
-        } => grade_abstention(
-            resp_str,
-            *should_abstain,
-            expected_answer.as_deref(),
-            aliases,
-            abstention_phrases,
-            forbidden_leak_terms,
-            scratch,
-        ),
         VerifierSpec::StrictJsonSchema {
             required_keys,
             allow_extra_keys,
             exact_values,
             require_sorted_keys,
-        } => grade_strict_json(
-            resp_str,
-            required_keys,
-            *allow_extra_keys,
-            exact_values.as_ref(),
-            *require_sorted_keys,
-        ),
+        } => grade_strict_json(resp_str, required_keys, *allow_extra_keys, exact_values.as_ref(), *require_sorted_keys),
         VerifierSpec::ConstraintBundle {
             min_words,
             max_words,
@@ -216,6 +466,39 @@ pub fn verify_bytes(
             *require_sorted,
             *ending_punct,
             *forbid_markdown_bullets,
+            scratch,
+        ),
+        VerifierSpec::NliWithSpan {
+            label,
+            passage,
+            gold_spans,
+            max_span_chars,
+            max_passage_ratio,
+            forbidden_leak_terms,
+        } => grade_nli_with_span(
+            resp_str,
+            *label,
+            passage,
+            gold_spans,
+            *max_span_chars,
+            *max_passage_ratio,
+            forbidden_leak_terms,
+            scratch,
+        ),
+        VerifierSpec::AbstentionCheck {
+            should_abstain,
+            expected_answer,
+            aliases,
+            abstention_phrases,
+            forbidden_leak_terms,
+            ..
+        } => grade_abstention(
+            resp_str,
+            *should_abstain,
+            expected_answer.as_deref(),
+            aliases,
+            abstention_phrases,
+            forbidden_leak_terms,
             scratch,
         ),
         VerifierSpec::ExactQty {
@@ -258,35 +541,7 @@ pub fn verify_bytes(
             scratch,
         ),
     };
-
-    match res {
-        Ok(()) => VerifyResult {
-            outcome_ok: true,
-            prm_score: 1.0,
-            format_ok: true,
-            error_kind: LexqErrorKind::None,
-            first_error_step: None,
-        },
-        Err((raw_format_ok, kind)) => {
-            let format_ok = raw_format_ok
-                && !matches!(
-                    kind,
-                    LexqErrorKind::FormatViolation
-                        | LexqErrorKind::ForbiddenTag
-                        | LexqErrorKind::NonEnglishText
-                        | LexqErrorKind::SchemaViolation
-                        | LexqErrorKind::ConstraintViolation
-                        | LexqErrorKind::ParseFailure
-                );
-            VerifyResult {
-                outcome_ok: false,
-                prm_score: 0.0,
-                format_ok,
-                error_kind: kind,
-                first_error_step: None,
-            }
-        }
-    }
+    finish_grade_res(res)
 }
 
 #[inline]

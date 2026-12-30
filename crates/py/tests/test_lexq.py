@@ -269,6 +269,68 @@ def test_cross_topic_lessons_and_audit() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_multilingual_tr_and_bilingual_bridge() -> None:
+    import subprocess
+
+    cli = Path("target/release/lexq-cli")
+    if not cli.exists():
+        return
+    tr_p1 = lexq.generate_samples(
+        count=6, seed=77, domain="logic", mode="rlvr", families=["drt_transitive_order"], lang="tr"
+    )
+    assert len(tr_p1) == 6
+    rw = lexq.compute_grpo_reward(tr_p1[0]["response"], tr_p1[0]["verifier_spec"], tr_p1[0]["steps"], lang="tr")
+    assert rw["outcome_ok"] is True and rw["format_ok"] is True and rw["reward"] >= 0.99
+
+    hint = lexq.diagnose_and_coach("Son cevap: yanlış", tr_p1[0]["verifier_spec"], lang="tr")
+    assert hint["needs_coaching"] is True and hint["answer_leaked"] is False
+
+    tr_p2 = lexq.generate_samples(
+        count=4, seed=78, domain="ling", mode="rlvr", families=["syntax_isomorphism"], lang="tr"
+    )
+    assert len(tr_p2) == 4 and all(x["verified"] is True for x in tr_p2)
+
+    tmp = Path(tempfile.mkdtemp(prefix="lexq_py_tr_"))
+    try:
+        wd_tr = tmp / "wd_tr.jsonl"
+        wd_tr.write_text(
+            '{"id":"Q43","labels":{"tr":{"value":"Türkiye"}},"sitelinks":{"trwiki":{"title":"Türkiye"}},"sitelinks_count":200,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q6256"}}}}],"P36":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q404"}}}}]}}\n'
+            '{"id":"Q404","labels":{"tr":{"value":"Ankara"}},"sitelinks":{"trwiki":{"title":"Ankara"}},"sitelinks_count":120,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}],"P17":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q43"}}}}]}}\n',
+            encoding="utf-8",
+        )
+        wd_en = tmp / "wd_en.jsonl"
+        wd_en.write_text(
+            '{"id":"Q43","labels":{"en":{"value":"Turkey"}},"sitelinks":{"enwiki":{"title":"Turkey"}},"sitelinks_count":200,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q6256"}}}}]}}\n'
+            '{"id":"Q404","labels":{"en":{"value":"Ankara"}},"sitelinks":{"enwiki":{"title":"Ankara"}},"sitelinks_count":120,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}]}}\n',
+            encoding="utf-8",
+        )
+        pack_tr = tmp / "pack_tr.bin"
+        pack_en = tmp / "pack_en.bin"
+        subprocess.run(
+            [str(cli), "ingest", "--lang", "tr", "--wikidata", str(wd_tr), "--out", str(pack_tr)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [str(cli), "ingest", "--lang", "en", "--wikidata", str(wd_en), "--out", str(pack_en)],
+            check=True, capture_output=True,
+        )
+        lessons = lexq.generate_lessons(
+            str(pack_tr), count=2, seed=99, lang="tr", bridge_pack_path=str(pack_en)
+        )
+        assert len(lessons) > 0
+        assert any("cross_lingual_qid_bridge" in l["bridges"] for l in lessons)
+
+        out_dir = tmp / "tr_lessons"
+        man = lexq.generate_lesson_stream(
+            out_dir=str(out_dir), pack_path=str(pack_tr), target_tokens=2000,
+            shard_tokens=50000, seed=99, lang="tr", bridge_pack_path=str(pack_en),
+        )
+        rep = lexq.audit_dataset(str(out_dir / man["shards"][0]), mode="pretrain", lang="tr")
+        assert rep["failed_records"] == 0 and rep["duplicate_prompt_count"] == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     os.environ.setdefault(
         "LEXQ_LIB_PATH",
@@ -280,6 +342,7 @@ if __name__ == "__main__":
         test_pretrain_stream_and_audit_dataset,
         test_mastery_exam_distill_gating_and_rlvr_loop,
         test_cross_topic_lessons_and_audit,
+        test_multilingual_tr_and_bilingual_bridge,
     ):
         fn()
         print(f"PASS {fn.__name__}")

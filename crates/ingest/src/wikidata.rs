@@ -15,7 +15,7 @@ use lexq_core::pack::schema::{
     VAL_KIND_SCALED_DECIMAL, VAL_KIND_STR,
 };
 use lexq_core::units::parse_decimal_rational;
-use lexq_core::{PackError, is_valid_en_text, norm_xxh3_64};
+use lexq_core::{Lang, PackError, is_valid_text, norm_xxh3_64, tr_to_lowercase};
 
 use crate::props::{find_prop, map_type_from_str, map_wikidata_unit_id};
 use crate::writer::StringArenaBuilder;
@@ -108,6 +108,15 @@ pub fn ingest_wikidata_stream_with_telemetry(
     min_sitelinks: u32,
     max_entities: usize,
 ) -> Result<(Vec<StagedEntity>, WikidataTelemetry), PackError> {
+    ingest_wikidata_stream_with_telemetry_lang(path, min_sitelinks, max_entities, Lang::En)
+}
+
+pub fn ingest_wikidata_stream_with_telemetry_lang(
+    path: &Path,
+    min_sitelinks: u32,
+    max_entities: usize,
+    lang: Lang,
+) -> Result<(Vec<StagedEntity>, WikidataTelemetry), PackError> {
     let mut reader = open_compressed_reader(path)?;
     let mut line = String::with_capacity(4096);
     let cap_limit = max_entities.max(1);
@@ -116,6 +125,16 @@ pub fn ingest_wikidata_stream_with_telemetry(
     let mut qid_pos: HashMap<u64, usize> = HashMap::new();
     let mut effective_min = min_sitelinks;
     let mut telem = WikidataTelemetry::default();
+    let lang_needle = if lang == Lang::Tr {
+        b"\"tr\"".as_slice()
+    } else {
+        b"\"en\"".as_slice()
+    };
+    let wiki_needle = if lang == Lang::Tr {
+        b"\"trwiki\"".as_slice()
+    } else {
+        b"\"enwiki\"".as_slice()
+    };
 
     loop {
         line.clear();
@@ -132,20 +151,20 @@ pub fn ingest_wikidata_stream_with_telemetry(
         }
         // Fast pre-JSON byte filter to avoid parsing 95%+ irrelevant lines on 100M+ Wikidata dumps
         let sb = s.as_bytes();
-        if !contains_subslice(sb, b"\"en\"") && !contains_subslice(sb, b"\"label\"") {
+        if !contains_subslice(sb, lang_needle) && !contains_subslice(sb, b"\"label\"") {
             continue;
         }
         if effective_min > 0
             && !contains_subslice(sb, b"\"sitelinks\"")
             && !contains_subslice(sb, b"\"sitelinks_count\"")
-            && !contains_subslice(sb, b"\"enwiki\"")
+            && !contains_subslice(sb, wiki_needle)
         {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(s) else {
             continue;
         };
-        if let Some(ent) = parse_wikidata_item(&val, effective_min, &mut telem) {
+        if let Some(ent) = parse_wikidata_item(&val, effective_min, &mut telem, lang) {
             if let Some(&prev_idx) = qid_pos.get(&ent.qid_num) {
                 if ent.pop_score > entities[prev_idx].pop_score {
                     entities[prev_idx] = ent;
@@ -188,39 +207,56 @@ fn parse_wikidata_item(
     val: &Value,
     min_sitelinks: u32,
     telem: &mut WikidataTelemetry,
+    lang: Lang,
 ) -> Option<StagedEntity> {
     let id_str = val.get("id")?.as_str()?;
     let qid_num = parse_qid_num(id_str)?;
+    let lang_key = lang.as_str();
+    let wiki_key = if lang == Lang::Tr { "trwiki" } else { "enwiki" };
 
-    // Support standard Wikidata `labels.en.value` or simplified `label`
+    // Support standard Wikidata `labels.<lang>.value` or simplified `label`
     let label = val
         .get("labels")
-        .and_then(|l| l.get("en"))
-        .and_then(|en| en.get("value"))
+        .and_then(|l| l.get(lang_key))
+        .and_then(|entry| entry.get("value"))
         .and_then(|v| v.as_str())
         .or_else(|| val.get("label").and_then(|v| v.as_str()))?
         .trim()
         .to_owned();
 
-    if label.is_empty() || label.len() > 128 || !is_valid_en_text(label.as_bytes()) {
+    if label.is_empty() || label.len() > 128 || !is_valid_text(label.as_bytes(), lang) {
         return None;
     }
-    let label_low = label.to_ascii_lowercase();
+    let label_low = if lang == Lang::Tr {
+        tr_to_lowercase(&label)
+    } else {
+        label.to_ascii_lowercase()
+    };
     if label_low.starts_with("list of ")
         || label_low.starts_with("index of ")
         || label_low.starts_with("category:")
         || label_low.starts_with("template:")
         || label_low.contains("(disambiguation)")
+        || label_low.starts_with("liste:")
+        || label_low.starts_with("kategori:")
+        || label_low.starts_with("şablon:")
+        || label_low.contains("(anlam ayrımı)")
     {
         return None;
     }
 
     let enwiki_title = val
         .get("sitelinks")
-        .and_then(|sl| sl.get("enwiki"))
+        .and_then(|sl| sl.get(wiki_key))
         .and_then(|ew| ew.get("title"))
         .and_then(|t| t.as_str())
-        .or_else(|| val.get("enwiki_title").and_then(|v| v.as_str()))
+        .or_else(|| {
+            if lang == Lang::Tr {
+                val.get("trwiki_title").and_then(|v| v.as_str())
+            } else {
+                val.get("enwiki_title").and_then(|v| v.as_str())
+            }
+        })
         .map(|s| s.trim().to_owned());
 
     let pop_score = val
@@ -264,7 +300,7 @@ fn parse_wikidata_item(
     let mut seen_norm: Vec<u64> = vec![norm_xxh3_64(&label)];
     if let Some(arr) = val
         .get("aliases")
-        .and_then(|a| a.get("en"))
+        .and_then(|a| a.get(lang_key))
         .and_then(|v| v.as_array())
         .or_else(|| val.get("aliases").and_then(|v| v.as_array()))
     {
@@ -275,7 +311,7 @@ fn parse_wikidata_item(
                 .or_else(|| item.as_str());
             if let Some(al) = raw_al {
                 let t = al.trim();
-                if (2..=64).contains(&t.len()) && is_valid_en_text(t.as_bytes()) {
+                if (2..=64).contains(&t.len()) && is_valid_text(t.as_bytes(), lang) {
                     let h = norm_xxh3_64(t);
                     if !seen_norm.contains(&h) {
                         seen_norm.push(h);
@@ -313,7 +349,7 @@ fn parse_wikidata_item(
                     continue;
                 }
                 let rank_weight = if rank == "preferred" { 2u8 } else { 1u8 };
-                if let Some(parsed_val) = parse_claim_statement(stmt, telem) {
+                if let Some(parsed_val) = parse_claim_statement(stmt, telem, lang) {
                     let cand = StagedClaim {
                         pid,
                         val: parsed_val,
@@ -358,7 +394,11 @@ fn extract_claim_entity_id(stmt: &Value) -> Option<&str> {
         .or_else(|| stmt.get("value").and_then(|v| v.as_str()))
 }
 
-fn parse_claim_statement(stmt: &Value, telem: &mut WikidataTelemetry) -> Option<RawClaimVal> {
+fn parse_claim_statement(
+    stmt: &Value,
+    telem: &mut WikidataTelemetry,
+    lang: Lang,
+) -> Option<RawClaimVal> {
     let dv = stmt.get("mainsnak").and_then(|m| m.get("datavalue"))?;
     let ty = dv.get("type")?.as_str()?;
     let val = dv.get("value")?;
@@ -403,7 +443,7 @@ fn parse_claim_statement(stmt: &Value, telem: &mut WikidataTelemetry) -> Option<
         }
         "string" => {
             let s = val.as_str()?.trim();
-            if !s.is_empty() && s.len() <= 128 && is_valid_en_text(s.as_bytes()) {
+            if !s.is_empty() && s.len() <= 128 && is_valid_text(s.as_bytes(), lang) {
                 Some(RawClaimVal::Str(s.to_owned()))
             } else {
                 None

@@ -9,6 +9,7 @@ pub const FLAG_WIKIPEDIA_LEADS: u32 = 1 << 1;
 pub const FLAG_WORDNET: u32 = 1 << 2;
 pub const FLAG_KAIKKI: u32 = 1 << 3;
 pub const FLAG_CONCEPTNET: u32 = 1 << 4;
+pub const FLAG_LANG_TR: u32 = 1 << 5;
 
 pub const TYPE_PERSON: u32 = 1 << 0;
 pub const TYPE_PLACE: u32 = 1 << 1;

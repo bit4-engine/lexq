@@ -224,3 +224,62 @@ fn test_phase1_core_units_text_and_decimals() {
     assert!(parse_decimal_rational(",500").is_err());
     assert!(parse_decimal_rational("1.2,3").is_err());
 }
+
+#[test]
+fn test_lang_tr_text_and_morphology() {
+    use lexq_core::tr_morph::{
+        tr_ablative, tr_accusative, tr_active_past, tr_dative, tr_genitive, tr_locative,
+        tr_passive_past, tr_plural, tr_strip_proper_suffix,
+    };
+    use lexq_core::{Lang, is_valid_text, tr_to_lowercase};
+
+    assert_eq!(Lang::parse("tr"), Some(Lang::Tr));
+    assert_eq!(Lang::parse("türkçe"), Some(Lang::Tr));
+    assert_eq!(Lang::parse("en"), Some(Lang::En));
+    assert_eq!(tr_to_lowercase("İSTANBUL IŞIK ÇĞÖŞÜ"), "istanbul ışık çğöşü");
+
+    let dense_tr = "İstanbul'un güçlü ışığı çağdaş ölçüm yöntemleriyle değerlendirildi, çünkü çeşitli şehirlerdeki öğrencilerin çalışması önem taşır; ₺250 bütçe ayrıldı.";
+    assert!(is_valid_text(dense_tr.as_bytes(), Lang::Tr));
+    assert!(!is_valid_text("Merhaba 世界".as_bytes(), Lang::Tr));
+    assert!(!is_valid_text("Bağlantı [[Ankara]]".as_bytes(), Lang::Tr));
+
+    assert_eq!(tr_genitive("Ankara", true), "Ankara'nın");
+    assert_eq!(tr_genitive("İstanbul", true), "İstanbul'un");
+    assert_eq!(tr_genitive("İzmir", true), "İzmir'in");
+    assert_eq!(tr_genitive("1923", true), "1923'ün");
+
+    assert_eq!(tr_locative("Ankara", true), "Ankara'da");
+    assert_eq!(tr_locative("Paris", true), "Paris'te");
+    assert_eq!(tr_locative("1923", true), "1923'te");
+    assert_eq!(tr_locative("1920", true), "1920'de");
+    assert_eq!(tr_locative("2000", true), "2000'de");
+
+    assert_eq!(tr_ablative("Ankara", true), "Ankara'dan");
+    assert_eq!(tr_ablative("Paris", true), "Paris'ten");
+    assert_eq!(tr_dative("Ankara", true), "Ankara'ya");
+    assert_eq!(tr_dative("İstanbul", true), "İstanbul'a");
+    assert_eq!(tr_dative("İzmir", true), "İzmir'e");
+
+    assert_eq!(tr_accusative("Ankara", true), "Ankara'yı");
+    assert_eq!(tr_accusative("İstanbul", true), "İstanbul'u");
+    assert_eq!(tr_accusative("kitap", false), "kitabı");
+    assert_eq!(tr_accusative("ekmek", false), "ekmeği");
+    assert_eq!(tr_plural("elma"), "elmalar");
+    assert_eq!(tr_plural("ev"), "evler");
+
+    assert_eq!(tr_active_past("kes"), "kesti");
+    assert_eq!(tr_active_past("hazırla"), "hazırladı");
+    assert_eq!(tr_active_past("ölç"), "ölçtü");
+    assert_eq!(tr_active_past("kontrol et"), "kontrol etti");
+
+    assert_eq!(tr_passive_past("kes"), "kesildi");
+    assert_eq!(tr_passive_past("hazırla"), "hazırlandı");
+    assert_eq!(tr_passive_past("onar"), "onarıldı");
+    assert_eq!(tr_passive_past("ölç"), "ölçüldü");
+    assert_eq!(tr_passive_past("kontrol et"), "kontrol edildi");
+
+    assert_eq!(tr_strip_proper_suffix("Ankara'da"), "Ankara");
+    assert_eq!(tr_strip_proper_suffix("1923'te"), "1923");
+    assert_eq!(tr_strip_proper_suffix("İstanbul'un"), "İstanbul");
+    assert_eq!(tr_strip_proper_suffix("O'Connor"), "O'Connor");
+}

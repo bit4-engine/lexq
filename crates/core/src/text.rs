@@ -126,6 +126,94 @@ pub fn find_word_bounded_unique(haystack: &str, needle: &str) -> Option<usize> {
     found
 }
 
+/// Turkish-aware lowercase conversion (`İ -> i`, `I -> ı`, `Ç -> ç`, `Ğ -> ğ`,
+/// `Ö -> ö`, `Ş -> ş`, `Ü -> ü`).
+pub fn tr_to_lowercase(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            'Ç' => out.push('ç'),
+            'Ğ' => out.push('ğ'),
+            'Ö' => out.push('ö'),
+            'Ş' => out.push('ş'),
+            'Ü' => out.push('ü'),
+            c if c.is_ascii_uppercase() => out.push(c.to_ascii_lowercase()),
+            c => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Language-aware Anti-Swamp text validator.
+/// - `Lang::En`: identical to [`is_valid_en_text`].
+/// - `Lang::Tr`: allows the same Latin-1 / Latin Extended-A / SI alphabet plus `'₺'`,
+///   without rejecting dense Turkish paragraphs (`>16%` non-ASCII Latin letters), while
+///   still rejecting CJK/Cyrillic/Arabic/emoji, raw HTML entities, and Wiki markup.
+pub fn is_valid_text(bytes: &[u8], lang: crate::types::Lang) -> bool {
+    match lang {
+        crate::types::Lang::En => is_valid_en_text(bytes),
+        crate::types::Lang::Tr => {
+            let Ok(s) = core::str::from_utf8(bytes) else {
+                return false;
+            };
+            for ch in s.chars() {
+                let cp = ch as u32;
+                let allowed = match cp {
+                    0x000A => true,
+                    0x0020..=0x007E => true,
+                    0x00A3 => true,
+                    0x00B0 | 0x00B1 => true,
+                    0x00B2 | 0x00B3 => true,
+                    0x00B5 | 0x03BC => true,
+                    0x03A9 | 0x2126 => true,
+                    0x00C0..=0x00FF => true,
+                    0x0100..=0x017F => true,
+                    0x2013 | 0x2014 => true,
+                    0x2018 | 0x2019 => true,
+                    0x201C | 0x201D => true,
+                    0x2026 => true,
+                    0x20AC | 0x20BA => true, // '€', '₺'
+                    0x2248 | 0x2260 | 0x2264 | 0x2265 => true,
+                    _ => false,
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+            !has_raw_markup_or_entity(bytes)
+        }
+    }
+}
+
+#[inline]
+fn has_raw_markup_or_entity(bytes: &[u8]) -> bool {
+    contains_ascii_ci(bytes, b"&amp;")
+        || contains_ascii_ci(bytes, b"&nbsp;")
+        || contains_ascii_ci(bytes, b"&quot;")
+        || contains_ascii_ci(bytes, b"&ndash;")
+        || contains_ascii_ci(bytes, b"&mdash;")
+        || contains_ascii_ci(bytes, b"&lt;")
+        || contains_ascii_ci(bytes, b"&gt;")
+        || contains_ascii_ci(bytes, b"&apos;")
+        || contains_bytes(bytes, b"&#")
+        || contains_bytes(bytes, b"[[")
+        || contains_bytes(bytes, b"]]")
+        || contains_bytes(bytes, b"{{")
+        || contains_bytes(bytes, b"}}")
+        || contains_bytes(bytes, b"{|")
+        || contains_bytes(bytes, b"|}")
+        || contains_bytes(bytes, b"'''")
+        || contains_ascii_ci(bytes, b"<ref>")
+        || contains_ascii_ci(bytes, b"<ref ")
+        || contains_ascii_ci(bytes, b"</ref>")
+}
+
 /// Enforces `EN + Latin Extended-A proper-noun` Anti-Swamp allowlist in a zero-allocation UTF-8 pass.
 pub fn is_valid_en_text(bytes: &[u8]) -> bool {
     let Ok(s) = core::str::from_utf8(bytes) else {

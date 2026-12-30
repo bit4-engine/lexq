@@ -7,10 +7,10 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use lexq_core::{
-    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
-    PackError, PackSplit, Pillar, SplitMix64, has_forbidden_tag, is_valid_en_text,
+    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, Lang, OutputFormat,
+    PackError, PackSplit, Pillar, SplitMix64, has_forbidden_tag, is_valid_text,
 };
-use lexq_verify::{VerifyScratch, verify_with_steps};
+use lexq_verify::{VerifyScratch, verify_with_steps_lang};
 
 use crate::index::PackGenIndex;
 pub use crate::index::pack_has_m3;
@@ -82,6 +82,7 @@ pub struct GenerateConfig {
     pub shard_tokens: u64,
     pub pack_path: Option<PathBuf>,
     pub split: PackSplit,
+    pub lang: Lang,
     pub emit_verify_manifest: bool,
     pub family_weights: [u32; FamilyId::COUNT],
 }
@@ -103,6 +104,7 @@ impl Default for GenerateConfig {
             shard_tokens: 50_000_000,
             pack_path: None,
             split: PackSplit::All,
+            lang: Lang::En,
             emit_verify_manifest: false,
             family_weights: [0u32; FamilyId::COUNT],
         }
@@ -214,6 +216,20 @@ pub fn active_families_for_domain(
     }
 }
 
+pub const TR_P1_P2_FAMILIES: [FamilyId; 11] = [
+    FamilyId::DrtTransitiveOrder,
+    FamilyId::DrtEntityState,
+    FamilyId::DrtScheduleGrid,
+    FamilyId::DrtUnsolvableTrap,
+    FamilyId::ConstraintNumberedList,
+    FamilyId::ConstraintStrictJson,
+    FamilyId::ConstraintMultiRule,
+    FamilyId::NatlogMonotonicity,
+    FamilyId::SyntaxIsomorphism,
+    FamilyId::LexSenseContrast,
+    FamilyId::CommonsenseConflict,
+];
+
 fn resolve_active_families_and_weights(
     cfg: &GenerateConfig,
     pack: Option<&KnowledgePack>,
@@ -226,11 +242,13 @@ fn resolve_active_families_and_weights(
             match f.pillar() {
                 Pillar::Logic => {}
                 Pillar::Ling => {
-                    let Some(p) = pack else {
-                        return Err(PackError::MissingSection);
-                    };
-                    if !pack_has_m3(p) {
-                        return Err(PackError::UnsupportedInMilestone(3));
+                    if cfg.lang == Lang::En {
+                        let Some(p) = pack else {
+                            return Err(PackError::MissingSection);
+                        };
+                        if !pack_has_m3(p) {
+                            return Err(PackError::UnsupportedInMilestone(3));
+                        }
                     }
                 }
                 Pillar::World | Pillar::Rag => {
@@ -251,7 +269,33 @@ fn resolve_active_families_and_weights(
         return Ok((active, weights));
     }
 
-    let mut active = active_families_for_domain(cfg.domain, pack)?.to_vec();
+    let mut active = if cfg.lang == Lang::Tr {
+        match cfg.domain {
+            Domain::Logic => FamilyId::P1_FAMILIES.to_vec(),
+            Domain::Ling => P2_FAMILIES.to_vec(),
+            Domain::World => {
+                if pack.is_none() {
+                    return Err(PackError::MissingSection);
+                }
+                P3_FAMILIES.to_vec()
+            }
+            Domain::Rag => {
+                if pack.is_none() {
+                    return Err(PackError::MissingSection);
+                }
+                P4_FAMILIES.to_vec()
+            }
+            Domain::Mixed => {
+                if pack.is_some() {
+                    FamilyId::ALL.to_vec()
+                } else {
+                    TR_P1_P2_FAMILIES.to_vec()
+                }
+            }
+        }
+    } else {
+        active_families_for_domain(cfg.domain, pack)?.to_vec()
+    };
     let weights = if cfg.family_weights.iter().all(|&w| w == 0) {
         if let Some(ratios) = cfg.curriculum.stratum_ratios() {
             const ST0: &[FamilyId] = &[
@@ -361,6 +405,7 @@ fn generate_verified_slot(
     tier_mask: u8,
     mode: GenMode,
     split: PackSplit,
+    lang: Lang,
     pack: Option<&KnowledgePack>,
     pack_index: Option<&PackGenIndex>,
     scratch: &mut VerifyScratch,
@@ -375,8 +420,8 @@ fn generate_verified_slot(
             };
         };
         let tier = curriculum.sample_tier_masked(rng.next_u64(), tier_mask);
-        let maybe_sample = match family.pillar() {
-            Pillar::Logic => Some(generate_p1_sample_for_split(
+        let maybe_sample = if lang == Lang::Tr {
+            crate::tr::generate_tr_sample(
                 slot_id,
                 family,
                 tier,
@@ -385,16 +430,29 @@ fn generate_verified_slot(
                 pack,
                 pack_index,
                 &mut rng,
-            )),
-            Pillar::Ling => pack.zip(pack_index).and_then(|(p, idx)| {
-                generate_p2_sample(slot_id, family, tier, mode, p, idx, &mut rng)
-            }),
-            Pillar::World => pack.zip(pack_index).and_then(|(p, idx)| {
-                generate_p3_sample(slot_id, family, tier, mode, p, idx, &mut rng)
-            }),
-            Pillar::Rag => pack.zip(pack_index).and_then(|(p, idx)| {
-                generate_p4_sample_for_split(slot_id, family, tier, mode, split, p, idx, &mut rng)
-            }),
+            )
+        } else {
+            match family.pillar() {
+                Pillar::Logic => Some(generate_p1_sample_for_split(
+                    slot_id,
+                    family,
+                    tier,
+                    mode,
+                    split,
+                    pack,
+                    pack_index,
+                    &mut rng,
+                )),
+                Pillar::Ling => pack.zip(pack_index).and_then(|(p, idx)| {
+                    generate_p2_sample(slot_id, family, tier, mode, p, idx, &mut rng)
+                }),
+                Pillar::World => pack.zip(pack_index).and_then(|(p, idx)| {
+                    generate_p3_sample(slot_id, family, tier, mode, p, idx, &mut rng)
+                }),
+                Pillar::Rag => pack.zip(pack_index).and_then(|(p, idx)| {
+                    generate_p4_sample_for_split(slot_id, family, tier, mode, split, p, idx, &mut rng)
+                }),
+            }
         };
 
         let Some(mut sample) = maybe_sample else {
@@ -403,7 +461,7 @@ fn generate_verified_slot(
         };
 
         let step_refs: Vec<&str> = sample.steps.iter().map(String::as_str).collect();
-        let vr = verify_with_steps(
+        let vr = verify_with_steps_lang(
             sample.response.as_bytes(),
             if step_refs.len() >= 2 {
                 Some(&step_refs)
@@ -411,6 +469,7 @@ fn generate_verified_slot(
                 None
             },
             &sample.verifier_spec,
+            lang,
             scratch,
         );
         if vr.outcome_ok && vr.format_ok && (step_refs.len() < 2 || vr.prm_score >= 1.0 - 1e-9) {
@@ -473,6 +532,7 @@ pub fn generate_batch_with_pack_and_index(
                 cfg.tier_mask,
                 cfg.mode,
                 cfg.split,
+                cfg.lang,
                 pack,
                 pack_index,
                 scratch,
@@ -644,6 +704,7 @@ pub fn generate_stream_with_pack_and_index(
                     cfg.tier_mask,
                     cfg.mode,
                     cfg.split,
+                    cfg.lang,
                     pack,
                     effective_index,
                     scratch,
@@ -664,7 +725,7 @@ pub fn generate_stream_with_pack_and_index(
                     let rendered = format_sample(&sample, cfg.format);
                     if !is_jsonl
                         && (has_forbidden_tag(rendered.as_bytes())
-                            || !is_valid_en_text(rendered.as_bytes()))
+                            || !is_valid_text(rendered.as_bytes(), cfg.lang))
                     {
                         continue;
                     }

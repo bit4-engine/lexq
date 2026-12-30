@@ -11,12 +11,13 @@ use lexq_core::pack::schema::{
     DATE_FLAG_HAS_DAY, DATE_FLAG_HAS_MONTH, WIKI_SENT_FLAG_PARA_START,
 };
 use lexq_core::units::{to_si_rational, unit_by_id};
+use lexq_core::tr_morph::tr_genitive;
 use lexq_core::{
-    AnswerStyle, Compression, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, PackError,
-    PackSplit, Pillar, SplitMix64, TraceStyle, approx_tokens, completed_years, days_from_civil,
-    has_forbidden_tag, hist_to_astro, is_valid_en_text, prompt_fingerprint,
+    AnswerStyle, Compression, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack, Lang,
+    PackError, PackSplit, Pillar, SplitMix64, TraceStyle, approx_tokens, completed_years,
+    days_from_civil, has_forbidden_tag, hist_to_astro, is_valid_text, prompt_fingerprint,
 };
-use lexq_verify::{VerifierSpec, VerifyScratch, verify_with_steps, write_json_str};
+use lexq_verify::{VerifierSpec, VerifyScratch, verify_with_steps_lang, write_json_str};
 
 use crate::index::{PackGenIndex, pack_has_m3};
 use crate::p1::generate_p1_sample_for_split;
@@ -36,12 +37,14 @@ pub struct LessonConfig {
     pub seed: u64,
     pub shard_id: u32,
     pub split: PackSplit,
+    pub lang: Lang,
     pub compress: Compression,
     pub out_dir: PathBuf,
     pub target_tokens: u64,
     pub shard_tokens: u64,
     pub core_first: bool,
     pub pack_path: Option<PathBuf>,
+    pub bridge_pack_path: Option<PathBuf>,
 }
 
 impl Default for LessonConfig {
@@ -50,12 +53,14 @@ impl Default for LessonConfig {
             seed: 2026,
             shard_id: 0,
             split: PackSplit::All,
+            lang: Lang::En,
             compress: Compression::Zstd,
             out_dir: PathBuf::from("./data/lexq_lessons"),
             target_tokens: 10_000_000,
             shard_tokens: 10_000_000,
             core_first: true,
             pack_path: None,
+            bridge_pack_path: None,
         }
     }
 }
@@ -263,7 +268,7 @@ fn reconstruct_wiki_prose(pack: &KnowledgePack, doc_idx: u32) -> Option<String> 
     (!out.is_empty()).then_some(out)
 }
 
-fn textbook_passes_line_audit(textbook: &str) -> bool {
+fn textbook_passes_line_audit(textbook: &str, lang: Lang) -> bool {
     if textbook.trim().is_empty() {
         return false;
     }
@@ -272,35 +277,36 @@ fn textbook_passes_line_audit(textbook: &str) -> bool {
         if t.is_empty() {
             continue;
         }
-        if has_forbidden_tag(t.as_bytes()) || !is_valid_en_text(t.as_bytes()) {
+        if has_forbidden_tag(t.as_bytes()) || !is_valid_text(t.as_bytes(), lang) {
             return false;
         }
     }
     true
 }
 
-fn check_sample_passes(sample: &SyntheticSample, scratch: &mut VerifyScratch) -> bool {
+fn check_sample_passes(sample: &SyntheticSample, lang: Lang, scratch: &mut VerifyScratch) -> bool {
     if has_forbidden_tag(sample.prompt.as_bytes())
         || has_forbidden_tag(sample.response.as_bytes())
         || sample.steps.iter().any(|s| has_forbidden_tag(s.as_bytes()))
     {
         return false;
     }
-    if (!sample.prompt.is_empty() && !is_valid_en_text(sample.prompt.as_bytes()))
-        || (!sample.response.is_empty() && !is_valid_en_text(sample.response.as_bytes()))
+    if (!sample.prompt.is_empty() && !is_valid_text(sample.prompt.as_bytes(), lang))
+        || (!sample.response.is_empty() && !is_valid_text(sample.response.as_bytes(), lang))
         || sample
             .steps
             .iter()
-            .any(|s| !s.is_empty() && !is_valid_en_text(s.as_bytes()))
+            .any(|s| !s.is_empty() && !is_valid_text(s.as_bytes(), lang))
     {
         return false;
     }
     let step_refs: Vec<&str> = sample.steps.iter().map(String::as_str).collect();
     let steps_opt = (!sample.steps.is_empty()).then_some(step_refs.as_slice());
-    let vr = verify_with_steps(
+    let vr = verify_with_steps_lang(
         sample.response.as_bytes(),
         steps_opt,
         &sample.verifier_spec,
+        lang,
         scratch,
     );
     let prm_ok = if !sample.verifier_spec.is_direct_output() || !sample.steps.is_empty() {
@@ -309,6 +315,106 @@ fn check_sample_passes(sample: &SyntheticSample, scratch: &mut VerifyScratch) ->
         true
     };
     vr.outcome_ok && vr.format_ok && prm_ok
+}
+
+fn build_qid_bridge_section(
+    id: u64,
+    slot: u64,
+    anchor_title: &str,
+    anchor_qid: u64,
+    src_lang: Lang,
+    bridge_pack: &KnowledgePack,
+    scratch: &mut VerifyScratch,
+) -> Option<(String, SyntheticSample)> {
+    let bp_ents = bridge_pack.entities();
+    let pos = bp_ents
+        .binary_search_by_key(&anchor_qid, |e| e.qid_num)
+        .ok()?;
+    let b_ent = &bp_ents[pos];
+    let b_label = bridge_pack.str_at(b_ent.label).trim();
+    if b_label.is_empty() || !is_valid_text(b_label.as_bytes(), Lang::Tr) {
+        return None;
+    }
+    let mut aliases: Vec<String> = bridge_pack
+        .entity_aliases(b_ent)
+        .iter()
+        .map(|a| bridge_pack.str_at(a.alias).to_owned())
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+
+    let (header, prompt, steps, tail) = if src_lang == Lang::Tr {
+        let mut s = "## Diller Arası Bilgi Köprüsü (TR <-> EN)\n\n".to_owned();
+        let _ = writeln!(
+            s,
+            "Türkçe kaynakta '{anchor_title}' olarak geçen Q{anchor_qid} varlığı, İngilizce bilgi paketinde '{b_label}' olarak eşlenir."
+        );
+        (
+            s,
+            format!(
+                "Ders {slot} ({anchor_title}) — Diller arası köprü (Q{anchor_qid}): Türkçe '{anchor_title}' varlığının İngilizce karşılığı nedir? Son satır: Son cevap: <varlık>"
+            ),
+            vec![
+                format!("Köprü: Q{anchor_qid} Türkçe adı '{anchor_title}'."),
+                format!("Adım 2: Q{anchor_qid} İngilizce karşılığı -> {b_label}."),
+            ],
+            format!("Son cevap: {b_label}"),
+        )
+    } else {
+        let mut s = "## Cross-Lingual Knowledge Bridge (EN <-> TR)\n\n".to_owned();
+        let _ = writeln!(
+            s,
+            "Entity Q{anchor_qid} ('{anchor_title}') aligns in the paired knowledge pack to '{b_label}'."
+        );
+        (
+            s,
+            format!(
+                "Lesson {slot} ({anchor_title}) — Cross-lingual QID alignment (Q{anchor_qid}): What is the paired label for '{anchor_title}'? End with: Final answer: <entity>"
+            ),
+            vec![
+                format!("Bridge: Q{anchor_qid} source label is {anchor_title}."),
+                format!("Step 2: Q{anchor_qid} paired label is {b_label}."),
+            ],
+            format!("Final answer: {b_label}"),
+        )
+    };
+
+    let mut response = steps.join("\n");
+    response.push('\n');
+    response.push_str(&tail);
+
+    let mut sample = SyntheticSample {
+        id,
+        pillar: Pillar::World,
+        domain: Domain::World,
+        family: FamilyId::WorldTwoHopGraph,
+        difficulty_tier: DifficultyTier::Tier2,
+        style: TraceStyle::BridgeTrace,
+        template_id: (anchor_qid % 64) as u16,
+        answer_style: AnswerStyle::Labeled,
+        approx_tokens: 0,
+        rule_tags: vec!["cross_lingual_qid_bridge", "world_two_hop_graph"],
+        prompt,
+        response,
+        steps,
+        final_answer: b_label.to_owned(),
+        verifier_spec: VerifierSpec::ExactEntityAlias {
+            canonical: b_label.to_owned(),
+            aliases,
+            case_sensitive: false,
+        },
+        verified: true,
+    };
+    sample.recompute_approx_tokens();
+    let audit_lang = Lang::Tr;
+    if !check_sample_passes(&sample, audit_lang, scratch) {
+        return None;
+    }
+    let section = format!(
+        "{header}\nWorked check:\n{}\n{}\n",
+        sample.prompt, sample.response
+    );
+    Some((section, sample))
 }
 
 fn build_two_hop_check(
@@ -690,11 +796,18 @@ fn compile_lesson_slot(
     seed: u64,
     shard_id: u32,
     split: PackSplit,
+    lang: Lang,
     core_first: bool,
     pack: &KnowledgePack,
     index: &PackGenIndex,
+    bridge_pack: Option<&KnowledgePack>,
     scratch: &mut VerifyScratch,
 ) -> Option<CrossTopicLesson> {
+    let audit_lang = if bridge_pack.is_some() || lang == Lang::Tr {
+        Lang::Tr
+    } else {
+        Lang::En
+    };
     let mut rng = SplitMix64::from_coords(seed ^ LESSON_SEED_SALT, shard_id, slot, 0);
     let ents = pack.entities();
 
@@ -737,19 +850,130 @@ fn compile_lesson_slot(
             return None;
         };
 
-    if has_forbidden_tag(anchor_title.as_bytes()) || !is_valid_en_text(anchor_title.as_bytes()) {
+    if has_forbidden_tag(anchor_title.as_bytes())
+        || !is_valid_text(anchor_title.as_bytes(), audit_lang)
+    {
         return None;
     }
 
     let mut textbook = String::with_capacity(4096);
-    let mut bridges: Vec<&'static str> = Vec::with_capacity(6);
-    let mut checks: Vec<SyntheticSample> = Vec::with_capacity(6);
+    let mut bridges: Vec<&'static str> = Vec::with_capacity(7);
+    let mut checks: Vec<SyntheticSample> = Vec::with_capacity(7);
+
+    if lang == Lang::Tr {
+        let _ = writeln!(textbook, "# Konu İncelemesi: {anchor_title}");
+        if let Some(doc_idx) = wiki_doc_opt
+            && let Some(prose) = reconstruct_wiki_prose(pack, doc_idx)
+            && textbook_passes_line_audit(&prose, audit_lang)
+        {
+            textbook.push('\n');
+            textbook.push_str(&prose);
+            textbook.push('\n');
+            bridges.push("encyclopedic_prose");
+        }
+        if let Some(ei) = ent_idx_opt
+            && let Some(ent) = ents.get(ei as usize)
+        {
+            let mut attrs: Vec<String> = Vec::new();
+            let mut seen_pids: Vec<u32> = Vec::new();
+            for c in pack.entity_claims(ent) {
+                if seen_pids.contains(&c.prop_pid) {
+                    continue;
+                }
+                if let Some((val_s, _)) = format_claim_value(pack, c) {
+                    let pl = prop_label(pack, c.prop_pid);
+                    let phrase = format!("{pl}: {val_s}");
+                    if is_valid_text(phrase.as_bytes(), audit_lang)
+                        && !has_forbidden_tag(phrase.as_bytes())
+                    {
+                        seen_pids.push(c.prop_pid);
+                        attrs.push(phrase);
+                        if attrs.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !attrs.is_empty() {
+                let _ = writeln!(
+                    textbook,
+                    "\n{} doğrulanan bilgileri: {}.",
+                    tr_genitive(&anchor_title, true),
+                    attrs.join("; ")
+                );
+                bridges.push("wikidata_profile");
+            }
+        }
+        for (idx_off, (fam, bname, hdr)) in [
+            (FamilyId::WorldTwoHopGraph, "two_hop_graph", "## İlişkisel ve Graf Bağlantıları"),
+            (FamilyId::WorldTemporalMath, "temporal_math", "## Kronolojik ve Nicel Karşılaştırmalar"),
+            (FamilyId::NatlogMonotonicity, "linguistic_bridge", "## Kavramsal ve Dilsel İncelikler"),
+            (FamilyId::RagClaimVerify, "rag_grounding", "## Kanıta Dayalı Doğrulama ve Mantık"),
+            (FamilyId::DrtTransitiveOrder, "logic_verification", "## Yapılandırılmış Mantık Kontrolü"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(mut s) = crate::tr::generate_tr_sample(
+                slot.wrapping_mul(10) + (idx_off as u64),
+                fam,
+                DifficultyTier::Tier2,
+                GenMode::Rlvr,
+                split,
+                Some(pack),
+                Some(index),
+                &mut rng,
+            ) {
+                s.prompt = format!("Ders {slot} ({anchor_title}) — {bname}:\n{}", s.prompt);
+                s.recompute_approx_tokens();
+                s.verified = true;
+                if check_sample_passes(&s, audit_lang, scratch) {
+                    let _ = writeln!(textbook, "\n{hdr}\n\n{}\n\n{}\n", s.prompt, s.response);
+                    bridges.push(bname);
+                    checks.push(s);
+                }
+            }
+        }
+        if let (Some(bp), Some(qid)) = (bridge_pack, anchor_qid)
+            && let Some((sec, bchk)) = build_qid_bridge_section(
+                slot.wrapping_mul(10) + 9,
+                slot,
+                &anchor_title,
+                qid,
+                Lang::Tr,
+                bp,
+                scratch,
+            )
+        {
+            textbook.push('\n');
+            textbook.push_str(&sec);
+            bridges.push("cross_lingual_qid_bridge");
+            checks.push(bchk);
+        }
+        if checks.len() < 2 {
+            return None;
+        }
+        let trimmed_text = textbook.trim_end().to_owned();
+        if !textbook_passes_line_audit(&trimmed_text, audit_lang) {
+            return None;
+        }
+        return Some(CrossTopicLesson {
+            id: slot,
+            anchor_title,
+            anchor_qid,
+            sitelinks,
+            approx_tokens: approx_tokens(&trimmed_text),
+            bridges,
+            textbook: trimmed_text,
+            checks,
+        });
+    }
 
     // Section 1: Encyclopedic foundation (multi-paragraph Wiki prose + Wikidata profile)
     let _ = writeln!(textbook, "# Topic Study: {anchor_title}");
     if let Some(doc_idx) = wiki_doc_opt
         && let Some(prose) = reconstruct_wiki_prose(pack, doc_idx)
-        && textbook_passes_line_audit(&prose)
+        && textbook_passes_line_audit(&prose, audit_lang)
     {
         textbook.push('\n');
         textbook.push_str(&prose);
@@ -769,7 +993,9 @@ fn compile_lesson_slot(
             if let Some((val_s, _)) = format_claim_value(pack, c) {
                 let pl = prop_label(pack, c.prop_pid);
                 let phrase = format!("{pl} is {val_s}");
-                if is_valid_en_text(phrase.as_bytes()) && !has_forbidden_tag(phrase.as_bytes()) {
+                if is_valid_text(phrase.as_bytes(), audit_lang)
+                    && !has_forbidden_tag(phrase.as_bytes())
+                {
                     seen_pids.push(c.prop_pid);
                     attrs.push(phrase);
                     if attrs.len() >= 6 {
@@ -800,7 +1026,10 @@ fn compile_lesson_slot(
                     continue;
                 }
                 let nm = pack.str_at(ents[s_idx as usize].label).trim();
-                if !nm.is_empty() && !peer_names.contains(&nm) && is_valid_en_text(nm.as_bytes()) {
+                if !nm.is_empty()
+                    && !peer_names.contains(&nm)
+                    && is_valid_text(nm.as_bytes(), audit_lang)
+                {
                     peer_names.push(nm);
                     if peer_names.len() >= 3 {
                         break;
@@ -827,8 +1056,8 @@ fn compile_lesson_slot(
         pack,
         index,
         &mut rng,
-    ) && textbook_passes_line_audit(&nar)
-        && check_sample_passes(&chk, scratch)
+    ) && textbook_passes_line_audit(&nar, audit_lang)
+        && check_sample_passes(&chk, audit_lang, scratch)
     {
         textbook.push_str("\n## Relational and Graph Connections\n\n");
         textbook.push_str(&nar);
@@ -852,8 +1081,8 @@ fn compile_lesson_slot(
         pack,
         index,
         &mut rng,
-    ) && textbook_passes_line_audit(&nar)
-        && check_sample_passes(&chk, scratch)
+    ) && textbook_passes_line_audit(&nar, audit_lang)
+        && check_sample_passes(&chk, audit_lang, scratch)
     {
         textbook.push_str("\n## Chronological and Quantitative Comparisons\n\n");
         cq_header = true;
@@ -875,8 +1104,8 @@ fn compile_lesson_slot(
         pack,
         index,
         &mut rng,
-    ) && textbook_passes_line_audit(&nar)
-        && check_sample_passes(&chk, scratch)
+    ) && textbook_passes_line_audit(&nar, audit_lang)
+        && check_sample_passes(&chk, audit_lang, scratch)
     {
         if !cq_header {
             textbook.push_str("\n## Chronological and Quantitative Comparisons\n\n");
@@ -911,7 +1140,7 @@ fn compile_lesson_slot(
             &mut rng,
         ) {
             let chk = tag_check_with_lesson(raw_p2, &anchor_title, slot, "Semantic contrast check");
-            if check_sample_passes(&chk, scratch) {
+            if check_sample_passes(&chk, audit_lang, scratch) {
                 textbook.push_str("\n## Conceptual and Linguistic Nuance\n\n");
                 let _ = writeln!(textbook, "{}\n\n{}\n", chk.prompt, chk.response);
                 bridges.push("linguistic_bridge");
@@ -940,7 +1169,7 @@ fn compile_lesson_slot(
             &mut rng,
         ) {
             let chk = tag_check_with_lesson(raw_p4, &anchor_title, slot, "Evidence verification");
-            if check_sample_passes(&chk, scratch) {
+            if check_sample_passes(&chk, audit_lang, scratch) {
                 textbook.push_str("\n## Grounded Evidence and Reasoning Verification\n\n");
                 ev_header = true;
                 let _ = writeln!(textbook, "{}\n\n{}\n", chk.prompt, chk.response);
@@ -968,7 +1197,7 @@ fn compile_lesson_slot(
         &mut rng,
     );
     let p1_chk = tag_check_with_lesson(raw_p1, &anchor_title, slot, "Structured reasoning check");
-    if check_sample_passes(&p1_chk, scratch) {
+    if check_sample_passes(&p1_chk, audit_lang, scratch) {
         if !ev_header {
             textbook.push_str("\n## Grounded Evidence and Reasoning Verification\n\n");
         } else {
@@ -979,6 +1208,23 @@ fn compile_lesson_slot(
         checks.push(p1_chk);
     }
 
+    if let (Some(bp), Some(qid)) = (bridge_pack, anchor_qid)
+        && let Some((sec, bchk)) = build_qid_bridge_section(
+            slot.wrapping_mul(10) + 9,
+            slot,
+            &anchor_title,
+            qid,
+            Lang::En,
+            bp,
+            scratch,
+        )
+    {
+        textbook.push('\n');
+        textbook.push_str(&sec);
+        bridges.push("cross_lingual_qid_bridge");
+        checks.push(bchk);
+    }
+
     if !rel_section_added && checks.len() < 2 {
         return None;
     }
@@ -986,7 +1232,7 @@ fn compile_lesson_slot(
         return None;
     }
     let trimmed_text = textbook.trim_end().to_owned();
-    if !textbook_passes_line_audit(&trimmed_text) {
+    if !textbook_passes_line_audit(&trimmed_text, audit_lang) {
         return None;
     }
     let tok = approx_tokens(&trimmed_text);
@@ -1007,6 +1253,20 @@ pub fn generate_lesson_batch_with_pack_and_index(
     count: usize,
     pack: &KnowledgePack,
     pack_index: Option<&PackGenIndex>,
+) -> Result<Vec<CrossTopicLesson>, PackError> {
+    let loaded_bridge = match &cfg.bridge_pack_path {
+        Some(p) => Some(KnowledgePack::open(p)?),
+        None => None,
+    };
+    generate_lesson_batch_with_packs(cfg, count, pack, pack_index, loaded_bridge.as_ref())
+}
+
+pub fn generate_lesson_batch_with_packs(
+    cfg: &LessonConfig,
+    count: usize,
+    pack: &KnowledgePack,
+    pack_index: Option<&PackGenIndex>,
+    bridge_pack: Option<&KnowledgePack>,
 ) -> Result<Vec<CrossTopicLesson>, PackError> {
     if count == 0 {
         return Ok(Vec::new());
@@ -1045,9 +1305,11 @@ pub fn generate_lesson_batch_with_pack_and_index(
                     cfg.seed,
                     cfg.shard_id,
                     cfg.split,
+                    cfg.lang,
                     cfg.core_first,
                     pack,
                     effective_index,
+                    bridge_pack,
                     scratch,
                 )
             })
@@ -1089,6 +1351,19 @@ pub fn generate_lesson_stream_with_pack_and_index(
     cfg: &LessonConfig,
     pack: &KnowledgePack,
     pack_index: Option<&PackGenIndex>,
+) -> Result<LessonManifest, PackError> {
+    let loaded_bridge = match &cfg.bridge_pack_path {
+        Some(p) => Some(KnowledgePack::open(p)?),
+        None => None,
+    };
+    generate_lesson_stream_with_packs(cfg, pack, pack_index, loaded_bridge.as_ref())
+}
+
+pub fn generate_lesson_stream_with_packs(
+    cfg: &LessonConfig,
+    pack: &KnowledgePack,
+    pack_index: Option<&PackGenIndex>,
+    bridge_pack: Option<&KnowledgePack>,
 ) -> Result<LessonManifest, PackError> {
     if pack.entities().is_empty() && pack.wiki_docs().is_empty() {
         return Err(PackError::MissingSection);
@@ -1160,9 +1435,11 @@ pub fn generate_lesson_stream_with_pack_and_index(
                     cfg.seed,
                     cfg.shard_id,
                     cfg.split,
+                    cfg.lang,
                     cfg.core_first,
                     pack,
                     effective_index,
+                    bridge_pack,
                     scratch,
                 )
             })

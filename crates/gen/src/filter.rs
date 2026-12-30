@@ -8,10 +8,10 @@ use std::time::Instant;
 use rayon::prelude::*;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-use lexq_core::{GenMode, PackError, has_forbidden_tag, is_valid_en_text, prompt_fingerprint};
+use lexq_core::{GenMode, Lang, PackError, has_forbidden_tag, is_valid_text, prompt_fingerprint};
 use lexq_verify::{
     JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, parse_json_bytes, verify_with_steps,
-    write_json_str,
+    verify_with_steps_lang, write_json_str,
 };
 
 #[derive(Debug, Clone)]
@@ -467,6 +467,15 @@ pub fn audit_dataset_with_mode(
     mode: Option<GenMode>,
     verify_manifest: Option<&Path>,
 ) -> Result<AuditReport, PackError> {
+    audit_dataset_with_mode_lang(cfg, mode, verify_manifest, Lang::En)
+}
+
+pub fn audit_dataset_with_mode_lang(
+    cfg: &AuditConfig,
+    mode: Option<GenMode>,
+    verify_manifest: Option<&Path>,
+    lang: Lang,
+) -> Result<AuditReport, PackError> {
     let start = Instant::now();
     let (jsonl_path, text_hygiene) = if is_plain_text_shard(&cfg.input_path) {
         if mode != Some(GenMode::Pretrain) && verify_manifest.is_none() {
@@ -492,7 +501,7 @@ pub fn audit_dataset_with_mode(
                 if has_forbidden_tag(s.as_bytes()) {
                     txt_forbidden += 1;
                 }
-                if !is_valid_en_text(s.as_bytes()) {
+                if !is_valid_text(s.as_bytes(), lang) {
                     txt_non_en += 1;
                 }
             }
@@ -630,9 +639,9 @@ pub fn audit_dataset_with_mode(
         }
         let step_non_en = steps
             .as_ref()
-            .is_some_and(|st| st.iter().any(|x| !x.is_empty() && !is_valid_en_text(x.as_bytes())));
-        if (!prompt.is_empty() && !is_valid_en_text(prompt.as_bytes()))
-            || (!resp.is_empty() && !is_valid_en_text(resp.as_bytes()))
+            .is_some_and(|st| st.iter().any(|x| !x.is_empty() && !is_valid_text(x.as_bytes(), lang)));
+        if (!prompt.is_empty() && !is_valid_text(prompt.as_bytes(), lang))
+            || (!resp.is_empty() && !is_valid_text(resp.as_bytes(), lang))
             || step_non_en
         {
             report.non_en_count += 1;
@@ -667,7 +676,7 @@ pub fn audit_dataset_with_mode(
             continue;
         };
 
-        let vr = verify_with_steps(resp.as_bytes(), steps.as_deref(), &spec, &mut scratch);
+        let vr = verify_with_steps_lang(resp.as_bytes(), steps.as_deref(), &spec, lang, &mut scratch);
         let prm_ok = match steps.as_ref() {
             Some(st) if !spec.is_direct_output() || !st.is_empty() => {
                 st.len() >= 2 && vr.prm_score >= 1.0 - 1e-9

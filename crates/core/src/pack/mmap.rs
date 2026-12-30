@@ -10,9 +10,10 @@ use memmap2::Mmap;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::schema::{
-    AliasRec, ClaimRec, CnEdgeRec, EntityRec, KaikkiEntryRec, KaikkiSenseRec, PACK_ENDIAN_BOM,
-    PACK_FORMAT_VERSION, PACK_MAGIC, PackHeader, PackedStr, PropertyMetaRec, SectionEntry,
-    SectionKind, VAL_KIND_ENTITY_IDX, VAL_KIND_STR, WikiDocRec, WikiSentRec, WnHyperEdge,
+    AliasRec, ClaimRec, CnEdgeRec, EntityRec, FLAG_LANG_TR, KaikkiEntryRec, KaikkiSenseRec,
+    PACK_ENDIAN_BOM, PACK_FORMAT_VERSION, PACK_MAGIC, PackHeader, PackedStr, PropertyMetaRec,
+    SectionEntry, SectionKind, VAL_KIND_ENTITY_IDX, VAL_KIND_STR, WikiDocRec, WikiSentRec,
+    WnHyperEdge,
     WnLemmaRec, WnSynsetRec,
 };
 use crate::PackError;
@@ -345,6 +346,15 @@ impl KnowledgePack {
     }
 
     #[inline]
+    pub fn pack_lang(&self) -> crate::types::Lang {
+        if (self.header.flags & FLAG_LANG_TR) != 0 {
+            crate::types::Lang::Tr
+        } else {
+            crate::types::Lang::En
+        }
+    }
+
+    #[inline]
     pub fn str_at(&self, ps: PackedStr) -> &str {
         if ps.is_empty() {
             return "";
@@ -465,8 +475,9 @@ impl KnowledgePack {
         let mut out = String::with_capacity(512);
         let _ = write!(
             out,
-            "{{\"format_version\":{},\"flags\":{},\"build_timestamp_unix\":{},\"payload_xxh3_64\":\"{:016x}\",\"section_count\":{},\"entity_count\":{},\"claim_count\":{},\"wiki_doc_count\":{},\"wiki_sent_count\":{},\"wn_synset_count\":{},\"kaikki_entry_count\":{},\"cn_edge_count\":{},\"string_arena_bytes\":{}}}",
+            "{{\"format_version\":{},\"lang\":\"{}\",\"flags\":{},\"build_timestamp_unix\":{},\"payload_xxh3_64\":\"{:016x}\",\"section_count\":{},\"entity_count\":{},\"claim_count\":{},\"wiki_doc_count\":{},\"wiki_sent_count\":{},\"wn_synset_count\":{},\"kaikki_entry_count\":{},\"cn_edge_count\":{},\"string_arena_bytes\":{}}}",
             self.header.format_version,
+            self.pack_lang().as_str(),
             self.header.flags,
             self.header.build_timestamp_unix,
             self.header.payload_xxh3_64,

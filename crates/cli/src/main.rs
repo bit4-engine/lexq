@@ -11,20 +11,21 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use lexq_core::{
-    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, OutputFormat,
+    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, Lang, OutputFormat,
     PackError, PackSplit, SplitMix64, approx_tokens, prompt_fingerprint,
 };
 use lexq_gen::{
-    AuditConfig, FilterConfig, GenerateConfig, LessonConfig, PackGenIndex, audit_dataset_with_mode,
-    collect_prompt_fingerprints, filter_dataset, format_sample, generate_batch_with_pack,
-    generate_batch_with_pack_and_index, generate_lesson_batch_with_pack_and_index,
-    generate_lesson_stream_with_pack_and_index, generate_stream_with_pack,
+    AuditConfig, FilterConfig, GenerateConfig, LessonConfig, PackGenIndex,
+    audit_dataset_with_mode_lang, collect_prompt_fingerprints, filter_dataset, format_sample,
+    generate_batch_with_pack, generate_batch_with_pack_and_index,
+    generate_lesson_batch_with_pack_and_index, generate_lesson_stream_with_pack_and_index,
+    generate_stream_with_pack,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
     LexqErrorKind, NliLabel, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
-    diagnose_and_coach, parse_json_bytes, score_lexq_steps, verify_bytes, verify_with_steps,
-    write_json_str,
+    diagnose_and_coach_lang, parse_json_bytes, score_lexq_steps_lang, verify_bytes,
+    verify_bytes_lang, verify_with_steps, verify_with_steps_lang, write_json_str,
 };
 
 fn main() -> ExitCode {
@@ -253,6 +254,14 @@ fn cmd_gen(args: &[String]) -> ExitCode {
                 cfg.pack_path = Some(PathBuf::from(p));
                 i += 2;
             }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                cfg.lang = l;
+                i += 2;
+            }
             "--audit" => {
                 i += 1;
             }
@@ -308,6 +317,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let mut spec_json: Option<String> = None;
     let mut response: Option<String> = None;
     let mut jsonl_path: Option<PathBuf> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -322,6 +332,14 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             }
             "--jsonl" => {
                 jsonl_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
                 i += 2;
             }
             other => {
@@ -388,7 +406,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         }
     };
     let mut scratch = VerifyScratch::new();
-    let vr = verify_bytes(resp.as_bytes(), &spec, &mut scratch);
+    let vr = verify_bytes_lang(resp.as_bytes(), &spec, lang, &mut scratch);
     println!("{}", vr.to_json_string());
     if vr.outcome_ok && vr.format_ok {
         ExitCode::from(0)
@@ -406,12 +424,21 @@ fn cmd_prm(args: &[String]) -> ExitCode {
     }
     let mut steps_arg: Option<String> = None;
     let mut spec_json: Option<String> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--spec-json" => {
                 spec_json = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
                 i += 2;
             }
             other if !other.starts_with("--") && steps_arg.is_none() => {
@@ -445,7 +472,7 @@ fn cmd_prm(args: &[String]) -> ExitCode {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let res = score_lexq_steps(&steps, spec.as_ref());
+    let res = score_lexq_steps_lang(&steps, spec.as_ref(), lang);
     println!("{}", res.to_json_string());
     ExitCode::from(0)
 }
@@ -661,6 +688,14 @@ fn cmd_ingest(args: &[String]) -> ExitCode {
                 cfg.max_entities = v;
                 i += 2;
             }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                cfg.lang = l;
+                i += 2;
+            }
             other => {
                 eprintln!("unknown flag for ingest: {other}");
                 return ExitCode::from(2);
@@ -761,6 +796,18 @@ fn cmd_lesson_gen(args: &[String]) -> ExitCode {
             "--no-core-first" => {
                 cfg.core_first = false;
                 i += 1;
+            }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                cfg.lang = l;
+                i += 2;
+            }
+            "--bridge-pack" => {
+                cfg.bridge_pack_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
             }
             other => {
                 eprintln!("unknown flag for lesson-gen: {other}");
@@ -920,6 +967,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     let mut max_records: Option<usize> = None;
     let mut mode: Option<GenMode> = None;
     let mut verify_manifest: Option<PathBuf> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -948,6 +996,14 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 max_records = Some(v);
                 i += 2;
             }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
+                i += 2;
+            }
             other => {
                 eprintln!("unknown flag for audit: {other}");
                 return ExitCode::from(2);
@@ -965,7 +1021,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         max_records,
     };
 
-    match audit_dataset_with_mode(&cfg, mode, verify_manifest.as_deref()) {
+    match audit_dataset_with_mode_lang(&cfg, mode, verify_manifest.as_deref(), lang) {
         Ok(report) => {
             println!("{}", report.to_json_string());
             if report.failed_records == 0
@@ -992,6 +1048,7 @@ fn cmd_coach(args: &[String]) -> ExitCode {
     let mut response: Option<String> = None;
     let mut spec_json: Option<String> = None;
     let mut steps_raw: Option<String> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1006,6 +1063,14 @@ fn cmd_coach(args: &[String]) -> ExitCode {
             }
             "--steps" => {
                 steps_raw = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
                 i += 2;
             }
             other => {
@@ -1036,7 +1101,7 @@ fn cmd_coach(args: &[String]) -> ExitCode {
         })
         .unwrap_or_default();
 
-    let hint = diagnose_and_coach(
+    let hint = diagnose_and_coach_lang(
         &resp,
         if step_vec.is_empty() {
             None
@@ -1044,6 +1109,7 @@ fn cmd_coach(args: &[String]) -> ExitCode {
             Some(&step_vec)
         },
         &spec,
+        lang,
     );
     println!("{}", hint.to_json_string());
     if hint.needs_coaching {
@@ -1474,6 +1540,7 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     }
     let mut eval_path: Option<PathBuf> = None;
     let mut preds_path: Option<PathBuf> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1484,6 +1551,14 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             }
             "--preds" => {
                 preds_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
                 i += 2;
             }
             other => {
@@ -1611,8 +1686,8 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             Some(step_refs.as_slice())
         };
 
-        let vr = verify_with_steps(resp.as_bytes(), step_opt, &meta.spec, &mut scratch);
-        let prm = step_opt.map(|st| score_lexq_steps(st, Some(&meta.spec)));
+        let vr = verify_with_steps_lang(resp.as_bytes(), step_opt, &meta.spec, lang, &mut scratch);
+        let prm = step_opt.map(|st| score_lexq_steps_lang(st, Some(&meta.spec), lang));
         let step_scores = prm.as_ref().map_or(&[][..], |r| r.steps.as_slice());
         let prm_score = prm.as_ref().map(|r| r.overall_score).unwrap_or(0.0);
         let eff_prm = if meta.spec.is_direct_output() {

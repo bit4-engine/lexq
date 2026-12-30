@@ -11,7 +11,7 @@ use lexq_core::pack::schema::{
     CN_REL_NOT_CAPABLE_OF, CN_REL_NOT_HAS_PROPERTY, CN_REL_NOT_USED_FOR, CN_REL_PART_OF,
     CN_REL_USED_FOR, CnEdgeRec, WN_POS_ADJ, WN_POS_NOUN, WN_POS_VERB, WnSynsetRec,
 };
-use lexq_core::{PackError, is_valid_en_text};
+use lexq_core::{Lang, PackError, is_valid_text, tr_to_lowercase};
 
 use crate::wikidata::open_compressed_reader;
 use crate::writer::StringArenaBuilder;
@@ -36,26 +36,33 @@ fn map_cn_relation(rel_raw: &str) -> Option<u8> {
     }
 }
 
-fn parse_en_concept(uri: &str) -> Option<String> {
+fn parse_concept(uri: &str, lang: Lang) -> Option<String> {
     let s = uri.trim();
-    let rest = s.strip_prefix("/c/en/")?;
+    let prefix = if lang == Lang::Tr { "/c/tr/" } else { "/c/en/" };
+    let rest = s.strip_prefix(prefix)?;
     let term_part = rest.split('/').next()?;
     let phrase = term_part.replace('_', " ");
     let trimmed = phrase.trim();
-    if trimmed.is_empty() || trimmed.len() > 40 {
+    if trimmed.is_empty() || trimmed.len() > 48 {
         return None;
     }
-    // Keep clean ASCII 1-2 word phrases
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphabetic() || b == b' ' || b == b'-')
+    if lang == Lang::En {
+        if !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b' ' || b == b'-')
+        {
+            return None;
+        }
+    } else if !trimmed
+        .chars()
+        .all(|c| c.is_alphabetic() || c == ' ' || c == '-')
     {
         return None;
     }
     if trimmed.split_whitespace().count() > 2 {
         return None;
     }
-    if !is_valid_en_text(trimmed.as_bytes()) {
+    if !is_valid_text(trimmed.as_bytes(), lang) {
         return None;
     }
     Some(trimmed.to_owned())
@@ -66,6 +73,16 @@ pub fn ingest_conceptnet_stream(
     wn_synsets: &[WnSynsetRec],
     wn_lookup: &HashMap<(String, u8), u32>,
     arena: &mut StringArenaBuilder,
+) -> Result<Vec<CnEdgeRec>, PackError> {
+    ingest_conceptnet_stream_lang(path, wn_synsets, wn_lookup, arena, Lang::En)
+}
+
+pub fn ingest_conceptnet_stream_lang(
+    path: &Path,
+    wn_synsets: &[WnSynsetRec],
+    wn_lookup: &HashMap<(String, u8), u32>,
+    arena: &mut StringArenaBuilder,
+    lang: Lang,
 ) -> Result<Vec<CnEdgeRec>, PackError> {
     let mut reader = open_compressed_reader(path)?;
     let mut line = String::with_capacity(1024);
@@ -122,18 +139,25 @@ pub fn ingest_conceptnet_stream(
         let Some(rel) = map_cn_relation(&rel_raw) else {
             continue;
         };
-        let Some(subj) = parse_en_concept(&subj_raw) else {
+        let Some(subj) = parse_concept(&subj_raw, lang) else {
             continue;
         };
-        let Some(obj) = parse_en_concept(&obj_raw) else {
+        let Some(obj) = parse_concept(&obj_raw, lang) else {
             continue;
         };
-        if subj.eq_ignore_ascii_case(&obj) {
+        let subj_low = if lang == Lang::Tr {
+            tr_to_lowercase(&subj)
+        } else {
+            subj.to_ascii_lowercase()
+        };
+        let obj_low = if lang == Lang::Tr {
+            tr_to_lowercase(&obj)
+        } else {
+            obj.to_ascii_lowercase()
+        };
+        if subj_low == obj_low {
             continue;
         }
-
-        let subj_low = subj.to_ascii_lowercase();
-        let obj_low = obj.to_ascii_lowercase();
         let key_str = format!("{rel}:{subj_low}:{obj_low}");
         let full_hash = xxh3_64(key_str.as_bytes());
         if !seen_hashes.insert(full_hash) {

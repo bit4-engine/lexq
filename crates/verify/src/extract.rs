@@ -1,3 +1,5 @@
+use lexq_core::{Lang, tr_to_lowercase};
+
 use crate::spec::LexqErrorKind;
 
 const EXPLICIT_ANCHORS: &[&str] = &[
@@ -7,6 +9,306 @@ const EXPLICIT_ANCHORS: &[&str] = &[
     "result:",
     "verdict:",
 ];
+
+/// Char-boundary-safe Turkish case-insensitive substring search returning the slice strictly
+/// AFTER the FIRST occurrence of `needle_lower` (which must already be TR-lowercased).
+/// Never indexes `haystack` with byte offsets derived from a lowercased copy, avoiding
+/// `'İ'` (2B -> 1B) and `'I'` (1B -> 2B) offset panics.
+pub(crate) fn find_ci_tr_after<'a>(haystack: &'a str, needle_lower: &str) -> Option<&'a str> {
+    if needle_lower.is_empty() {
+        return Some(haystack);
+    }
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut i = 0usize;
+    while i < hay_chars.len() {
+        let mut h_idx = i;
+        let mut n_idx = 0usize;
+        while n_idx < needle_chars.len() && h_idx < hay_chars.len() {
+            let hc = tr_char_lower(hay_chars[h_idx].1);
+            if hc != needle_chars[n_idx] {
+                break;
+            }
+            h_idx += 1;
+            n_idx += 1;
+        }
+        if n_idx == needle_chars.len() {
+            let end_byte = hay_chars
+                .get(h_idx)
+                .map(|&(b, _)| b)
+                .unwrap_or(haystack.len());
+            return Some(&haystack[end_byte..]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `(prefix_before_first_match, suffix_after_last_match)` for TR case-insensitive search.
+fn find_ci_tr_before<'a>(haystack: &'a str, needle_lower: &str) -> Option<&'a str> {
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut i = 0usize;
+    while i < hay_chars.len() {
+        let mut h_idx = i;
+        let mut n_idx = 0usize;
+        while n_idx < needle_chars.len() && h_idx < hay_chars.len() {
+            if tr_char_lower(hay_chars[h_idx].1) != needle_chars[n_idx] {
+                break;
+            }
+            h_idx += 1;
+            n_idx += 1;
+        }
+        if n_idx == needle_chars.len() {
+            return Some(&haystack[..hay_chars[i].0]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_ci_tr_after<'a>(haystack: &'a str, needle_lower: &str) -> Option<&'a str> {
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut last: Option<&'a str> = None;
+    let mut i = 0usize;
+    while i < hay_chars.len() {
+        let mut h_idx = i;
+        let mut n_idx = 0usize;
+        while n_idx < needle_chars.len() && h_idx < hay_chars.len() {
+            if tr_char_lower(hay_chars[h_idx].1) != needle_chars[n_idx] {
+                break;
+            }
+            h_idx += 1;
+            n_idx += 1;
+        }
+        if n_idx == needle_chars.len() {
+            let end_byte = hay_chars
+                .get(h_idx)
+                .map(|&(b, _)| b)
+                .unwrap_or(haystack.len());
+            last = Some(&haystack[end_byte..]);
+        }
+        i += 1;
+    }
+    last
+}
+
+#[inline]
+fn tr_char_lower(ch: char) -> char {
+    match ch {
+        'İ' => 'i',
+        'I' => 'ı',
+        'Ç' => 'ç',
+        'Ğ' => 'ğ',
+        'Ö' => 'ö',
+        'Ş' => 'ş',
+        'Ü' => 'ü',
+        c if c.is_ascii_uppercase() => c.to_ascii_lowercase(),
+        c => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+pub(crate) fn starts_with_ci_tr<'a>(haystack: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    let mut h_iter = haystack.char_indices();
+    for p_ch in prefix_lower.chars() {
+        let (_, h_ch) = h_iter.next()?;
+        if tr_char_lower(h_ch) != p_ch {
+            return None;
+        }
+    }
+    let next_byte = h_iter.next().map(|(b, _)| b).unwrap_or(haystack.len());
+    Some(&haystack[next_byte..])
+}
+
+/// Language-aware negation-safe RLVR answer extractor (`Lang::En` | `Lang::Tr`).
+pub fn extract_rlvr_answer_lang(
+    response: &str,
+    expect_json_or_kv: bool,
+    lang: Lang,
+) -> Result<String, LexqErrorKind> {
+    if lang == Lang::En {
+        return extract_rlvr_answer(response, expect_json_or_kv);
+    }
+
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Err(LexqErrorKind::ParseFailure);
+    }
+
+    if expect_json_or_kv
+        && let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+    {
+        let candidate = trimmed[start..=end].trim();
+        if (!trimmed.contains("```") || start == 0)
+            && crate::json::parse_json_bytes(candidate.as_bytes()).is_ok()
+        {
+            return Ok(candidate.to_owned());
+        }
+    }
+
+    let strong_anchors = [
+        "son cevap:",
+        "son karar:",
+        "nihai cevap:",
+        "final answer:",
+        "final verdict:",
+    ];
+    let weak_anchors = ["cevap:", "sonuç:", "karar:", "answer:", "result:", "verdict:"];
+
+    let mut seen_final_norm: Option<(usize, String)> = None;
+    for (line_idx, line) in trimmed.lines().enumerate() {
+        let l = line.trim();
+        for sa in strong_anchors {
+            if let Some(after_raw) = find_ci_tr_after(l, sa) {
+                let after = after_raw.trim();
+                if !after.is_empty() {
+                    let norm = tr_to_lowercase(&clean_extracted_clause_tr(after)?);
+                    if let Some((_, ref prev)) = seen_final_norm {
+                        if prev != &norm {
+                            return Err(LexqErrorKind::FormatViolation);
+                        }
+                    } else {
+                        seen_final_norm = Some((line_idx, norm));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((strong_idx, ref strong_norm)) = seen_final_norm {
+        for line in trimmed.lines().skip(strong_idx + 1) {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            for wa in weak_anchors {
+                if let Some(after_raw) = starts_with_ci_tr(l, wa) {
+                    let after = after_raw.trim();
+                    if !after.is_empty() {
+                        let norm = tr_to_lowercase(&clean_extracted_clause_tr(after)?);
+                        if &norm != strong_norm {
+                            return Err(LexqErrorKind::FormatViolation);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for line in trimmed.lines().rev() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        for sa in strong_anchors {
+            if let Some(after_raw) = find_ci_tr_after(l, sa) {
+                let after = after_raw.trim();
+                if !after.is_empty() {
+                    return clean_extracted_clause_tr(after);
+                }
+            }
+        }
+        for wa in weak_anchors {
+            if let Some(after_raw) = starts_with_ci_tr(l, wa) {
+                let after = after_raw.trim();
+                if !after.is_empty() {
+                    return clean_extracted_clause_tr(after);
+                }
+            }
+        }
+    }
+
+    let tail_source = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(trimmed);
+    clean_extracted_clause_tr(tail_source)
+}
+
+fn clean_extracted_clause_tr(raw: &str) -> Result<String, LexqErrorKind> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return Err(LexqErrorKind::ParseFailure);
+    }
+
+    for pivot in [
+        "dolayısıyla,",
+        "bu nedenle,",
+        "sonuç olarak,",
+        "buna göre,",
+        "metne göre,",
+        "verilen kısıtlara göre,",
+        "doğrulanan kayıtlara göre,",
+        "therefore,",
+        "based on verified records,",
+    ] {
+        if let Some(after) = rfind_ci_tr_after(s, pivot) {
+            let a = after.trim();
+            if !a.is_empty() {
+                s = a;
+                break;
+            }
+        }
+    }
+
+    // Contrastive Turkish negation pivots ("Ankara değil, İzmir")
+    for cpivot in [
+        " değil, ",
+        " değil; ",
+        ", bunun yerine ",
+        "; bunun yerine ",
+        ", aksine ",
+        ", it is ",
+        ", rather, ",
+    ] {
+        if let Some(after) = rfind_ci_tr_after(s, cpivot) {
+            let a = after.trim();
+            if !a.is_empty() {
+                s = a;
+                break;
+            }
+        }
+    }
+
+    // Strip trailing Turkish negated clause ("İzmir, Ankara değil")
+    for neg_tail in [", not ", "; not "] {
+        if let Some(before) = find_ci_tr_before(s, neg_tail) {
+            s = before.trim();
+        }
+    }
+
+    s = s.trim();
+    if s.ends_with('.') && !ends_with_acronym_period(s) {
+        s = s[..s.len() - 1].trim_end();
+    }
+    s = strip_outer_quotes(s);
+
+    let low = tr_to_lowercase(s);
+    if is_pure_tr_negated_clause(&low) {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+    if low.contains(" veya ") || low.contains(" or ") || low.contains(" / ") {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+    if s.is_empty() {
+        return Err(LexqErrorKind::ExactMismatch);
+    }
+    Ok(s.to_owned())
+}
+
+fn is_pure_tr_negated_clause(low: &str) -> bool {
+    low == "değil"
+        || low == "değildir"
+        || low.ends_with(" değil")
+        || low.ends_with(" değildir")
+        || low.starts_with("değil ")
+        || low.starts_with("hiçbiri")
+        || is_pure_negated_clause(low)
+}
 
 /// Negation-safe RLVR answer extractor (§4.4).
 /// - Priority 1: Bottom-up explicit anchor line (`Final answer:`, `Answer:`, `Result:`, `Final verdict:`, `Verdict:`)

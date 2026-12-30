@@ -123,6 +123,12 @@ distill_batch = session.distill_records
   --pack lexq_pack.bin --split train --target-tokens 10000000 --out-dir ./data/lessons
 ./target/release/lexq-cli audit --input ./data/lessons/lesson_shard_00000.txt.zst --mode pretrain
 
+# Multilingual EN+TR (all 18 native Turkish families + QID-aligned EN<->TR lesson bridge)
+./target/release/lexq-cli ingest --lang tr --wikidata wikidata.jsonl.zst --wiki-leads trwiki.jsonl.zst --wiki-sections --out lexq_pack_tr.bin
+./target/release/lexq-cli gen --lang tr --pack lexq_pack_tr.bin --domain mixed --mode rlvr --count 32
+./target/release/lexq-cli lesson-gen --lang tr --pack lexq_pack_tr.bin --bridge-pack lexq_pack.bin --target-tokens 5000000 --out-dir ./data/lessons_tr_en
+./target/release/lexq-cli audit --lang tr --input ./data/lessons_tr_en/lesson_shard_00000.txt.zst --mode pretrain
+
 # Generate & score a disjoint held-out evaluation benchmark (reports Bootstrap 95% CI)
 ./target/release/lexq-cli eval-set \
   --pack lexq_pack.bin --domain mixed --per-family 25 --split eval \

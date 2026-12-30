@@ -2,16 +2,16 @@ use core::fmt::Write as _;
 use std::collections::{BTreeMap, HashSet};
 
 use lexq_core::{
-    contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
-    count_words_bytes, has_forbidden_tag, is_valid_en_text,
+    Lang, contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
+    count_words_bytes, has_forbidden_tag, is_valid_text, tr_to_lowercase,
 };
 
 use crate::json::{parse_json_bytes, write_json_str};
-use crate::prm::score_lexq_steps;
+use crate::prm::score_lexq_steps_lang;
 use crate::spec::{JsonExpectedVal, JsonFieldSpec, JsonFieldType, LexqErrorKind, VerifierSpec};
 use crate::verify::{
     VerifyScratch, contains_word_bounded, parse_kv_map, parse_ordered_items, strip_list_marker,
-    strip_punct_edges, verify_with_steps,
+    strip_punct_edges, verify_with_steps_lang,
 };
 
 pub const MAX_COACH_WORDS: usize = 30;
@@ -136,11 +136,46 @@ pub fn diagnose_and_coach(
     steps: Option<&[&str]>,
     spec: &VerifierSpec,
 ) -> CoachHint {
+    diagnose_and_coach_lang(response, steps, spec, Lang::En)
+}
+
+fn tr_guidance(err_kind: LexqErrorKind, step_idx: Option<usize>) -> (&'static str, &'static str) {
+    let diag = match err_kind {
+        LexqErrorKind::ForbiddenTag => "ForbiddenTag: yasak etiket (<think> veya \\boxed{}) kullanıldı.",
+        LexqErrorKind::NonEnglishText => "NonEnglishText: desteklenmeyen karakter veya ham işaretleme var.",
+        LexqErrorKind::FormatViolation => "FormatViolation: çıktıyı tek 'Son cevap: ...' satırıyla bitir.",
+        LexqErrorKind::SchemaViolation => "SchemaViolation: JSON anahtarları veya türleri şemayla uyuşmuyor.",
+        LexqErrorKind::ConstraintViolation => "ConstraintViolation: istenen kelime, cümle veya madde kısıtı bozuldu.",
+        LexqErrorKind::OrderMismatch => "OrderMismatch: sıralama veya öğe sayısı kısıtlarla uyuşmuyor.",
+        LexqErrorKind::AliasMismatch => "AliasMismatch: varlık adı veya takma adı eşleşmedi.",
+        LexqErrorKind::SpanNotGrounded => "SpanNotGrounded: kanıt alıntısı metinde birebir geçmiyor.",
+        LexqErrorKind::SpanTooLong => "SpanTooLong: kanıt alıntısı izin verilen sınırı aşıyor.",
+        LexqErrorKind::ParametricLeak => "ParametricLeak: metin dışından bilgi sızdırıldı.",
+        LexqErrorKind::StateViolation => "StateViolation: ara adım doğrulama kuralıyla uyuşmuyor.",
+        LexqErrorKind::NoProgress => "NoProgress: tekrarlanan adım ilerleme sağlamıyor.",
+        LexqErrorKind::UnitMismatch => "UnitMismatch: birim dönüşümü veya SI karşılaştırması hatalı.",
+        LexqErrorKind::ParseFailure => "ParseFailure: yanıt biçimi ayrıştırılamadı.",
+        _ => "ExactMismatch: sonuç verilen kısıtlarla uyuşmuyor.",
+    };
+    let tip = if step_idx.is_some() {
+        "İlk hatalı adımı baştan kontrol et ve sonucu yeniden doğrula."
+    } else {
+        "Kuralları adım adım uygula ve net son satır yaz."
+    };
+    (diag, tip)
+}
+
+pub fn diagnose_and_coach_lang(
+    response: &str,
+    steps: Option<&[&str]>,
+    spec: &VerifierSpec,
+    lang: Lang,
+) -> CoachHint {
     let mut scratch = VerifyScratch::new();
-    let vr = verify_with_steps(response.as_bytes(), steps, spec, &mut scratch);
+    let vr = verify_with_steps_lang(response.as_bytes(), steps, spec, lang, &mut scratch);
     let prm_opt = steps
         .filter(|st| st.len() >= 2)
-        .map(|st| score_lexq_steps(st, Some(spec)));
+        .map(|st| score_lexq_steps_lang(st, Some(spec), lang));
 
     let no_progress_idx = prm_opt.as_ref().and_then(|p| {
         p.steps
@@ -185,7 +220,7 @@ pub fn diagnose_and_coach(
 
     let err_kind = if has_forbidden_tag(response.as_bytes()) {
         LexqErrorKind::ForbiddenTag
-    } else if !is_valid_en_text(response.as_bytes()) {
+    } else if !is_valid_text(response.as_bytes(), lang) {
         LexqErrorKind::NonEnglishText
     } else if let Some(sk) = step_err_kind
         && (vr.outcome_ok || matches!(vr.error_kind, LexqErrorKind::None))
@@ -197,14 +232,22 @@ pub fn diagnose_and_coach(
         step_err_kind.unwrap_or(LexqErrorKind::FormatViolation)
     };
 
-    let (mut diagnosis, mut rule_tip) =
-        build_raw_guidance(response, steps, err_kind, first_error_step, spec);
+    let (mut diagnosis, mut rule_tip) = if lang == Lang::Tr {
+        let (d, t) = tr_guidance(err_kind, first_error_step);
+        (d.to_owned(), t.to_owned())
+    } else {
+        build_raw_guidance(response, steps, err_kind, first_error_step, spec)
+    };
     let sensitive = collect_sensitive_answers(spec);
 
     if contains_any_sensitive(&diagnosis, &sensitive)
         || contains_any_sensitive(&rule_tip, &sensitive)
     {
-        let (safe_d, safe_t) = safe_fallback_guidance(err_kind);
+        let (safe_d, safe_t) = if lang == Lang::Tr {
+            tr_guidance(err_kind, first_error_step)
+        } else {
+            safe_fallback_guidance(err_kind)
+        };
         diagnosis = safe_d.to_owned();
         rule_tip = safe_t.to_owned();
     }
@@ -1143,9 +1186,9 @@ fn collect_sensitive_answers(spec: &VerifierSpec) -> Vec<String> {
 }
 
 fn contains_any_sensitive(text: &str, sensitive: &[String]) -> bool {
-    let low = text.to_ascii_lowercase();
+    let low = tr_to_lowercase(text);
     for tok in sensitive {
-        let t = tok.to_ascii_lowercase();
+        let t = tr_to_lowercase(tok);
         if t.is_empty() {
             continue;
         }

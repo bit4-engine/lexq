@@ -4,6 +4,7 @@ pub mod hash;
 pub mod pack;
 pub mod rng;
 pub mod text;
+pub mod tr_morph;
 pub mod types;
 pub mod units;
 
@@ -16,9 +17,10 @@ pub use text::{
     approx_tokens, contains_word_bounded_folded, contains_word_bounded_str, count_sentences_bytes,
     count_words_bytes, find_word_bounded_unique, fold_latin_char, fold_latin_to_ascii_lower,
     fold_latin_to_ascii_lower_into, has_forbidden_tag, indefinite_article, is_valid_en_text,
+    is_valid_text, tr_to_lowercase,
 };
 pub use types::{
     AnswerStyle, Compression, CurriculumProfile, DateError, DifficultyTier, Domain, FamilyId,
-    GenMode, OutputFormat, PackError, PackSplit, Pillar, TraceStyle, UnitError,
+    GenMode, Lang, OutputFormat, PackError, PackSplit, Pillar, TraceStyle, UnitError,
 };
 pub use units::{DimVec, RationalQty};

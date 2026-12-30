@@ -4,6 +4,7 @@ use lexq_core::pack::schema::{
     TYPE_PLACE, TYPE_PRODUCT, TYPE_SPORT_TEAM, TYPE_TAXON, TYPE_WORK, VAL_KIND_DATE_ISO,
     VAL_KIND_ENTITY_IDX, VAL_KIND_QTY, VAL_KIND_STR,
 };
+use lexq_core::Lang;
 use lexq_core::units::parse_unit;
 
 pub struct PropDef {
@@ -76,6 +77,120 @@ pub const CURATED_PROPERTIES: &[PropDef] = &[
 
 pub fn find_prop(pid: u32) -> Option<&'static PropDef> {
     CURATED_PROPERTIES.iter().find(|p| p.pid == pid)
+}
+
+pub fn prop_label_for_lang(p: &PropDef, lang: Lang) -> &'static str {
+    if lang == Lang::En {
+        return p.label;
+    }
+    match p.pid {
+        569 => "doğum tarihi",
+        570 => "ölüm tarihi",
+        571 => "kuruluş tarihi",
+        576 => "kapanış tarihi",
+        580 => "başlangıç tarihi",
+        582 => "bitiş tarihi",
+        585 => "gerçekleşme tarihi",
+        577 => "yayım tarihi",
+        19 => "doğum yeri",
+        20 => "ölüm yeri",
+        27 => "vatandaşlık ülkesi",
+        17 => "ülke",
+        36 => "başkent",
+        131 => "idari bölge",
+        30 => "kıta",
+        495 => "köken ülkesi",
+        159 => "genel merkez",
+        740 => "kurulduğu yer",
+        1082 => "nüfus",
+        2046 => "yüzölçümü",
+        2044 => "rakım",
+        2043 => "uzunluk",
+        2048 => "yükseklik",
+        2049 => "genişlik",
+        2067 => "kütle",
+        2050 => "kanat açıklığı",
+        2120 => "yarıçap",
+        2146 => "yörünge süresi",
+        2233 => "yarı büyük eksen",
+        1101 => "kat sayısı",
+        50 => "yazar",
+        57 => "yönetmen",
+        175 => "icracı",
+        112 => "kurucu",
+        169 => "genel müdür",
+        127 => "sahibi",
+        178 => "geliştirici",
+        123 => "yayıncı",
+        361 => "parçası",
+        527 => "içeriği",
+        106 => "meslek",
+        166 => "aldığı ödül",
+        37 => "resmi dil",
+        407 => "eserin dili",
+        170 => "yaratıcı",
+        61 => "kaşif veya mucit",
+        246 => "element sembolü",
+        1086 => "atom numarası",
+        _ => p.label,
+    }
+}
+
+pub fn prop_triggers_for_lang(p: &PropDef, lang: Lang) -> &'static str {
+    if lang == Lang::En {
+        return p.trigger_keywords;
+    }
+    match p.pid {
+        569 => "doğdu|doğum|doğum tarihi",
+        570 => "öldü|ölüm|vefat",
+        571 => "kuruldu|açıldı|inşa edildi|kuruluş",
+        576 => "kapatıldı|dağıldı|sona erdi",
+        580 => "başladı|başlangıç",
+        582 => "bitti|sona erdi|bitiş",
+        585 => "gerçekleşti|yapıldı",
+        577 => "yayımlandı|yayınlandı|çıktı",
+        19 => "doğdu|doğum yeri",
+        20 => "öldü|ölüm yeri",
+        27 => "vatandaş|uyruk",
+        17 => "ülke|bulunduğu ülke",
+        36 => "başkent",
+        131 => "il|eyalet|bölge|ilçe",
+        30 => "kıta|avrupa|asya|afrika|amerika|okyanusya",
+        495 => "köken|menşei",
+        159 => "genel merkez|merkez",
+        740 => "kurulduğu yer",
+        1082 => "nüfus|kişi|yaşayan",
+        2046 => "yüzölçümü|alan|km2|kilometrekare",
+        2044 => "rakım|yükseklik|deniz seviyesi",
+        2043 => "uzunluk|uzun|kilometre",
+        2048 => "yükseklik|yüksek|metre",
+        2049 => "genişlik|geniş",
+        2067 => "kütle|ağırlık|kilogram|ton",
+        2050 => "kanat açıklığı",
+        2120 => "yarıçap|çap",
+        2146 => "yörünge süresi|yörünge",
+        2233 => "yarı büyük eksen",
+        1101 => "kat|kat sayısı",
+        50 => "yazar|yazdı",
+        57 => "yönetmen|yönetti",
+        175 => "icracı|sanatçı",
+        112 => "kurucu|kurdu",
+        169 => "genel müdür|ceo",
+        127 => "sahibi|çatı kuruluş",
+        178 => "geliştirici|geliştirdi",
+        123 => "yayıncı|yayımladı",
+        361 => "parçası|ait",
+        527 => "içerir|parçaları",
+        106 => "meslek|görev",
+        166 => "ödül|madalya|nobel",
+        37 => "resmi dil|dil",
+        407 => "dili|yazıldığı dil",
+        170 => "yaratıcı|tasarımcı",
+        61 => "kaşif|mucit|keşfetti",
+        246 => "sembol|element sembolü",
+        1086 => "atom numarası|proton",
+        _ => p.trigger_keywords,
+    }
 }
 
 /// Map common Wikidata `P31` instance-of QIDs or explicit `entity_type` string labels to `type_mask`.

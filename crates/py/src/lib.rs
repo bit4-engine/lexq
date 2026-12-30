@@ -9,19 +9,22 @@ use rayon::prelude::*;
 
 use lexq_core::{
     Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
-    OutputFormat, PackError, PackSplit, prompt_fingerprint,
+    Lang, OutputFormat, PackError, PackSplit, prompt_fingerprint,
 };
 use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
 use lexq_gen::{
     AuditConfig, DrillConfig, FilterConfig, GenerateConfig, LessonConfig, MineConfig, PackGenIndex,
-    audit_dataset_with_mode, filter_dataset, generate_batch_with_pack_and_index,
-    generate_drill_with_index, generate_lesson_batch_with_pack_and_index,
-    generate_lesson_stream_with_pack_and_index, generate_stream_with_pack_and_index,
+    audit_dataset_with_mode, audit_dataset_with_mode_lang, filter_dataset,
+    generate_batch_with_pack_and_index, generate_drill_with_index,
+    generate_lesson_batch_with_pack_and_index, generate_lesson_batch_with_packs,
+    generate_lesson_stream_with_pack_and_index, generate_lesson_stream_with_packs,
+    generate_stream_with_pack_and_index,
 };
 use lexq_verify::{
     JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
-    diagnose_and_coach, parse_json_bytes, score_lexq_steps, verify_bytes, verify_with_steps,
-    write_json_str,
+    diagnose_and_coach, diagnose_and_coach_lang, parse_json_bytes, score_lexq_steps,
+    score_lexq_steps_lang, verify_bytes, verify_bytes_lang, verify_with_steps,
+    verify_with_steps_lang, write_json_str,
 };
 
 type PackCacheKey = (PathBuf, u64, u128, u8);
@@ -1270,12 +1273,14 @@ pub unsafe extern "C" fn lexq_generate_lesson_stream_json(
             seed,
             shard_id: start_shard_id,
             split: sp,
+            lang: Lang::En,
             compress: comp,
             out_dir: PathBuf::from(od),
             target_tokens,
             shard_tokens,
             core_first: core_first != 0,
             pack_path: Some(pp),
+            bridge_pack_path: None,
         };
         match generate_lesson_stream_with_pack_and_index(
             &cfg,
@@ -1283,6 +1288,482 @@ pub unsafe extern "C" fn lexq_generate_lesson_stream_json(
             Some(cached.1.as_ref()),
         ) {
             Ok(manifest) => manifest.to_json_string(),
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_verify_response_lang(
+    response: *const c_char,
+    spec_json: *const c_char,
+    lang: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(resp) = (match unsafe { opt_c_str(response) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("response pointer is NULL");
+        };
+        let Some(sj) = (match unsafe { opt_c_str(spec_json) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("spec_json pointer is NULL");
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let spec = match VerifierSpec::from_json_bytes(sj.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&format!("invalid spec_json: {e}")),
+        };
+        let mut scratch = VerifyScratch::new();
+        verify_bytes_lang(resp.as_bytes(), &spec, lg, &mut scratch).to_json_string()
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_score_prm_lang_json(
+    steps_json: *const c_char,
+    spec_json: *const c_char,
+    lang: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(sj_steps) = (match unsafe { opt_c_str(steps_json) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("steps_json pointer is NULL");
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let val = match parse_json_bytes(sj_steps.as_bytes()) {
+            Ok(v) => v,
+            Err(e) => return err_json(&format!("invalid steps_json: {e}")),
+        };
+        let Some(arr) = val.as_array() else {
+            return err_json("steps_json must be an array of strings");
+        };
+        let mut steps = Vec::with_capacity(arr.len());
+        for it in arr {
+            let Some(s) = it.as_str() else {
+                return err_json("steps_json elements must be strings");
+            };
+            steps.push(s);
+        }
+        let spec = match unsafe { opt_c_str(spec_json) } {
+            Ok(Some(raw)) if !raw.trim().is_empty() => match VerifierSpec::from_json_bytes(raw.as_bytes()) {
+                Ok(sp) => Some(sp),
+                Err(e) => return err_json(&format!("invalid spec_json: {e}")),
+            },
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+        score_lexq_steps_lang(&steps, spec.as_ref(), lg).to_json_string()
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_compute_grpo_reward_lang_json(
+    response: *const c_char,
+    spec_json: *const c_char,
+    steps_json: *const c_char,
+    lang: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(resp) = (match unsafe { opt_c_str(response) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("response pointer is NULL");
+        };
+        let Some(sj) = (match unsafe { opt_c_str(spec_json) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("spec_json pointer is NULL");
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let spec = match VerifierSpec::from_json_bytes(sj.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&format!("invalid spec_json: {e}")),
+        };
+        let step_owned: Vec<String> = match unsafe { opt_c_str(steps_json) } {
+            Ok(Some(raw)) if !raw.trim().is_empty() => match parse_json_bytes(raw.as_bytes()) {
+                Ok(v) => match v.as_array() {
+                    Some(arr) => arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    None => return err_json("steps_json must be array"),
+                },
+                Err(e) => return err_json(&format!("invalid steps_json: {e}")),
+            },
+            Ok(_) => Vec::new(),
+            Err(e) => return err_json(&e),
+        };
+        let step_refs: Vec<&str> = step_owned.iter().map(String::as_str).collect();
+        let step_opt = (!step_refs.is_empty()).then_some(step_refs.as_slice());
+        let mut scratch = VerifyScratch::new();
+        let vr = verify_with_steps_lang(resp.as_bytes(), step_opt, &spec, lg, &mut scratch);
+        let prm = score_lexq_steps_lang(&step_refs, Some(&spec), lg);
+        let reward = compute_grpo_reward_for_spec(
+            &vr,
+            &spec,
+            &step_refs,
+            &prm.steps,
+            prm.overall_score,
+        );
+        let eff_prm = if spec.is_direct_output() && vr.outcome_ok && vr.format_ok && step_refs.is_empty() {
+            1.0
+        } else {
+            prm.overall_score
+        };
+        let mut out = String::with_capacity(256);
+        let _ = write!(
+            out,
+            "{{\"reward\":{reward:.6},\"outcome_ok\":{},\"format_ok\":{},\"prm_score\":{eff_prm:.6},\"error_kind\":",
+            vr.outcome_ok, vr.format_ok
+        );
+        write_json_str(&mut out, vr.error_kind.as_str());
+        out.push('}');
+        out
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_diagnose_and_coach_lang_json(
+    response: *const c_char,
+    steps_json: *const c_char,
+    spec_json: *const c_char,
+    lang: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(resp) = (match unsafe { opt_c_str(response) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("response pointer is NULL");
+        };
+        let Some(sj) = (match unsafe { opt_c_str(spec_json) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("spec_json pointer is NULL");
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let spec = match VerifierSpec::from_json_bytes(sj.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&format!("invalid spec_json: {e}")),
+        };
+        let step_owned: Vec<String> = match unsafe { opt_c_str(steps_json) } {
+            Ok(Some(raw)) if !raw.trim().is_empty() => match parse_json_bytes(raw.as_bytes()) {
+                Ok(v) => match v.as_array() {
+                    Some(arr) => arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    None => return err_json("steps_json must be array"),
+                },
+                Err(e) => return err_json(&format!("invalid steps_json: {e}")),
+            },
+            Ok(_) => Vec::new(),
+            Err(e) => return err_json(&e),
+        };
+        let step_refs: Vec<&str> = step_owned.iter().map(String::as_str).collect();
+        diagnose_and_coach_lang(
+            resp,
+            (!step_refs.is_empty()).then_some(step_refs.as_slice()),
+            &spec,
+            lg,
+        )
+        .to_json_string()
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(clippy::too_many_arguments, unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_jsonl_v3(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    domain: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    split: *const c_char,
+    lang: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let dom_s = match unsafe { opt_c_str(domain) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "mixed", Err(e) => return err_json(&e) };
+        let mode_s = match unsafe { opt_c_str(mode) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "pretrain", Err(e) => return err_json(&e) };
+        let cur_s = match unsafe { opt_c_str(curriculum) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "balanced", Err(e) => return err_json(&e) };
+        let tiers_s = match unsafe { opt_c_str(tiers_csv) } { Ok(Some(s)) => s, Ok(None) => "", Err(e) => return err_json(&e) };
+        let fams_s = match unsafe { opt_c_str(families_csv) } { Ok(Some(s)) => s, Ok(None) => "", Err(e) => return err_json(&e) };
+        let split_s = match unsafe { opt_c_str(split) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "all", Err(e) => return err_json(&e) };
+        let lang_s = match unsafe { opt_c_str(lang) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "en", Err(e) => return err_json(&e) };
+        let ppath = match unsafe { opt_c_str(pack_path) } { Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)), Ok(_) => None, Err(e) => return err_json(&e) };
+
+        let (Some(dom), Some(m), Some(cur), Some(sp), Some(lg)) = (
+            Domain::parse(dom_s), GenMode::parse(mode_s), CurriculumProfile::parse(cur_s),
+            PackSplit::parse(split_s), Lang::parse(lang_s),
+        ) else {
+            return err_json("invalid domain/mode/curriculum/split/lang");
+        };
+        let tier_mask = match CurriculumProfile::parse_tier_mask_csv(tiers_s) { Ok(tm) => tm, Err(e) => return err_json(e) };
+        let families = match parse_families_csv(fams_s) { Ok(fs) => fs, Err(e) => return err_json(&e) };
+        let cached = match &ppath {
+            Some(p) => match get_cached_pack_and_index_for_split(p, sp) { Ok(e) => Some(e), Err(e) => return pack_err_json(e) },
+            None => None,
+        };
+        let cfg = GenerateConfig {
+            seed, shard_id, domain: dom, mode: m, curriculum: cur, tier_mask, families,
+            split: sp, lang: lg, pack_path: ppath, ..GenerateConfig::default()
+        };
+        match generate_batch_with_pack_and_index(&cfg, count, cached.as_ref().map(|e| e.0.as_ref()), cached.as_ref().map(|e| e.1.as_ref())) {
+            Ok(samples) => {
+                let mut out = String::with_capacity(samples.len() * 512);
+                for (i, s) in samples.iter().enumerate() {
+                    if i > 0 { out.push('\n'); }
+                    s.write_jsonl(&mut out);
+                }
+                out
+            }
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(clippy::too_many_arguments, unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_stream_json_v3(
+    out_dir: *const c_char,
+    seed: u64,
+    start_shard_id: u32,
+    target_tokens: u64,
+    shard_tokens: u64,
+    domain: *const c_char,
+    format: *const c_char,
+    mode: *const c_char,
+    curriculum: *const c_char,
+    tiers_csv: *const c_char,
+    families_csv: *const c_char,
+    split: *const c_char,
+    lang: *const c_char,
+    compress: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(od) = (match unsafe { opt_c_str(out_dir) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("out_dir pointer is NULL");
+        };
+        let dom_s = match unsafe { opt_c_str(domain) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "mixed", Err(e) => return err_json(&e) };
+        let fmt_s = match unsafe { opt_c_str(format) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "textbook", Err(e) => return err_json(&e) };
+        let mode_s = match unsafe { opt_c_str(mode) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "pretrain", Err(e) => return err_json(&e) };
+        let cur_s = match unsafe { opt_c_str(curriculum) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "balanced", Err(e) => return err_json(&e) };
+        let tiers_s = match unsafe { opt_c_str(tiers_csv) } { Ok(Some(s)) => s, Ok(None) => "", Err(e) => return err_json(&e) };
+        let fams_s = match unsafe { opt_c_str(families_csv) } { Ok(Some(s)) => s, Ok(None) => "", Err(e) => return err_json(&e) };
+        let split_s = match unsafe { opt_c_str(split) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "all", Err(e) => return err_json(&e) };
+        let lang_s = match unsafe { opt_c_str(lang) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "en", Err(e) => return err_json(&e) };
+        let comp_s = match unsafe { opt_c_str(compress) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "zstd", Err(e) => return err_json(&e) };
+        let ppath = match unsafe { opt_c_str(pack_path) } { Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)), Ok(_) => None, Err(e) => return err_json(&e) };
+
+        let (Some(dom), Some(fmt), Some(m), Some(cur), Some(sp), Some(lg), Some(comp)) = (
+            Domain::parse(dom_s), OutputFormat::parse(fmt_s), GenMode::parse(mode_s),
+            CurriculumProfile::parse(cur_s), PackSplit::parse(split_s), Lang::parse(lang_s),
+            Compression::parse(comp_s),
+        ) else {
+            return err_json("invalid stream configuration argument");
+        };
+        let tier_mask = match CurriculumProfile::parse_tier_mask_csv(tiers_s) { Ok(tm) => tm, Err(e) => return err_json(e) };
+        let families = match parse_families_csv(fams_s) { Ok(fs) => fs, Err(e) => return err_json(&e) };
+        let cached = match &ppath {
+            Some(p) => match get_cached_pack_and_index_for_split(p, sp) { Ok(e) => Some(e), Err(e) => return pack_err_json(e) },
+            None => None,
+        };
+        let cfg = GenerateConfig {
+            seed, shard_id: start_shard_id, domain: dom, format: fmt, mode: m, curriculum: cur,
+            tier_mask, families, compress: comp, out_dir: PathBuf::from(od), target_tokens,
+            shard_tokens, pack_path: ppath, split: sp, lang: lg, ..GenerateConfig::default()
+        };
+        match generate_stream_with_pack_and_index(&cfg, cached.as_ref().map(|e| e.0.as_ref()), cached.as_ref().map(|e| e.1.as_ref())) {
+            Ok(man) => man.to_json_string(),
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_audit_dataset_lang_json(
+    input_path: *const c_char,
+    mode: *const c_char,
+    verify_manifest: *const c_char,
+    max_records: usize,
+    lang: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(inp) = (match unsafe { opt_c_str(input_path) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("input_path pointer is NULL");
+        };
+        let m_opt = match unsafe { opt_c_str(mode) } {
+            Ok(Some(s)) if !s.trim().is_empty() => match GenMode::parse(s) { Some(m) => Some(m), None => return err_json("invalid mode") },
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+        let vm_opt = match unsafe { opt_c_str(verify_manifest) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+        let lang_s = match unsafe { opt_c_str(lang) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "en", Err(e) => return err_json(&e) };
+        let Some(lg) = Lang::parse(lang_s) else { return err_json("invalid lang (expected en|tr)"); };
+        let cfg = AuditConfig {
+            input_path: PathBuf::from(inp),
+            max_records: (max_records > 0).then_some(max_records),
+        };
+        match audit_dataset_with_mode_lang(&cfg, m_opt, vm_opt.as_deref(), lg) {
+            Ok(rep) => rep.to_json_string(),
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(clippy::too_many_arguments, unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_lessons_jsonl_v2(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    split: *const c_char,
+    lang: *const c_char,
+    core_first: u8,
+    pack_path: *const c_char,
+    bridge_pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let split_s = match unsafe { opt_c_str(split) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "all", Err(e) => return err_json(&e) };
+        let lang_s = match unsafe { opt_c_str(lang) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "en", Err(e) => return err_json(&e) };
+        let (Some(sp), Some(lg)) = (PackSplit::parse(split_s), Lang::parse(lang_s)) else { return err_json("invalid split/lang"); };
+        let Some(pp) = (match unsafe { opt_c_str(pack_path) } { Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)), Ok(_) => None, Err(e) => return err_json(&e) }) else {
+            return err_json("pack_path is required");
+        };
+        let bp = match unsafe { opt_c_str(bridge_pack_path) } { Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)), Ok(_) => None, Err(e) => return err_json(&e) };
+        let cached = match get_cached_pack_and_index_for_split(&pp, sp) { Ok(e) => e, Err(e) => return pack_err_json(e) };
+        let bridge_cached = match &bp {
+            Some(p) => match get_cached_pack_and_index_for_split(p, sp) { Ok(e) => Some(e), Err(e) => return pack_err_json(e) },
+            None => None,
+        };
+        let cfg = LessonConfig {
+            seed, shard_id, split: sp, lang: lg, core_first: core_first != 0,
+            pack_path: Some(pp), bridge_pack_path: bp, ..LessonConfig::default()
+        };
+        match generate_lesson_batch_with_packs(&cfg, count, cached.0.as_ref(), Some(cached.1.as_ref()), bridge_cached.as_ref().map(|e| e.0.as_ref())) {
+            Ok(lessons) => {
+                let mut out = String::with_capacity(lessons.len() * 2048);
+                for (i, l) in lessons.iter().enumerate() {
+                    if i > 0 { out.push('\n'); }
+                    out.push_str(&l.to_jsonl_line());
+                }
+                out
+            }
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(clippy::too_many_arguments, unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_lesson_stream_json_v2(
+    out_dir: *const c_char,
+    seed: u64,
+    start_shard_id: u32,
+    target_tokens: u64,
+    shard_tokens: u64,
+    split: *const c_char,
+    lang: *const c_char,
+    core_first: u8,
+    compress: *const c_char,
+    pack_path: *const c_char,
+    bridge_pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(od) = (match unsafe { opt_c_str(out_dir) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("out_dir pointer is NULL");
+        };
+        let split_s = match unsafe { opt_c_str(split) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "all", Err(e) => return err_json(&e) };
+        let lang_s = match unsafe { opt_c_str(lang) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "en", Err(e) => return err_json(&e) };
+        let comp_s = match unsafe { opt_c_str(compress) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "zstd", Err(e) => return err_json(&e) };
+        let (Some(sp), Some(lg), Some(comp)) = (PackSplit::parse(split_s), Lang::parse(lang_s), Compression::parse(comp_s)) else {
+            return err_json("invalid split/lang/compress");
+        };
+        let Some(pp) = (match unsafe { opt_c_str(pack_path) } { Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)), Ok(_) => None, Err(e) => return err_json(&e) }) else {
+            return err_json("pack_path is required");
+        };
+        let bp = match unsafe { opt_c_str(bridge_pack_path) } { Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)), Ok(_) => None, Err(e) => return err_json(&e) };
+        let cached = match get_cached_pack_and_index_for_split(&pp, sp) { Ok(e) => e, Err(e) => return pack_err_json(e) };
+        let bridge_cached = match &bp {
+            Some(p) => match get_cached_pack_and_index_for_split(p, sp) { Ok(e) => Some(e), Err(e) => return pack_err_json(e) },
+            None => None,
+        };
+        let cfg = LessonConfig {
+            seed, shard_id: start_shard_id, split: sp, lang: lg, compress: comp,
+            out_dir: PathBuf::from(od), target_tokens, shard_tokens, core_first: core_first != 0,
+            pack_path: Some(pp), bridge_pack_path: bp,
+        };
+        match generate_lesson_stream_with_packs(&cfg, cached.0.as_ref(), Some(cached.1.as_ref()), bridge_cached.as_ref().map(|e| e.0.as_ref())) {
+            Ok(man) => man.to_json_string(),
             Err(e) => pack_err_json(e),
         }
     })

@@ -2,11 +2,73 @@ use std::collections::HashSet;
 
 use lexq_core::units::{parse_decimal_rational, parse_unit, to_si_rational};
 use lexq_core::{
-    RationalQty, contains_word_bounded_folded, contains_word_bounded_str, count_words_bytes,
-    fold_latin_to_ascii_lower, has_forbidden_tag, is_valid_en_text,
+    Lang, RationalQty, contains_word_bounded_folded, contains_word_bounded_str,
+    count_words_bytes, fold_latin_to_ascii_lower, has_forbidden_tag, is_valid_en_text,
+    is_valid_text,
 };
 
+use crate::extract::starts_with_ci_tr;
 use crate::spec::{LexqErrorKind, NliLabel, PrmResult, StepScore, VerifierSpec, VerifyResult};
+
+/// Maps Turkish checkpoint step prefixes to canonical EN checkpoint prefixes so the exact
+/// same strict default-deny PRM grounding rules govern both EN and TR traces.
+fn normalize_tr_step_prefix(step: &str) -> String {
+    let trimmed = step.trim();
+    for (tr_p, en_p) in [
+        ("adım 1:", "Step 1:"),
+        ("adım 2:", "Step 2:"),
+        ("adım 3:", "Step 3:"),
+        ("adım 4:", "Step 4:"),
+        ("adım 5:", "Step 5:"),
+        ("adım 6:", "Step 6:"),
+        ("durum:", "State:"),
+        ("kısıt:", "Constraint:"),
+        ("kural:", "Rule:"),
+        ("köprü:", "Bridge:"),
+        ("tarih farkı:", "Date delta:"),
+        ("birim:", "Unit:"),
+        ("kanıt:", "Span:"),
+        ("kontrol:", "Check:"),
+        ("eleme:", "Eliminate:"),
+        ("sıra:", "Order:"),
+        ("atama:", "Assign:"),
+    ] {
+        if let Some(after) = starts_with_ci_tr(trimmed, tr_p) {
+            return format!("{en_p}{after}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Language-aware 3-Axis Process Reward Model (`Lang::En` | `Lang::Tr`).
+pub fn score_lexq_steps_lang(
+    steps: &[&str],
+    spec: Option<&VerifierSpec>,
+    lang: Lang,
+) -> PrmResult {
+    if lang == Lang::En {
+        return score_lexq_steps(steps, spec);
+    }
+    for (i, s) in steps.iter().enumerate() {
+        if has_forbidden_tag(s.as_bytes()) {
+            return PrmResult {
+                first_error_step: Some(i),
+                overall_score: 0.0,
+                steps: vec![soundness_fail(i, LexqErrorKind::ForbiddenTag)],
+            };
+        }
+        if !is_valid_text(s.as_bytes(), Lang::Tr) {
+            return PrmResult {
+                first_error_step: Some(i),
+                overall_score: 0.0,
+                steps: vec![soundness_fail(i, LexqErrorKind::NonEnglishText)],
+            };
+        }
+    }
+    let normalized: Vec<String> = steps.iter().map(|s| normalize_tr_step_prefix(s)).collect();
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    score_lexq_steps_inner(&refs, spec, Lang::Tr)
+}
 
 /// 3-Axis Process Reward Model (`score_lexq_steps`) (§5.5, default-deny hardened).
 /// - If `steps.len() < 2`, returns `overall_score = 0.0` (never `1.0`).
@@ -17,6 +79,10 @@ use crate::spec::{LexqErrorKind, NliLabel, PrmResult, StepScore, VerifierSpec, V
 ///   with `soundness = 0.0` (`StateViolation`).
 /// - First transition with `soundness < 0.5` yields strict prefix credit `idx / num_transitions`.
 pub fn score_lexq_steps(steps: &[&str], spec: Option<&VerifierSpec>) -> PrmResult {
+    score_lexq_steps_inner(steps, spec, Lang::En)
+}
+
+fn score_lexq_steps_inner(steps: &[&str], spec: Option<&VerifierSpec>, lang: Lang) -> PrmResult {
     if steps.len() < 2 {
         if let Some(first) = steps.first() {
             if has_forbidden_tag(first.as_bytes()) {
@@ -26,7 +92,7 @@ pub fn score_lexq_steps(steps: &[&str], spec: Option<&VerifierSpec>) -> PrmResul
                     steps: vec![soundness_fail(0, LexqErrorKind::ForbiddenTag)],
                 };
             }
-            if !is_valid_en_text(first.as_bytes()) {
+            if !is_valid_text(first.as_bytes(), lang) {
                 return PrmResult {
                     first_error_step: Some(0),
                     overall_score: 0.0,
@@ -57,7 +123,7 @@ pub fn score_lexq_steps(steps: &[&str], spec: Option<&VerifierSpec>) -> PrmResul
     for i in 0..num_transitions {
         let prev = steps[i].trim();
         let curr = steps[i + 1].trim();
-        let mut score = score_transition(i, prev, curr, spec);
+        let mut score = score_transition(i, prev, curr, spec, lang);
         let curr_norm = normalize_ws_lower(curr);
         if score.soundness >= 0.5
             && score.error_kind == LexqErrorKind::None
@@ -121,13 +187,15 @@ fn score_transition(
     prev: &str,
     curr: &str,
     spec: Option<&VerifierSpec>,
+    lang: Lang,
 ) -> StepScore {
+    let _ = is_valid_en_text;
     let check_pair = if idx == 0 { [prev, curr] } else { [curr, curr] };
     for s in check_pair {
         if has_forbidden_tag(s.as_bytes()) {
             return soundness_fail(idx, LexqErrorKind::ForbiddenTag);
         }
-        if !is_valid_en_text(s.as_bytes()) {
+        if !is_valid_text(s.as_bytes(), lang) {
             return soundness_fail(idx, LexqErrorKind::NonEnglishText);
         }
         if s.is_empty() {
@@ -203,6 +271,8 @@ fn has_conflict_boilerplate(low: &str) -> bool {
         || low.contains("source b")
         || low.contains("doc a")
         || low.contains("doc b")
+        || low.contains("kaynak a")
+        || low.contains("kaynak b")
 }
 
 #[inline]
@@ -591,7 +661,11 @@ fn check_int_delta_step(step: &str, expected: i64) -> Option<LexqErrorKind> {
             || low.contains("anchor")
             || low.contains("historical")
             || low.contains("bce")
-            || low.contains("ce");
+            || low.contains("ce")
+            || low.contains("başlangıç")
+            || low.contains("bitiş")
+            || low.contains("hedef")
+            || low.contains("astronomik");
         let is_equals = low.contains("equals") && contains_word_bounded_ci(&low, &exp_str);
         if is_anchor || is_equals {
             return None;
@@ -674,26 +748,32 @@ fn check_exact_label_step(
     expected: &str,
     allowed_labels: &[String],
 ) -> Option<LexqErrorKind> {
-    let low = step.to_ascii_lowercase();
+    let low = lexq_core::tr_to_lowercase(step);
     if has_conflict_boilerplate(&low)
         || !starts_with_any(&low, &["rule:", "state:", "constraint:", "step ", "check:"])
     {
         return Some(LexqErrorKind::StateViolation);
     }
 
-    let mentions_label = contains_word_bounded_ci(&low, &expected.to_ascii_lowercase())
+    let exp_l = lexq_core::tr_to_lowercase(expected);
+    let mentions_label = contains_word_bounded_ci(&low, &exp_l)
         || allowed_labels
             .iter()
-            .any(|l| !l.is_empty() && contains_word_bounded_ci(&low, &l.to_ascii_lowercase()));
+            .any(|l| !l.is_empty() && contains_word_bounded_ci(&low, &lexq_core::tr_to_lowercase(l)));
 
     let has_any_allowed = |targets: &[&str]| -> bool {
         allowed_labels.iter().any(|l| {
-            let ll = l.trim().to_ascii_lowercase();
+            let ll = lexq_core::tr_to_lowercase(l.trim());
             targets.iter().any(|t| ll == *t)
         })
     };
 
-    let cues: &[&str] = if has_any_allowed(&["contradiction", "cannot be determined"]) {
+    let cues: &[&str] = if has_any_allowed(&[
+        "contradiction",
+        "cannot be determined",
+        "çelişki",
+        "yetersiz bilgi",
+    ]) {
         &[
             "clue",
             "cycle",
@@ -706,8 +786,25 @@ fn check_exact_label_step(
             "precede",
             "contradiction",
             "cannot be determined",
+            "ipucu",
+            "döngü",
+            "tanık",
+            "atama",
+            "zincir",
+            "önce",
+            "sonra",
+            "sıra",
+            "çelişki",
+            "yetersiz bilgi",
         ]
-    } else if has_any_allowed(&["entails", "contradicts", "neutral"]) {
+    } else if has_any_allowed(&[
+        "entails",
+        "contradicts",
+        "neutral",
+        "destekleniyor",
+        "çürütülüyor",
+        "belirtilmemiş",
+    ]) {
         &[
             "taxonomy",
             "hyponym",
@@ -717,8 +814,17 @@ fn check_exact_label_step(
             "entails",
             "contradicts",
             "neutral",
+            "taksonomi",
+            "alt kavram",
+            "üst kavram",
+            "monoton",
+            "alt küme",
+            "dışlar",
+            "destekleniyor",
+            "çürütülüyor",
+            "belirtilmemiş",
         ]
-    } else if has_any_allowed(&["plausible", "implausible"]) {
+    } else if has_any_allowed(&["plausible", "implausible", "mantıklı", "mantıksız"]) {
         &[
             "conceptnet",
             "supersense",
@@ -727,9 +833,19 @@ fn check_exact_label_step(
             "classified as",
             "plausible",
             "implausible",
+            "sağduyu",
+            "fiziksel",
+            "özellik",
+            "kullanım",
+            "sınıflandırıldı",
+            "mantıklı",
+            "mantıksız",
         ]
     } else {
-        &["voice", "agent", "patient", "gloss", "definition", "syntactic", "semantic"]
+        &[
+            "voice", "agent", "patient", "gloss", "definition", "syntactic", "semantic", "çatı",
+            "etken", "edilgen", "özne", "nesne", "tanım", "anlam", "sözdizim", "anlamsal",
+        ]
     };
 
     let has_domain_cue = cues.iter().any(|kw| {
@@ -742,10 +858,12 @@ fn check_exact_label_step(
     if mentions_label
         && (low.starts_with("state:")
             || low.contains("classified as")
+            || low.contains("sınıflandırıldı")
             || low.contains("witness")
             || low.contains("->")
             || low.contains("exists")
-            || low.contains("proven"))
+            || low.contains("proven")
+            || low.contains("kanıtlandı"))
     {
         None
     } else {
@@ -806,7 +924,11 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
                             !is_strict_chain,
                         );
                 }
-                low.contains("precede") || low.contains("before") || low.contains("after")
+                low.contains("precede")
+                    || low.contains("before")
+                    || low.contains("after")
+                    || low.contains("önce")
+                    || low.contains("sonra")
             })
         }
         VerifierSpec::KeyValueMap {
@@ -913,7 +1035,9 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
             if *label == NliLabel::NotMentioned {
                 let has_span_none = steps.iter().any(|s| {
                     let low = s.to_ascii_lowercase();
-                    low.starts_with("span:") && low.contains("none")
+                    low.starts_with("span:")
+                        && (low.contains("none")
+                            || low.trim_start_matches("span:").trim() == "yok")
                 });
                 if !has_span_none {
                     return false;
@@ -954,6 +1078,9 @@ fn check_trace_grounded(steps: &[&str], spec: &VerifierSpec) -> bool {
                     low.contains("abstain")
                         || low.contains("absent")
                         || low.contains("omits")
+                        || low.contains("çekin")
+                        || low.contains("belirtilmemiş")
+                        || low.contains("içermiyor")
                         || low.contains("not stated")
                         || low.contains("not mentioned")
                         || low.contains("insufficient")
@@ -1053,7 +1180,12 @@ fn check_entity_alias_step(
         || low.contains("voice transformation")
         || low.contains("syntactic voice")
         || low.contains("action verb")
-        || ((low.starts_with("bridge:") || low.starts_with("step ")) && low.contains(" is "));
+        || low.contains("ortak si")
+        || low.contains("daha büyüktür")
+        || low.contains("tanım anlamı")
+        || low.contains("çatı dönüşümü")
+        || ((low.starts_with("bridge:") || low.starts_with("step "))
+            && (low.contains(" is ") || low.contains("->")));
     if has_bridge_or_lex_cue {
         None
     } else {
@@ -1139,7 +1271,7 @@ fn check_nli_step(
     }
 
     if low.starts_with("span:") {
-        if low.contains("none") {
+        if low.contains("none") || low.trim_start_matches("span:").trim().eq_ignore_ascii_case("yok") {
             return if label == NliLabel::NotMentioned {
                 None
             } else {
@@ -1158,6 +1290,11 @@ fn check_nli_step(
     if low.contains("passage")
         || low.contains("supporting")
         || low.contains("contradict")
+        || low.contains("metin")
+        || low.contains("pasaj")
+        || low.contains("destekli")
+        || low.contains("çürütü")
+        || low.contains("çeliş")
         || shares_content_word(&low, passage, &[])
     {
         None
@@ -1197,6 +1334,10 @@ fn check_abstention_step(
     let grounded = low.contains("passage")
         || low.contains("abstain")
         || low.contains("exact match")
+        || low.contains("metin")
+        || low.contains("pasaj")
+        || low.contains("çekin")
+        || low.contains("tam eşleşme")
         || shares_content_word(&low, passage, &[])
         || expected_answer.is_some_and(|ans| contains_word_bounded_ci(&low, &ans.to_ascii_lowercase()));
     if grounded {

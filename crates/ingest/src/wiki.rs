@@ -6,14 +6,19 @@ use serde_json::Value;
 
 use lexq_core::pack::schema::{WIKI_SENT_FLAG_PARA_START, WikiDocRec, WikiSentRec};
 use lexq_core::{
-    PackError, count_sentences_bytes, has_forbidden_tag, is_valid_en_text, norm_xxh3_64,
+    Lang, PackError, count_sentences_bytes, has_forbidden_tag, is_valid_text, norm_xxh3_64,
+    tr_to_lowercase,
 };
 
 use crate::wikidata::{StagedEntity, open_compressed_reader, parse_qid_num};
 use crate::writer::StringArenaBuilder;
 
 pub fn clean_wiki_lead(raw: &str) -> Option<String> {
-    clean_wiki_article(raw, 1800, false)
+    clean_wiki_article_lang(raw, 1800, false, Lang::En)
+}
+
+pub fn clean_wiki_article(raw: &str, max_bytes: usize, include_sections: bool) -> Option<String> {
+    clean_wiki_article_lang(raw, max_bytes, include_sections, Lang::En)
 }
 
 fn is_trailing_wiki_section(heading_lower: &str) -> bool {
@@ -32,6 +37,17 @@ fn is_trailing_wiki_section(heading_lower: &str) -> bool {
             | "gallery"
             | "works cited"
             | "explanatory notes"
+            // Turkish Wikipedia trailing sections
+            | "kaynakça"
+            | "dış bağlantılar"
+            | "ayrıca bakınız"
+            | "notlar"
+            | "ileri okuma"
+            | "bibliyografya"
+            | "galeri"
+            | "dipnotlar"
+            | "kaynaklar"
+            | "ek okumalar"
     )
 }
 
@@ -64,7 +80,12 @@ fn clean_wiki_inline(input: &str) -> String {
     cleaned
 }
 
-pub fn clean_wiki_article(raw: &str, max_bytes: usize, include_sections: bool) -> Option<String> {
+pub fn clean_wiki_article_lang(
+    raw: &str,
+    max_bytes: usize,
+    include_sections: bool,
+    lang: Lang,
+) -> Option<String> {
     let cap = max_bytes.clamp(400, 12_000);
 
     let cleaned = if !include_sections {
@@ -85,7 +106,11 @@ pub fn clean_wiki_article(raw: &str, max_bytes: usize, include_sections: bool) -
                 if !cur_para.is_empty() {
                     raw_paras.push(core::mem::take(&mut cur_para));
                 }
-                let heading = trimmed.trim_matches('=').trim().to_ascii_lowercase();
+                let heading = if lang == Lang::Tr {
+                    tr_to_lowercase(trimmed.trim_matches('=').trim())
+                } else {
+                    trimmed.trim_matches('=').trim().to_ascii_lowercase()
+                };
                 if is_trailing_wiki_section(&heading) {
                     break;
                 }
@@ -122,7 +147,7 @@ pub fn clean_wiki_article(raw: &str, max_bytes: usize, include_sections: bool) -
             if p.len() >= 45
                 && count_sentences_bytes(p.as_bytes()) >= 1
                 && !has_forbidden_tag(p.as_bytes())
-                && is_valid_en_text(p.as_bytes())
+                && is_valid_text(p.as_bytes(), lang)
             {
                 kept_paras.push(p);
             }
@@ -155,14 +180,22 @@ pub fn clean_wiki_article(raw: &str, max_bytes: usize, include_sections: bool) -
     if bounded.len() < 200 || bounded.len() > cap {
         return None;
     }
-    let low = bounded.to_ascii_lowercase();
-    if low.contains("may refer to:") || low.contains("is a disambiguation") {
+    let low = if lang == Lang::Tr {
+        tr_to_lowercase(&bounded)
+    } else {
+        bounded.to_ascii_lowercase()
+    };
+    if low.contains("may refer to:")
+        || low.contains("is a disambiguation")
+        || low.contains("şu anlamlara gelebilir")
+        || low.contains("anlam ayrımı sayfasıdır")
+    {
         return None;
     }
     if has_forbidden_tag(bounded.as_bytes()) {
         return None;
     }
-    if !is_valid_en_text(bounded.as_bytes()) {
+    if !is_valid_text(bounded.as_bytes(), lang) {
         return None;
     }
     if count_sentences_bytes(bounded.as_bytes()) < 2 {
@@ -317,6 +350,7 @@ fn ends_with_known_abbrev(cand_lower: &str) -> bool {
     const ABBREVS: &[&str] = &[
         "dr.", "mr.", "mrs.", "ms.", "prof.", "st.", "sr.", "jr.", "no.", "etc.", "e.g.", "i.e.",
         "u.s.", "u.k.", "inc.", "ltd.", "vs.", "ca.", "approx.", "gen.", "col.", "lt.", "rev.",
+        "vb.", "örn.", "yy.", "bkz.", "m.ö.", "m.s.", "s.",
     ];
     if ABBREVS.iter().any(|ab| {
         cand_lower.ends_with(ab)
@@ -403,6 +437,26 @@ pub fn ingest_wiki_stream_with_options(
     max_wiki_bytes: usize,
     include_sections: bool,
 ) -> Result<(Vec<WikiDocRec>, Vec<WikiSentRec>), PackError> {
+    ingest_wiki_stream_with_options_lang(
+        path,
+        staged_entities,
+        qid_to_idx,
+        arena,
+        max_wiki_bytes,
+        include_sections,
+        Lang::En,
+    )
+}
+
+pub fn ingest_wiki_stream_with_options_lang(
+    path: &Path,
+    staged_entities: &[StagedEntity],
+    qid_to_idx: &HashMap<u64, u32>,
+    arena: &mut StringArenaBuilder,
+    max_wiki_bytes: usize,
+    include_sections: bool,
+    lang: Lang,
+) -> Result<(Vec<WikiDocRec>, Vec<WikiSentRec>), PackError> {
     let mut title_to_idx: HashMap<u64, (u32, u32)> = HashMap::with_capacity(staged_entities.len());
     for (idx, e) in staged_entities.iter().enumerate() {
         if let Some(ref t) = e.enwiki_title {
@@ -434,6 +488,7 @@ pub fn ingest_wiki_stream_with_options(
             &mut sents,
             max_wiki_bytes,
             include_sections,
+            lang,
         )?;
         return Ok((docs, sents));
     }
@@ -484,6 +539,7 @@ pub fn ingest_wiki_stream_with_options(
             &mut sents,
             max_wiki_bytes,
             include_sections,
+            lang,
         )?;
     }
 
@@ -504,19 +560,27 @@ fn push_wiki_doc(
     sents: &mut Vec<WikiSentRec>,
     max_wiki_bytes: usize,
     include_sections: bool,
+    lang: Lang,
 ) -> Result<(), PackError> {
-    if title.is_empty() || !is_valid_en_text(title.as_bytes()) {
+    if title.is_empty() || !is_valid_text(title.as_bytes(), lang) {
         return Ok(());
     }
-    let title_low = title.to_ascii_lowercase();
+    let title_low = if lang == Lang::Tr {
+        tr_to_lowercase(title)
+    } else {
+        title.to_ascii_lowercase()
+    };
     if title_low.starts_with("list of ")
         || title_low.starts_with("index of ")
         || title_low.contains("(disambiguation)")
+        || title_low.starts_with("liste:")
+        || title_low.contains("(anlam ayrımı)")
     {
         return Ok(());
     }
 
-    let Some(clean) = clean_wiki_article(raw_text, max_wiki_bytes, include_sections) else {
+    let Some(clean) = clean_wiki_article_lang(raw_text, max_wiki_bytes, include_sections, lang)
+    else {
         return Ok(());
     };
 
@@ -610,6 +674,7 @@ fn ingest_wiki_xml_stream(
     sents: &mut Vec<WikiSentRec>,
     max_wiki_bytes: usize,
     include_sections: bool,
+    lang: Lang,
 ) -> Result<(), PackError> {
     let mut line = String::with_capacity(4096);
     let mut in_page = false;
@@ -658,6 +723,7 @@ fn ingest_wiki_xml_stream(
                     sents,
                     max_wiki_bytes,
                     include_sections,
+                    lang,
                 )?;
             }
             in_page = false;

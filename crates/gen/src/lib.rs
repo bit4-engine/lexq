@@ -16,17 +16,19 @@ pub mod sample;
 pub mod skins;
 #[cfg(feature = "native")]
 pub mod stream;
+pub mod tr;
 
 #[cfg(feature = "native")]
 pub use filter::{
     AuditConfig, AuditReport, FilterConfig, FilterReport, audit_dataset, audit_dataset_with_mode,
-    collect_prompt_fingerprints, filter_dataset,
+    audit_dataset_with_mode_lang, collect_prompt_fingerprints, filter_dataset,
 };
 pub use index::{PackGenIndex, pack_has_m3};
 #[cfg(feature = "native")]
 pub use lesson::{
     CrossTopicLesson, LessonConfig, LessonManifest, generate_lesson_batch_with_pack_and_index,
-    generate_lesson_stream_with_pack_and_index,
+    generate_lesson_batch_with_packs, generate_lesson_stream_with_pack_and_index,
+    generate_lesson_stream_with_packs,
 };
 pub use miner::{
     DrillConfig, generate_drill_with_index, generate_drill_with_pack,
@@ -38,6 +40,7 @@ pub use miner::{
 };
 pub use quota::{QuotaTracker, StreamManifest};
 pub use sample::{SyntheticSample, format_sample};
+pub use tr::generate_tr_sample;
 #[cfg(feature = "native")]
 pub use stream::{
     GenerateConfig, generate_batch, generate_batch_with_pack,

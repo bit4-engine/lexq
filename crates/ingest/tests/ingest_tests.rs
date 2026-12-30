@@ -463,3 +463,87 @@ fn test_wiki_multi_section_ingest_and_paragraph_flags() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_tr_multilingual_ingest_and_pack_lang() {
+    use lexq_core::Lang;
+    use lexq_core::pack::schema::FLAG_LANG_TR;
+
+    let dir = std::env::temp_dir().join(format!("lexq_tr_ingest_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let wd = dir.join("wd_tr.jsonl");
+    fs::write(
+        &wd,
+        concat!(
+            r#"{"id":"Q404","labels":{"tr":{"value":"Ankara"}},"aliases":{"tr":[{"value":"Angora"}]},"sitelinks":{"trwiki":{"title":"Ankara"}},"sitelinks_count":80,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}],"P17":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q43"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q43","labels":{"tr":{"value":"Türkiye"}},"sitelinks":{"trwiki":{"title":"Türkiye"}},"sitelinks_count":200,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q6256"}}}}],"P36":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q404"}}}}],"P571":[{"mainsnak":{"datavalue":{"type":"time","value":{"time":"+1923-10-29T00:00:00Z","precision":11}}}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let wiki = dir.join("trwiki.jsonl");
+    fs::write(
+        &wiki,
+        concat!(
+            r#"{"title":"Ankara","page_id":101,"qid":"Q404","text":"Ankara, Türkiye'nin başkenti ve en kalabalık ikinci şehridir. Anadolu'nun merkezinde yer alan kent tarihi, kültürel ve idari kurumlarıyla öne çıkar. Cumhuriyet'in ilanıyla birlikte hızlı bir kentsel gelişim süreci başlamıştır.\n\n== Tarihçe ==\nAnkara tarih boyunca farklı uygarlıklara ev sahipliği yapmıştır ve modern ulaşım ağlarının kavşak noktasıdır.\n\n== Kaynakça ==\nEXCLUDED_TR_REF kaynak satırı pakete girmemelidir."}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let kk = dir.join("kk_tr.jsonl");
+    fs::write(
+        &kk,
+        concat!(
+            r#"{"lang_code":"tr","word":"hazırla","pos":"verb","senses":[{"glosses":["Bir şeyi kullanıma veya sunuma uygun duruma getirmek."]}]}"#,
+            "\n",
+            r#"{"lang_code":"tr","word":"pusula","pos":"noun","senses":[{"glosses":["Manyetik iğnesiyle yön bulmaya yarayan araç."]}]}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let cn = dir.join("cn_tr.tsv");
+    fs::write(
+        &cn,
+        "/a/1\t/r/UsedFor\t/c/tr/pusula\t/c/tr/yön bulma\t{\"weight\":2.0}\n",
+    )
+    .unwrap();
+
+    let out = dir.join("pack_tr.bin");
+    let cfg = IngestConfig {
+        out_path: out.clone(),
+        wikidata_path: Some(wd),
+        wiki_leads_path: Some(wiki),
+        kaikki_path: Some(kk),
+        conceptnet_path: Some(cn),
+        min_sitelinks: 3,
+        max_wiki_bytes: 4800,
+        include_wiki_sections: true,
+        lang: Lang::Tr,
+        ..IngestConfig::default()
+    };
+    let stats = run_ingest(&cfg).unwrap();
+    assert_eq!(stats.entity_count, 2);
+    assert_eq!(stats.wiki_doc_count, 1);
+    assert_eq!(stats.kaikki_entry_count, 2);
+    assert_eq!(stats.cn_edge_count, 1);
+
+    let pack = KnowledgePack::open(&out).unwrap();
+    assert_eq!(pack.pack_lang(), Lang::Tr);
+    assert!((pack.header().flags & FLAG_LANG_TR) != 0);
+    assert!(pack.pack_info_json().contains("\"lang\":\"tr\""));
+    let doc_text: String = pack
+        .doc_sents(&pack.wiki_docs()[0])
+        .iter()
+        .map(|s| pack.str_at(s.text))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(doc_text.contains("başkenti"));
+    assert!(!doc_text.contains("EXCLUDED_TR_REF"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

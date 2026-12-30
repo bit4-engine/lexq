@@ -1701,6 +1701,7 @@ fn test_item5_cross_topic_lessons_multi_paragraph_and_audit() {
         shard_tokens: 50000,
         core_first: true,
         pack_path: Some(pack_path.clone()),
+        ..LessonConfig::default()
     };
     let batch = generate_lesson_batch_with_pack_and_index(&lcfg, 6, &pack, None).unwrap();
     assert!(!batch.is_empty(), "expected cross-topic lessons");
@@ -1812,6 +1813,230 @@ fn test_item5_cross_topic_lessons_multi_paragraph_and_audit() {
             tr_set.intersection(&ev_set).collect::<Vec<_>>()
         );
     }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_item6_tr_all_18_families_and_bilingual_bridge() {
+    use lexq_core::{Lang, SplitMix64};
+    use lexq_gen::{
+        LessonConfig, audit_dataset_with_mode_lang, generate_lesson_batch_with_packs,
+        generate_lesson_stream_with_packs, generate_tr_sample,
+    };
+    use lexq_verify::verify_with_steps_lang;
+
+    let tmp_dir = std::env::temp_dir().join(format!("lexq_item6_tr_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Build a rich 4-source TR pack (Wikidata TR + multi-section trwiki + Kaikki TR + ConceptNet /c/tr/)
+    let wd_tr = tmp_dir.join("wd_tr.jsonl");
+    fs::write(
+        &wd_tr,
+        concat!(
+            r#"{"id":"Q43","labels":{"tr":{"value":"Türkiye"}},"sitelinks":{"trwiki":{"title":"Türkiye"}},"sitelinks_count":200,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q6256"}}}}],"P36":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q404"}}}}],"P30":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q48"}}}}],"P571":[{"mainsnak":{"datavalue":{"type":"time","value":{"time":"+1923-10-29T00:00:00Z","precision":11}}}}],"P2046":[{"mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+783562","unit":"http://www.wikidata.org/entity/Q712226"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q404","labels":{"tr":{"value":"Ankara"}},"aliases":{"tr":[{"value":"Angora"}]},"sitelinks":{"trwiki":{"title":"Ankara"}},"sitelinks_count":120,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}],"P17":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q43"}}}}],"P571":[{"mainsnak":{"datavalue":{"type":"time","value":{"time":"+1923-10-13T00:00:00Z","precision":11}}}}],"P2046":[{"mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+25632","unit":"http://www.wikidata.org/entity/Q712226"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q406","labels":{"tr":{"value":"İstanbul"}},"sitelinks":{"trwiki":{"title":"İstanbul"}},"sitelinks_count":160,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}],"P17":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q43"}}}}],"P571":[{"mainsnak":{"datavalue":{"type":"time","value":{"time":"+1453-05-29T00:00:00Z","precision":11}}}}],"P2046":[{"mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+5461","unit":"http://www.wikidata.org/entity/Q712226"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q48","labels":{"tr":{"value":"Asya"}},"sitelinks":{"trwiki":{"title":"Asya"}},"sitelinks_count":180,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q5107"}}}}],"P2046":[{"mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+44579000","unit":"http://www.wikidata.org/entity/Q712226"}}}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let wiki_tr = tmp_dir.join("trwiki.jsonl");
+    fs::write(
+        &wiki_tr,
+        concat!(
+            r#"{"title":"Ankara","page_id":101,"qid":"Q404","text":"Ankara, Türkiye'nin başkentidir ve 1923 yılında başkent ilan edilmiştir. Anadolu'nun merkezinde bulunan şehir tarihi müzeleri ve üniversiteleriyle tanınır.\n\n== Tarihçe ==\nAnkara tarih boyunca önemli ticaret yollarının kesişiminde yer almıştır ve Cumhuriyet döneminde modern bir kent olarak gelişmiştir.\n\n== Kaynakça ==\nYOKSAYILACAK_KAYNAK"}"#,
+            "\n",
+            r#"{"title":"İstanbul","page_id":102,"qid":"Q406","text":"İstanbul, Türkiye'nin en kalabalık şehridir ve 1453 yılında önemli bir dönüm noktası yaşamıştır. Boğaz iki kıtayı birbirine bağlar.\n\n== Coğrafya ==\nŞehir hem Avrupa hem de Asya yakasında uzanan eşsiz bir konuma sahiptir."}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let kk_tr = tmp_dir.join("kk_tr.jsonl");
+    fs::write(
+        &kk_tr,
+        concat!(
+            r#"{"lang_code":"tr","word":"hazırla","pos":"verb","senses":[{"glosses":["Bir şeyi kullanıma veya sunuma uygun duruma getirmek."]}]}"#,
+            "\n",
+            r#"{"lang_code":"tr","word":"pusula","pos":"noun","senses":[{"glosses":["Manyetik iğnesiyle yön bulmaya yarayan araç."]}]}"#,
+            "\n",
+            r#"{"lang_code":"tr","word":"harita","pos":"noun","senses":[{"glosses":["Yeryüzünün belirli bir bölümünün ölçekli çizimi."]}]}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let cn_tr = tmp_dir.join("cn_tr.tsv");
+    fs::write(
+        &cn_tr,
+        concat!(
+            "/a/1\t/r/UsedFor\t/c/tr/pusula\t/c/tr/yön bulma\t{\"weight\":2.0}\n",
+            "/a/2\t/r/NotCapableOf\t/c/tr/taş\t/c/tr/uçmak\t{\"weight\":2.0}\n"
+        ),
+    )
+    .unwrap();
+
+    let tr_pack_path = tmp_dir.join("pack_tr.bin");
+    run_ingest(&IngestConfig {
+        out_path: tr_pack_path.clone(),
+        wikidata_path: Some(wd_tr),
+        wiki_leads_path: Some(wiki_tr),
+        kaikki_path: Some(kk_tr),
+        conceptnet_path: Some(cn_tr),
+        min_sitelinks: 3,
+        max_wiki_bytes: 4800,
+        include_wiki_sections: true,
+        lang: Lang::Tr,
+        ..IngestConfig::default()
+    })
+    .unwrap();
+    let tr_pack = KnowledgePack::open(&tr_pack_path).unwrap();
+    let tr_idx = PackGenIndex::build(&tr_pack);
+    assert_eq!(tr_pack.pack_lang(), Lang::Tr);
+
+    // 2. Verify 100.0% gold->verifier parity across ALL 18 Turkish families (P1+P2+P3+P4)
+    let mut scratch = VerifyScratch::new();
+    for fam in FamilyId::ALL {
+        let mut passed = 0usize;
+        for attempt in 0..8u64 {
+            let mut rng = SplitMix64::from_coords(6060, 0, fam.index() as u64, attempt as u32);
+            if let Some(s) = generate_tr_sample(
+                attempt,
+                fam,
+                DifficultyTier::Tier2,
+                GenMode::Rlvr,
+                PackSplit::All,
+                Some(&tr_pack),
+                Some(&tr_idx),
+                &mut rng,
+            ) {
+                let srefs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+                let vr = verify_with_steps_lang(
+                    s.response.as_bytes(),
+                    (!srefs.is_empty()).then_some(srefs.as_slice()),
+                    &s.verifier_spec,
+                    Lang::Tr,
+                    &mut scratch,
+                );
+                assert!(
+                    vr.outcome_ok
+                        && vr.format_ok
+                        && (srefs.len() < 2 || vr.prm_score >= 1.0 - 1e-9),
+                    "TR family {:?} failed verifier: {:?}\nresp={}\nsteps={:?}",
+                    fam,
+                    vr,
+                    s.response,
+                    s.steps
+                );
+                passed += 1;
+                break;
+            }
+        }
+        assert!(passed == 1, "TR family {:?} failed to generate any verified sample", fam);
+    }
+
+    // 3. Build an EN bridge pack sharing Q43 & Q404 & Q406 and verify EN<->TR QID lesson bridge + stream audit
+    let wd_en = tmp_dir.join("wd_en.jsonl");
+    fs::write(
+        &wd_en,
+        concat!(
+            r#"{"id":"Q43","labels":{"en":{"value":"Turkey"}},"aliases":{"en":[{"value":"Republic of Turkey"}]},"sitelinks":{"enwiki":{"title":"Turkey"}},"sitelinks_count":200,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q6256"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q404","labels":{"en":{"value":"Ankara"}},"sitelinks":{"enwiki":{"title":"Ankara"}},"sitelinks_count":120,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q406","labels":{"en":{"value":"Istanbul"}},"sitelinks":{"enwiki":{"title":"Istanbul"}},"sitelinks_count":160,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let en_pack_path = tmp_dir.join("pack_en.bin");
+    run_ingest(&IngestConfig {
+        out_path: en_pack_path.clone(),
+        wikidata_path: Some(wd_en),
+        min_sitelinks: 3,
+        lang: Lang::En,
+        ..IngestConfig::default()
+    })
+    .unwrap();
+    let en_pack = KnowledgePack::open(&en_pack_path).unwrap();
+
+    // TR stream + audit
+    let tr_stream_dir = tmp_dir.join("tr_stream");
+    let tr_man = generate_stream_with_pack(
+        &GenerateConfig {
+            seed: 88,
+            domain: Domain::Mixed,
+            format: OutputFormat::Textbook,
+            mode: GenMode::Pretrain,
+            curriculum: CurriculumProfile::Balanced,
+            out_dir: tr_stream_dir.clone(),
+            target_tokens: 6000,
+            shard_tokens: 50000,
+            lang: Lang::Tr,
+            pack_path: Some(tr_pack_path.clone()),
+            ..GenerateConfig::default()
+        },
+        Some(&tr_pack),
+    )
+    .unwrap();
+    let tr_audit = audit_dataset_with_mode_lang(
+        &AuditConfig {
+            input_path: tr_stream_dir.join(&tr_man.shards[0]),
+            max_records: None,
+        },
+        Some(GenMode::Pretrain),
+        None,
+        Lang::Tr,
+    )
+    .unwrap();
+    assert_eq!(tr_audit.failed_records, 0, "TR stream audit failed: {tr_audit:?}");
+    assert_eq!(tr_audit.forbidden_tag_count, 0);
+    assert_eq!(tr_audit.non_en_count, 0);
+
+    // TR lessons with EN QID bridge
+    let lcfg = LessonConfig {
+        seed: 99,
+        shard_id: 0,
+        split: PackSplit::All,
+        lang: Lang::Tr,
+        compress: Compression::Zstd,
+        out_dir: tmp_dir.join("tr_lessons"),
+        target_tokens: 4000,
+        shard_tokens: 50000,
+        core_first: true,
+        pack_path: Some(tr_pack_path),
+        bridge_pack_path: Some(en_pack_path),
+    };
+    let lessons =
+        generate_lesson_batch_with_packs(&lcfg, 3, &tr_pack, Some(&tr_idx), Some(&en_pack)).unwrap();
+    assert!(
+        lessons
+            .iter()
+            .any(|l| l.bridges.contains(&"cross_lingual_qid_bridge")),
+        "expected cross_lingual_qid_bridge in bilingual TR<->EN lessons"
+    );
+    let lman =
+        generate_lesson_stream_with_packs(&lcfg, &tr_pack, Some(&tr_idx), Some(&en_pack)).unwrap();
+    assert!(lman.by_bridge.contains_key("cross_lingual_qid_bridge"));
+    let laudit = audit_dataset_with_mode_lang(
+        &AuditConfig {
+            input_path: lcfg.out_dir.join(&lman.shards[0]),
+            max_records: None,
+        },
+        Some(GenMode::Pretrain),
+        None,
+        Lang::Tr,
+    )
+    .unwrap();
+    assert_eq!(laudit.failed_records, 0, "bilingual lesson audit failed: {laudit:?}");
+    assert_eq!(laudit.duplicate_prompt_count, 0);
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

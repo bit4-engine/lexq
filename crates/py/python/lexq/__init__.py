@@ -206,6 +206,54 @@ _LIB.lexq_generate_lesson_stream_json.argtypes = [
 ]
 _LIB.lexq_generate_lesson_stream_json.restype = ctypes.c_void_p
 
+_LIB.lexq_verify_response_lang.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+_LIB.lexq_verify_response_lang.restype = ctypes.c_void_p
+
+_LIB.lexq_score_prm_lang_json.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+_LIB.lexq_score_prm_lang_json.restype = ctypes.c_void_p
+
+_LIB.lexq_compute_grpo_reward_lang_json.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+]
+_LIB.lexq_compute_grpo_reward_lang_json.restype = ctypes.c_void_p
+
+_LIB.lexq_diagnose_and_coach_lang_json.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+]
+_LIB.lexq_diagnose_and_coach_lang_json.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_jsonl_v3.argtypes = [
+    ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_jsonl_v3.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_stream_json_v3.argtypes = [
+    ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+]
+_LIB.lexq_generate_stream_json_v3.restype = ctypes.c_void_p
+
+_LIB.lexq_audit_dataset_lang_json.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+]
+_LIB.lexq_audit_dataset_lang_json.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_lessons_jsonl_v2.argtypes = [
+    ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_uint8, ctypes.c_char_p, ctypes.c_char_p,
+]
+_LIB.lexq_generate_lessons_jsonl_v2.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_lesson_stream_json_v2.argtypes = [
+    ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64,
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint8, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_lesson_stream_json_v2.restype = ctypes.c_void_p
+
 _LIB.lexq_prompt_fingerprint.argtypes = [ctypes.c_char_p]
 _LIB.lexq_prompt_fingerprint.restype = ctypes.c_uint64
 
@@ -233,8 +281,12 @@ def _opt_bytes(val: str | None) -> bytes | None:
     return val.encode("utf-8") if val is not None else None
 
 
-def verify_response(response: str, spec: dict[str, Any] | str) -> dict[str, Any]:
-    ptr = _LIB.lexq_verify_response(response.encode("utf-8"), _spec_to_bytes(spec))
+def verify_response(
+    response: str, spec: dict[str, Any] | str, lang: str = "en"
+) -> dict[str, Any]:
+    ptr = _LIB.lexq_verify_response_lang(
+        response.encode("utf-8"), _spec_to_bytes(spec), lang.encode("utf-8")
+    )
     return json.loads(_take_str(ptr))
 
 
@@ -245,11 +297,11 @@ def verify_batch(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def score_prm(
-    steps: list[str], spec: dict[str, Any] | str | None = None
+    steps: list[str], spec: dict[str, Any] | str | None = None, lang: str = "en"
 ) -> dict[str, Any]:
     joined = json.dumps(steps, separators=(",", ":")).encode("utf-8")
     spec_b = _spec_to_bytes(spec) if spec is not None else None
-    ptr = _LIB.lexq_score_prm_json(joined, spec_b)
+    ptr = _LIB.lexq_score_prm_lang_json(joined, spec_b, lang.encode("utf-8"))
     return json.loads(_take_str(ptr))
 
 
@@ -257,10 +309,11 @@ def compute_grpo_reward(
     response: str,
     spec: dict[str, Any] | str,
     steps: list[str] | None = None,
+    lang: str = "en",
 ) -> dict[str, Any]:
     joined = json.dumps(steps, separators=(",", ":")).encode("utf-8") if steps else None
-    ptr = _LIB.lexq_compute_grpo_reward_json(
-        response.encode("utf-8"), _spec_to_bytes(spec), joined
+    ptr = _LIB.lexq_compute_grpo_reward_lang_json(
+        response.encode("utf-8"), _spec_to_bytes(spec), joined, lang.encode("utf-8")
     )
     return json.loads(_take_str(ptr))
 
@@ -296,8 +349,9 @@ def generate_samples(
     tiers: list[int] | tuple[int, ...] | str | None = None,
     families: list[str] | tuple[str, ...] | str | None = None,
     split: str = "all",
+    lang: str = "en",
 ) -> list[dict[str, Any]]:
-    ptr = _LIB.lexq_generate_jsonl_v2(
+    ptr = _LIB.lexq_generate_jsonl_v3(
         seed,
         shard_id,
         count,
@@ -307,6 +361,7 @@ def generate_samples(
         _seq_to_csv_bytes(tiers),
         _seq_to_csv_bytes(families),
         split.encode("utf-8"),
+        lang.encode("utf-8"),
         _opt_bytes(pack_path),
     )
     return _parse_jsonl_or_error(_take_str(ptr))
@@ -327,8 +382,9 @@ def generate_stream(
     tiers: list[int] | tuple[int, ...] | str | None = None,
     families: list[str] | tuple[str, ...] | str | None = None,
     split: str = "all",
+    lang: str = "en",
 ) -> dict[str, Any]:
-    ptr = _LIB.lexq_generate_stream_json_v2(
+    ptr = _LIB.lexq_generate_stream_json_v3(
         out_dir.encode("utf-8"),
         seed,
         start_shard_id,
@@ -341,6 +397,7 @@ def generate_stream(
         _seq_to_csv_bytes(tiers),
         _seq_to_csv_bytes(families),
         split.encode("utf-8"),
+        lang.encode("utf-8"),
         compress.encode("utf-8"),
         _opt_bytes(pack_path),
     )
@@ -352,12 +409,14 @@ def audit_dataset(
     mode: str | None = None,
     verify_manifest: str | None = None,
     max_records: int | None = None,
+    lang: str = "en",
 ) -> dict[str, Any]:
-    ptr = _LIB.lexq_audit_dataset_json(
+    ptr = _LIB.lexq_audit_dataset_lang_json(
         input_path.encode("utf-8"),
         _opt_bytes(mode),
         _opt_bytes(verify_manifest),
         int(max_records or 0),
+        lang.encode("utf-8"),
     )
     return json.loads(_take_str(ptr))
 
@@ -432,12 +491,14 @@ def diagnose_and_coach(
     response: str,
     spec: dict[str, Any] | str,
     steps: list[str] | None = None,
+    lang: str = "en",
 ) -> dict[str, Any]:
     steps_b = json.dumps(steps, separators=(",", ":")).encode("utf-8") if steps else None
-    ptr = _LIB.lexq_diagnose_and_coach_json(
+    ptr = _LIB.lexq_diagnose_and_coach_lang_json(
         response.encode("utf-8"),
         steps_b,
         _spec_to_bytes(spec),
+        lang.encode("utf-8"),
     )
     return json.loads(_take_str(ptr))
 
@@ -473,14 +534,18 @@ def generate_lessons(
     shard_id: int = 0,
     split: str = "all",
     core_first: bool = True,
+    lang: str = "en",
+    bridge_pack_path: str | None = None,
 ) -> list[dict[str, Any]]:
-    ptr = _LIB.lexq_generate_lessons_jsonl(
+    ptr = _LIB.lexq_generate_lessons_jsonl_v2(
         seed,
         shard_id,
         count,
         split.encode("utf-8"),
+        lang.encode("utf-8"),
         1 if core_first else 0,
         pack_path.encode("utf-8"),
+        _opt_bytes(bridge_pack_path),
     )
     return _parse_jsonl_or_error(_take_str(ptr))
 
@@ -495,17 +560,21 @@ def generate_lesson_stream(
     split: str = "all",
     core_first: bool = True,
     compress: str = "zstd",
+    lang: str = "en",
+    bridge_pack_path: str | None = None,
 ) -> dict[str, Any]:
-    ptr = _LIB.lexq_generate_lesson_stream_json(
+    ptr = _LIB.lexq_generate_lesson_stream_json_v2(
         out_dir.encode("utf-8"),
         seed,
         start_shard_id,
         target_tokens,
         shard_tokens,
         split.encode("utf-8"),
+        lang.encode("utf-8"),
         1 if core_first else 0,
         compress.encode("utf-8"),
         pack_path.encode("utf-8"),
+        _opt_bytes(bridge_pack_path),
     )
     return json.loads(_take_str(ptr))
 

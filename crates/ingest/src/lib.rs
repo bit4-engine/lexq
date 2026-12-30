@@ -12,18 +12,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use lexq_core::PackError;
+use lexq_core::{Lang, PackError};
 use lexq_core::pack::schema::{
-    FLAG_CONCEPTNET, FLAG_KAIKKI, FLAG_WIKIDATA, FLAG_WIKIPEDIA_LEADS, FLAG_WORDNET,
+    FLAG_CONCEPTNET, FLAG_KAIKKI, FLAG_LANG_TR, FLAG_WIKIDATA, FLAG_WIKIPEDIA_LEADS, FLAG_WORDNET,
     PropertyMetaRec,
 };
 
-use crate::conceptnet::ingest_conceptnet_stream;
-use crate::kaikki::ingest_kaikki_stream_with_telemetry;
-use crate::props::CURATED_PROPERTIES;
-use crate::wiki::ingest_wiki_stream_with_options;
+use crate::conceptnet::ingest_conceptnet_stream_lang;
+use crate::kaikki::ingest_kaikki_stream_with_telemetry_lang;
+use crate::props::{CURATED_PROPERTIES, prop_label_for_lang, prop_triggers_for_lang};
+use crate::wiki::ingest_wiki_stream_with_options_lang;
 use crate::wikidata::{
-    WikidataTelemetry, finalize_wikidata_tables, ingest_wikidata_stream_with_telemetry,
+    WikidataTelemetry, finalize_wikidata_tables, ingest_wikidata_stream_with_telemetry_lang,
 };
 use crate::wordnet::{WordNetBuild, ingest_wordnet_dir};
 use crate::writer::{PackWriteData, StringArenaBuilder, write_pack_atomic};
@@ -40,6 +40,7 @@ pub struct IngestConfig {
     pub max_entities: usize,
     pub max_wiki_bytes: usize,
     pub include_wiki_sections: bool,
+    pub lang: Lang,
 }
 
 impl Default for IngestConfig {
@@ -55,6 +56,7 @@ impl Default for IngestConfig {
             max_entities: 100_000,
             max_wiki_bytes: 1800,
             include_wiki_sections: false,
+            lang: Lang::En,
         }
     }
 }
@@ -100,7 +102,11 @@ impl IngestStats {
 }
 
 pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
-    let mut flags = 0u32;
+    let mut flags = if cfg.lang == Lang::Tr {
+        FLAG_LANG_TR
+    } else {
+        0u32
+    };
     let mut arena = StringArenaBuilder::new();
 
     let mut prop_meta = Vec::with_capacity(CURATED_PROPERTIES.len());
@@ -108,8 +114,8 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
         prop_meta.push(PropertyMetaRec {
             pid: p.pid,
             domain_mask: p.domain_mask,
-            label: arena.intern(p.label)?,
-            trigger_keywords: arena.intern(p.trigger_keywords)?,
+            label: arena.intern(prop_label_for_lang(p, cfg.lang))?,
+            trigger_keywords: arena.intern(prop_triggers_for_lang(p, cfg.lang))?,
             range_kind: p.range_kind,
             is_functional: p.is_functional,
             is_temporal: p.is_temporal,
@@ -119,7 +125,12 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
 
     let (staged_entities, wd_telem) = if let Some(ref wd_path) = cfg.wikidata_path {
         flags |= FLAG_WIKIDATA;
-        ingest_wikidata_stream_with_telemetry(wd_path, cfg.min_sitelinks, cfg.max_entities)?
+        ingest_wikidata_stream_with_telemetry_lang(
+            wd_path,
+            cfg.min_sitelinks,
+            cfg.max_entities,
+            cfg.lang,
+        )?
     } else {
         (Vec::new(), WikidataTelemetry::default())
     };
@@ -132,13 +143,14 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
 
     let (wiki_docs, wiki_sents) = if let Some(ref wl_path) = cfg.wiki_leads_path {
         flags |= FLAG_WIKIPEDIA_LEADS;
-        ingest_wiki_stream_with_options(
+        ingest_wiki_stream_with_options_lang(
             wl_path,
             &staged_entities,
             &qid_to_idx,
             &mut arena,
             cfg.max_wiki_bytes,
             cfg.include_wiki_sections,
+            cfg.lang,
         )?
     } else {
         (Vec::new(), Vec::new())
@@ -159,14 +171,25 @@ pub fn run_ingest(cfg: &IngestConfig) -> Result<IngestStats, PackError> {
     let (kaikki_entries, kaikki_senses, dropped_kaikki_form_of) =
         if let Some(ref kk_path) = cfg.kaikki_path {
             flags |= FLAG_KAIKKI;
-            ingest_kaikki_stream_with_telemetry(kk_path, &wn_build.lemma_lookup, &mut arena)?
+            ingest_kaikki_stream_with_telemetry_lang(
+                kk_path,
+                &wn_build.lemma_lookup,
+                &mut arena,
+                cfg.lang,
+            )?
         } else {
             (Vec::new(), Vec::new(), 0)
         };
 
     let cn_edges = if let Some(ref cn_path) = cfg.conceptnet_path {
         flags |= FLAG_CONCEPTNET;
-        ingest_conceptnet_stream(cn_path, &wn_build.synsets, &wn_build.lemma_lookup, &mut arena)?
+        ingest_conceptnet_stream_lang(
+            cn_path,
+            &wn_build.synsets,
+            &wn_build.lemma_lookup,
+            &mut arena,
+            cfg.lang,
+        )?
     } else {
         Vec::new()
     };

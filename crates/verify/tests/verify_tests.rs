@@ -1814,3 +1814,99 @@ fn test_phase1_adversarial_canary_suite() {
     assert_eq!(h_nli_pf.error_kind, LexqErrorKind::ParseFailure);
     assert!(h_nli_pf.coach_prompt.contains("Verdict:"));
 }
+
+#[test]
+fn test_multilingual_tr_verify_prm_and_coach() {
+    use lexq_core::Lang;
+    use lexq_verify::{
+        diagnose_and_coach_lang, extract_rlvr_answer_lang, score_lexq_steps_lang,
+        verify_response_lang, verify_with_steps_lang,
+    };
+
+    // 1. Turkish negation-safe extraction with 'İ' (2B) / 'I' (1B) safety
+    assert_eq!(
+        extract_rlvr_answer_lang("Ankara değil, İstanbul.", false, Lang::Tr).unwrap(),
+        "İstanbul"
+    );
+    assert_eq!(
+        extract_rlvr_answer_lang("Sadece İSTANBUL değil.", false, Lang::Tr),
+        Err(LexqErrorKind::ExactMismatch)
+    );
+    assert_eq!(
+        extract_rlvr_answer_lang("Dolayısıyla, Son cevap: İzmir", false, Lang::Tr).unwrap(),
+        "İzmir"
+    );
+
+    // 2. Proper-noun & year suffix tolerance in ExactEntityAlias / ExactIntOrYear
+    let ent_spec = VerifierSpec::ExactEntityAlias {
+        canonical: "Ankara".to_owned(),
+        aliases: vec![],
+        case_sensitive: false,
+    };
+    assert!(verify_response_lang("Son cevap: Ankara'da", &ent_spec, Lang::Tr).outcome_ok);
+    let yr_spec = VerifierSpec::ExactIntOrYear {
+        expected: 1923,
+        allow_year_suffix: false,
+        min_val: None,
+        max_val: None,
+    };
+    assert!(verify_response_lang("Son cevap: 1923'te", &yr_spec, Lang::Tr).outcome_ok);
+
+    // 3. Turkish NLI + Verbatim Span
+    let nli_spec = VerifierSpec::NliWithSpan {
+        label: NliLabel::Supported,
+        passage: "Türkiye Cumhuriyeti 1923 yılında Ankara merkezli olarak kuruldu.".to_owned(),
+        gold_spans: vec!["Türkiye Cumhuriyeti 1923 yılında".to_owned()],
+        max_span_chars: 180,
+        max_passage_ratio: 0.9,
+        forbidden_leak_terms: vec![],
+    };
+    let tr_steps = [
+        "Kanıt: \"Türkiye Cumhuriyeti 1923 yılında\"",
+        "Kontrol: metin iddiayı doğrudan destekliyor.",
+    ];
+    let mut scratch = VerifyScratch::new();
+    let vr = verify_with_steps_lang(
+        "Karar: Destekleniyor\nKanıt: \"Türkiye Cumhuriyeti 1923 yılında\"".as_bytes(),
+        Some(&tr_steps),
+        &nli_spec,
+        Lang::Tr,
+        &mut scratch,
+    );
+    assert!(vr.outcome_ok && vr.format_ok && vr.prm_score >= 0.99, "{vr:?}");
+
+    // 4. Default-deny PRM blocks off-pillar TR RAG spam on P1 OrderedList
+    let ord_spec = VerifierSpec::OrderedList {
+        expected: vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+        allow_alias_per_slot: vec![vec![], vec![], vec![]],
+        require_strict_order: true,
+    };
+    let spam_prm = score_lexq_steps_lang(
+        &[
+            "Kontrol: Kaynak A ve Kaynak B karşılaştırıldı.",
+            "Kontrol: Kaynak A 2006 diyor; Kaynak B 1984 diyor.",
+        ],
+        Some(&ord_spec),
+        Lang::Tr,
+    );
+    assert_eq!(spam_prm.overall_score, 0.0);
+
+    // 5. Turkish abstention
+    let abs_spec = VerifierSpec::AbstentionCheck {
+        should_abstain: true,
+        expected_answer: None,
+        aliases: vec![],
+        abstention_phrases: vec!["metinde belirtilmemiştir".to_owned()],
+        passage: "İzmir Ege bölgesindedir.".to_owned(),
+        forbidden_leak_terms: vec!["1923".to_owned()],
+    };
+    assert!(
+        verify_response_lang("Son cevap: Metinde belirtilmemiştir.", &abs_spec, Lang::Tr).outcome_ok
+    );
+
+    // 6. Turkish zero-leak coach
+    let hint = diagnose_and_coach_lang("Son cevap: Konya", None, &ent_spec, Lang::Tr);
+    assert!(hint.needs_coaching);
+    assert!(!hint.answer_leaked);
+    assert!(!hint.coach_prompt.contains("Ankara"));
+}
