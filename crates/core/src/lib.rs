@@ -1,6 +1,7 @@
 pub mod datetime;
 pub mod demonyms;
 pub mod episode;
+pub mod episode_bin;
 pub mod hash;
 pub mod json;
 pub mod pack;
@@ -21,6 +22,11 @@ pub use episode::{
     VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode, allows_episode_split,
     compute_eig_per_cost, entropy_bits_from_counts, entropy_bits_from_uniform_count,
     expected_info_gain_target, expected_info_gain_world, info_gain_bits_from_counts,
+};
+pub use episode_bin::{
+    LXEP_ENDIAN_BOM, LXEP_FORMAT_VERSION, LXEP_HEADER_LEN, LXEP_INDEX_ENTRY_LEN, LXEP_MAGIC,
+    LxepError, LxepHeader, LxepIndexEntry, LxepShard, LxepShardRef, decode_episode_bin,
+    encode_episode_bin, write_lxep_file, write_lxep_shard,
 };
 pub use hash::{IdentityHasher, norm_xxh3_64, prompt_fingerprint};
 pub use json::{JsonVal, parse_json_bytes, write_json_str, write_json_val};
