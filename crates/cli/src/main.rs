@@ -3296,7 +3296,7 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
 fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles s1,s2] [--lexical-verbs] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--seed N]",
+        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles canonical,passive,inverted,object_fronted,pronoun_coref,pro_drop] [--lexical-verbs] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--order-perm] [--equifinal] [--seed N]",
     ) {
         return rc;
     }
@@ -3431,6 +3431,14 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
             }
             "--paraphrase" => {
                 spec.variance.emit_paraphrase_sibling = true;
+                i += 1;
+            }
+            "--order-perm" => {
+                spec.variance.emit_order_permutation_sibling = true;
+                i += 1;
+            }
+            "--equifinal" => {
+                spec.variance.emit_equifinal_sibling = true;
                 i += 1;
             }
             "--out-dir" => {

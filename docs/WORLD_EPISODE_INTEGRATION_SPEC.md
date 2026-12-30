@@ -163,7 +163,7 @@ Syntactic/lexical surface variance, epistemic/visibility complexity, and counter
 ```json
 {
   "variance": {
-    "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref"],
+    "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
     "lexical_verb_diversity": true,
     "pronoun_coref_rate": 0.2,
     "emit_paraphrase_sibling": true,
@@ -173,13 +173,20 @@ Syntactic/lexical surface variance, epistemic/visibility complexity, and counter
     "allow_bitemporal_overlay": false,
     "allow_source_claim_overlay": false,
     "counterfactual_rate": 1.0,
-    "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"]
+    "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+    "emit_order_permutation_sibling": true,
+    "emit_equifinal_sibling": true
   }
 }
 ```
 
-- **Counterfactual surface guarantee:** Every non-meaning-preserving counterfactual sibling (`preserves_meaning == false`) is guaranteed to have strictly distinct EN **and** TR surface text from its root (explicit negation for `polarity_flip`, planned/hypothetical phrasing for `modality_flip`, mutated agent/partner for `role_swap`).
-- **Telemetry:** `CurriculumBatchReport` exposes `by_syntactic_style`, `counterfactual_siblings`, `paraphrase_siblings`, and `private_visibility_events`.
+- **Decoupled RNG streams:** Syntactic, epistemic, counterfactual, and minimal-pair axes draw from independent child RNGs, so changing one axis never perturbs the others for the same seed.
+- **Counterfactual semantic & surface guarantee:** Every non-meaning-preserving counterfactual sibling (`preserves_meaning == false`) is guaranteed to change the simulated primary outcome AND have strictly distinct EN **and** TR surface text from its root (explicit negation for `polarity_flip`, planned/hypothetical phrasing for `modality_flip`, outcome-changing endpoint mutation with synchronized `visibility.ids` / `nested_for` for `role_swap`, and in-range order-swap or threshold bump — never magic `99` — for `conditional_gate`).
+- **Minimal-pair siblings (`.lxep` v1 compatible via `ContrastKind::SpanMutation`):**
+  - `emit_order_permutation_sibling`: swaps two adjacent events with content-keyed verb lexemes so the EN and TR token multisets (BoW) are **100% identical** while the primary outcome strictly differs (`changed_axes: ["event_order", "bow_invariant"]`).
+  - `emit_equifinal_sibling`: generates an alternate causal trajectory ending at the **exact same `q_primary` answer** while differing at an intermediate step; attaches `q_mid_state` (`QueryKind::BitemporalAsOf`) to both root and sibling (`changed_axes: ["causal_trajectory", "equifinal_same_answer"]`).
+- **Natural Turkish & sentence-scoped spans:** All Turkish case suffixes use `lexq_core::tr_morph` (vowel harmony, consonant assimilation/softening, loanword exceptions), including authentic subject `pro_drop`. All pronoun/event/role spans are strictly sentence-scoped with Unicode alphabetic word boundaries.
+- **Telemetry:** `CurriculumBatchReport` exposes `by_syntactic_style`, `counterfactual_siblings`, `paraphrase_siblings`, `order_permutation_siblings`, `equifinal_siblings`, and `private_visibility_events`.
 
 ---
 

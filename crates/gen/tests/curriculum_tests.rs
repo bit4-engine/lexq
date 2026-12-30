@@ -552,7 +552,7 @@ fn orthogonal_stage2d_variance_axes_independent_control() {
     assert_eq!(syn_rep.counterfactual_siblings, 0);
     assert!(syn_rep.paraphrase_siblings > 0);
     assert_eq!(syn_rep.private_visibility_events, 0);
-    assert_eq!(syn_rep.by_syntactic_style.len(), 5);
+    assert_eq!(syn_rep.by_syntactic_style.len(), 6);
     // Verify paraphrase sibling preserves gold answer while changing EN/TR text
     let by_id: std::collections::BTreeMap<u64, &_> =
         syn_eps.iter().map(|e| (e.episode_id, e)).collect();
@@ -632,6 +632,341 @@ fn orthogonal_stage2d_variance_axes_independent_control() {
                 assert_ne!(a_en.text, b_en.text);
                 assert_ne!(a_tr.text, b_tr.text);
             }
+        }
+    }
+}
+
+#[test]
+fn role_swap_preserves_asymmetric_visibility_and_changes_outcome() {
+    use lexq_core::episode::{ContrastKind, SemanticValue, VisibilitySpec};
+    use lexq_gen::curriculum::{VarianceControls, build_dag_first_world_group_with_variance};
+
+    for &topo in &TopologyKind::ALL {
+        for trial in 0..8u64 {
+            let mut rng = SplitMix64::from_coords(1234, topo as u32, trial, 9);
+            let var = VarianceControls {
+                epistemic_rate: 1.0,
+                allow_asymmetric_visibility: true,
+                counterfactual_rate: 1.0,
+                counterfactual_kinds: vec![ContrastKind::RoleSwap],
+                ..VarianceControls::default()
+            };
+            let (grp, _) = build_dag_first_world_group_with_variance(
+                topo, 4, 1, &[], &var, 500 + trial, 900 + trial, &mut rng,
+            );
+            assert_eq!(grp.len(), 2, "topo={} trial={trial}", topo.as_str());
+            assert_ne!(
+                grp[0].queries[0].expected_answer,
+                grp[1].queries[0].expected_answer,
+                "RoleSwap must change primary outcome for topo={} trial={trial}",
+                topo.as_str()
+            );
+            for ev in &grp[1].events {
+                if ev.relation == "swap"
+                    && let VisibilitySpec::Agents(ids) = &ev.visibility
+                {
+                    let ua = ev
+                        .roles
+                        .iter()
+                        .find(|(k, _)| k == "agent_a")
+                        .and_then(|(_, v)| match v {
+                            SemanticValue::Entity(id) => Some(*id),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let ub = ev
+                        .roles
+                        .iter()
+                        .find(|(k, _)| k == "agent_b")
+                        .and_then(|(_, v)| match v {
+                            SemanticValue::Entity(id) => Some(*id),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(
+                        ids.len() == 2 && ids.contains(&ua) && ids.contains(&ub),
+                        "visibility.ids {ids:?} != swap participants ({ua}, {ub}) on {}",
+                        topo.as_str()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn variance_axes_decoupled_rng_and_exact_word_boundary_spans() {
+    use lexq_core::episode::{MentionKind, SpanTarget};
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{SyntacticStyle, VarianceControls};
+
+    // 1. Decoupled RNG: changing pronoun_coref_rate must NOT alter events/facts/queries for same seed.
+    let base = CurriculumSpec {
+        seed: 777,
+        count: 40,
+        topologies: vec![TopologyKind::LinearChain],
+        target_depth_min: 4,
+        target_depth_max: 4,
+        distractor_count: 1,
+        mix: CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            syntactic_styles: vec![SyntacticStyle::Canonical],
+            pronoun_coref_rate: 0.0,
+            epistemic_rate: 0.5,
+            counterfactual_rate: 0.5,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let mut changed = base.clone();
+    changed.variance.pronoun_coref_rate = 0.5;
+    let (eps_a, _) = generate_curriculum_episodes(&base);
+    let (eps_b, _) = generate_curriculum_episodes(&changed);
+    assert_eq!(eps_a.len(), eps_b.len());
+    for (a, b) in eps_a.iter().zip(eps_b.iter()) {
+        assert_eq!(a.events, b.events);
+        assert_eq!(a.facts, b.facts);
+        assert_eq!(a.queries, b.queries);
+    }
+
+    // 2. Exact word-boundary pronoun spans, no duplicate byte ranges, JoinTransfer "onu" != marker_obj.
+    let span_spec = CurriculumSpec {
+        seed: 888,
+        count: 120,
+        target_depth_min: 2,
+        target_depth_max: 5,
+        distractor_count: 1,
+        mix: CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            syntactic_styles: vec![SyntacticStyle::PronounCoref, SyntacticStyle::ProDrop],
+            lexical_verb_diversity: true,
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (s_eps, s_rep) = generate_curriculum_episodes(&span_spec);
+    assert_eq!(s_rep.audit_failed, 0);
+    let mut checked_join_onu = 0usize;
+    for ep in &s_eps {
+        let audit = audit_world_episode(ep);
+        assert!(audit.ok, "{:?}", audit.errors);
+        for surf in &ep.surfaces {
+            let mut seen_ranges = BTreeSet::new();
+            for sp in &surf.spans {
+                if sp.mention_kind == MentionKind::Pronoun {
+                    assert!(
+                        seen_ranges.insert((sp.byte_start, sp.byte_end)),
+                        "duplicate pronoun span range in {}: {:?}",
+                        surf.lang.as_str(),
+                        sp
+                    );
+                    let prev_a = surf.text[..sp.byte_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphabetic);
+                    let next_a = surf.text[sp.byte_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphabetic);
+                    assert!(
+                        !prev_a && !next_a,
+                        "mid-word pronoun span {:?} in {:?}",
+                        &surf.text[sp.byte_start..sp.byte_end],
+                        surf.text
+                    );
+                    if surf.lang == Lang::Tr
+                        && &surf.text[sp.byte_start..sp.byte_end] == "onu"
+                        && ep.compound_tags.iter().any(|t| t == "fork_join" || t == "branching_tree")
+                        && let SpanTarget::Entity(eid) = sp.target
+                    {
+                        let obj_base = ep.entities.iter().filter(|e| e.kind == "person").count() as u32;
+                        assert_ne!(
+                            eid,
+                            obj_base + 1,
+                            "JoinTransfer TR 'onu' must point to transferred item, not marker_obj"
+                        );
+                        checked_join_onu += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked_join_onu > 0, "expected JoinTransfer TR 'onu' spans checked");
+}
+
+#[test]
+fn order_permutation_bow_invariant_and_equifinal_same_answer_minimal_pairs() {
+    use std::collections::BTreeMap;
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{SyntacticStyle, VarianceControls};
+
+    let bow = |text: &str| -> BTreeMap<String, usize> {
+        let mut m = BTreeMap::new();
+        for tok in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()) {
+            *m.entry(tok.to_lowercase()).or_default() += 1;
+        }
+        m
+    };
+
+    let spec = CurriculumSpec {
+        seed: 2029,
+        count: 160,
+        target_depth_min: 3,
+        target_depth_max: 6,
+        distractor_count: 1,
+        mix: CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            syntactic_styles: SyntacticStyle::ALL.to_vec(),
+            lexical_verb_diversity: true,
+            counterfactual_rate: 0.0,
+            emit_order_permutation_sibling: true,
+            emit_equifinal_sibling: true,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (eps, rep) = generate_curriculum_episodes(&spec);
+    assert_eq!(rep.audit_failed, 0);
+    assert!(rep.order_permutation_siblings > 0);
+    assert!(rep.equifinal_siblings > 0);
+
+    let by_id: BTreeMap<u64, &_> = eps.iter().map(|e| (e.episode_id, e)).collect();
+    let mut ord_ok = 0usize;
+    let mut eq_ok = 0usize;
+    for ep in &eps {
+        for link in &ep.contrasts {
+            let Some(other) = by_id.get(&link.target_episode_id) else {
+                continue;
+            };
+            if link.changed_axes.iter().any(|a| a == "bow_invariant") {
+                assert_ne!(
+                    ep.queries[0].expected_answer, other.queries[0].expected_answer,
+                    "order-permutation pair must have different outcome"
+                );
+                for lang in [Lang::En, Lang::Tr] {
+                    let t1 = ep.surfaces.iter().find(|s| s.lang == lang).unwrap();
+                    let t2 = other.surfaces.iter().find(|s| s.lang == lang).unwrap();
+                    assert_ne!(t1.text, t2.text);
+                    assert_eq!(
+                        bow(&t1.text),
+                        bow(&t2.text),
+                        "order-permutation pair must have identical {lang:?} BoW!\nA: {}\nB: {}",
+                        t1.text,
+                        t2.text
+                    );
+                }
+                ord_ok += 1;
+            } else if link.changed_axes.iter().any(|a| a == "equifinal_same_answer") {
+                assert_eq!(
+                    ep.queries[0].expected_answer, other.queries[0].expected_answer,
+                    "equifinal pair must share identical q_primary answer"
+                );
+                let m1 = ep.queries.iter().find(|q| q.query_id == "q_mid_state").unwrap();
+                let m2 = other.queries.iter().find(|q| q.query_id == "q_mid_state").unwrap();
+                assert_ne!(
+                    m1.expected_answer, m2.expected_answer,
+                    "equifinal pair must differ on intermediate q_mid_state"
+                );
+                eq_ok += 1;
+            }
+        }
+    }
+    assert!(ord_ok > 0 && eq_ok > 0);
+}
+
+#[test]
+fn turkish_morphology_zero_hardcoded_errors_and_no_dangling_links_on_truncation() {
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{SyntacticStyle, VarianceControls};
+
+    // Truncation test: 4-5 episode groups packed into count=10 must leave 0 dangling links.
+    let trunc_spec = CurriculumSpec {
+        seed: 100,
+        count: 10,
+        target_depth_min: 3,
+        target_depth_max: 3,
+        distractor_count: 2,
+        variance: VarianceControls {
+            syntactic_styles: SyntacticStyle::ALL.to_vec(),
+            lexical_verb_diversity: true,
+            emit_paraphrase_sibling: true,
+            counterfactual_rate: 1.0,
+            emit_order_permutation_sibling: true,
+            emit_equifinal_sibling: true,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (t_eps, t_rep) = generate_curriculum_episodes(&trunc_spec);
+    assert_eq!(t_eps.len(), 10);
+    assert_eq!(t_rep.audit_failed, 0);
+    let ids: BTreeSet<u64> = t_eps.iter().map(|e| e.episode_id).collect();
+    for ep in &t_eps {
+        for c in &ep.contrasts {
+            assert!(
+                ids.contains(&c.target_episode_id),
+                "dangling ContrastLink {} -> {}",
+                ep.episode_id,
+                c.target_episode_id
+            );
+        }
+        let tr = &ep.surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap().text;
+        assert!(
+            !tr.contains("'ı ")
+                && !tr.contains("'ı.")
+                && !tr.contains("Ahmet'nin")
+                && !tr.contains("Can'e")
+                && !tr.contains("Kaan'e"),
+            "broken Turkish suffix found: {tr}"
+        );
+    }
+}
+
+#[test]
+fn conditional_gate_no_magic_99_and_balanced_realistic_levels() {
+    use lexq_gen::curriculum::VarianceControls;
+
+    let spec = CurriculumSpec {
+        seed: 3141,
+        count: 100,
+        topologies: vec![TopologyKind::ConditionalGate],
+        target_depth_min: 2,
+        target_depth_max: 8,
+        distractor_count: 2,
+        mix: CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            lexical_verb_diversity: true,
+            counterfactual_rate: 1.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (eps, rep) = generate_curriculum_episodes(&spec);
+    assert_eq!(rep.audit_failed, 0);
+    for ep in &eps {
+        for s in &ep.surfaces {
+            assert!(
+                !s.text.contains("level 99") && !s.text.contains("seviye 99"),
+                "magic 99 sentinel leaked into ConditionalGate: {}",
+                s.text
+            );
         }
     }
 }

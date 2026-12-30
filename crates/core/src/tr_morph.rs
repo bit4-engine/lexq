@@ -80,12 +80,23 @@ pub fn classify_final_phonology(word: &str) -> (TrVowelClass, bool, bool) {
     }
 
     let lower = tr_to_lowercase(trimmed);
-    let last_alpha = lower.chars().rev().find(|c| c.is_alphabetic());
-    let last_vowel = lower.chars().rev().find_map(vowel_class_of);
-
-    let vc = last_vowel.unwrap_or(TrVowelClass::FrontUnrounded);
+    let last_word = lower.split_whitespace().last().unwrap_or(lower.as_str());
+    let last_alpha = last_word.chars().rev().find(|c| c.is_alphabetic());
     let ends_vowel = last_alpha.is_some_and(|c| vowel_class_of(c).is_some());
     let ends_voiceless = last_alpha.is_some_and(is_voiceless_consonant);
+
+    // Palatalized Turkish loanword harmony exceptions whose final syllable triggers front harmony.
+    let vc = match last_word {
+        "saat" | "hayal" | "kalp" | "harf" | "dikkat" | "hakikat" | "sadakat" | "seyahat" => {
+            TrVowelClass::FrontUnrounded
+        }
+        "rol" | "alkol" | "sembol" | "gol" | "petrol" | "kontrol" => TrVowelClass::FrontRounded,
+        _ => lower
+            .chars()
+            .rev()
+            .find_map(vowel_class_of)
+            .unwrap_or(TrVowelClass::FrontUnrounded),
+    };
     (vc, ends_vowel, ends_voiceless)
 }
 
@@ -149,7 +160,18 @@ fn soften_final_consonant(word: &str, proper: bool) -> String {
         return word.to_owned();
     }
     let lower = tr_to_lowercase(word);
-    if count_vowels(&lower) < 2 {
+    let last_word = lower.split_whitespace().last().unwrap_or(lower.as_str());
+    if count_vowels(last_word) < 2 {
+        return word.to_owned();
+    }
+    // Common non-softening loanwords and `-t`/`-k` nouns in Turkish.
+    const NO_SOFTEN: &[&str] = &[
+        "saat", "hayat", "sanat", "devlet", "millet", "hukuk", "ahlak", "evrak", "merak",
+        "emlak", "ittifak", "blok", "sepet", "bilet", "paket", "ceket", "tablet", "roket",
+        "şerit", "anket", "etiket", "dikkat", "hakikat", "sadakat", "seyahat", "rozet",
+        "kaset", "palet",
+    ];
+    if NO_SOFTEN.contains(&last_word) {
         return word.to_owned();
     }
     let mut chars: Vec<char> = word.chars().collect();
@@ -261,6 +283,24 @@ pub fn tr_accusative(word: &str, proper: bool) -> String {
         out.push('y');
     }
     out.push(vc.high_vowel());
+    out
+}
+
+/// Comitative/instrumental (`-la/-le` or `-yla/-yle`).
+/// Examples: `Ahmet -> Ahmet'le`, `Ayşe -> Ayşe'yle`, `Can -> Can'la`, `kitap -> kitapla`, `şişe -> şişeyle`.
+pub fn tr_comitative(word: &str, proper: bool) -> String {
+    let base = word.trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    let (vc, ends_vowel, _) = classify_final_phonology(base);
+    let mut out = base.to_owned();
+    append_sep(&mut out, proper);
+    if ends_vowel {
+        out.push('y');
+    }
+    out.push('l');
+    out.push(vc.low_vowel());
     out
 }
 

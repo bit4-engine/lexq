@@ -60,7 +60,7 @@ eps, report = lexq.generate_curriculum_episodes({
     "mix": {"targeted_ratio": 0.60, "exploration_ratio": 0.20, "replay_ratio": 0.20},
     "view_mask": "full",  # or surfaces_only | surfaces_and_spans | surfaces_and_outcomes | hide_events
     "variance": {
-        "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref"],
+        "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
         "lexical_verb_diversity": True,
         "emit_paraphrase_sibling": True,
         "epistemic_rate": 0.5,
@@ -68,6 +68,8 @@ eps, report = lexq.generate_curriculum_episodes({
         "allow_reported_evidentiality": False,
         "counterfactual_rate": 1.0,
         "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+        "emit_order_permutation_sibling": True,
+        "emit_equifinal_sibling": True,
     },
     "failure_buckets": [
         {

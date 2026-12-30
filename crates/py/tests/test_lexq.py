@@ -503,6 +503,7 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
                     "inverted",
                     "object_fronted",
                     "pronoun_coref",
+                    "pro_drop",
                 ],
                 "lexical_verb_diversity": True,
                 "epistemic_rate": 0.6,
@@ -510,11 +511,14 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
                 "counterfactual_rate": 1.0,
                 "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
                 "emit_paraphrase_sibling": True,
+                "emit_order_permutation_sibling": True,
+                "emit_equifinal_sibling": True,
             },
         }
     )
     assert v_rep["audit_failed"] == 0
     assert v_rep["counterfactual_siblings"] > 0
+    assert v_rep["order_permutation_siblings"] > 0
     assert v_rep["private_visibility_events"] > 0
     assert len(v_rep["by_syntactic_style"]) >= 4
     by_id = {ep["episode_id"]: ep for ep in v_eps}
@@ -526,13 +530,47 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
                 saw_private = True
                 assert isinstance(vis.get("ids"), list) and len(vis["ids"]) > 0
         for link in ep["contrasts"]:
-            if not link["preserves_meaning"] and link["target_episode_id"] in by_id:
+            assert link["target_episode_id"] in by_id, "dangling ContrastLink in Stage 2D!"
+            if not link["preserves_meaning"]:
                 other = by_id[link["target_episode_id"]]
                 for lang in ("en", "tr"):
                     t1 = next(s["text"] for s in ep["surfaces"] if s["lang"] == lang)
                     t2 = next(s["text"] for s in other["surfaces"] if s["lang"] == lang)
                     assert t1 != t2, f"identical {lang} counterfactual surface in Stage 2D!"
+                if "bow_invariant" in link.get("changed_axes", []):
+                    import collections, re
+                    assert ep["queries"][0]["expected_answer"] != other["queries"][0]["expected_answer"]
+                    for lang in ("en", "tr"):
+                        t1 = next(s["text"] for s in ep["surfaces"] if s["lang"] == lang)
+                        t2 = next(s["text"] for s in other["surfaces"] if s["lang"] == lang)
+                        b1 = collections.Counter(re.findall(r"\w+", t1.lower()))
+                        b2 = collections.Counter(re.findall(r"\w+", t2.lower()))
+                        assert b1 == b2, f"order-perm {lang} BoW mismatch!"
+                elif "equifinal_same_answer" in link.get("changed_axes", []):
+                    assert ep["queries"][0]["expected_answer"] == other["queries"][0]["expected_answer"]
+                    m1 = next(q for q in ep["queries"] if q["query_id"] == "q_mid_state")
+                    m2 = next(q for q in other["queries"] if q["query_id"] == "q_mid_state")
+                    assert m1["expected_answer"] != m2["expected_answer"]
     assert saw_private, "expected private visibility.agents events"
+
+    # Truncation safety check (count=10 with multi-sibling groups)
+    t_eps, t_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 100,
+            "count": 10,
+            "target_depth_min": 3,
+            "target_depth_max": 3,
+            "variance": {
+                "counterfactual_rate": 1.0,
+                "emit_paraphrase_sibling": True,
+                "emit_order_permutation_sibling": True,
+                "emit_equifinal_sibling": True,
+            },
+        }
+    )
+    assert len(t_eps) == 10 and t_rep["audit_failed"] == 0
+    t_ids = {ep["episode_id"] for ep in t_eps}
+    assert all(c["target_episode_id"] in t_ids for ep in t_eps for c in ep["contrasts"])
 
 
 if __name__ == "__main__":

@@ -283,3 +283,61 @@ fn test_lang_tr_text_and_morphology() {
     assert_eq!(tr_strip_proper_suffix("İstanbul'un"), "İstanbul");
     assert_eq!(tr_strip_proper_suffix("O'Connor"), "O'Connor");
 }
+
+#[test]
+fn test_tr_morph_multiword_loanwords_and_actors() {
+    use lexq_core::tr_morph::{
+        tr_ablative, tr_accusative, tr_comitative, tr_dative, tr_genitive, tr_locative,
+    };
+
+    let obj_cases = [
+        ("kırmızı kitap", "kırmızı kitabı"),
+        ("pirinç anahtar", "pirinç anahtarı"),
+        ("cam şişe", "cam şişeyi"),
+        ("gümüş sikke", "gümüş sikkeyi"),
+        ("mühürlü mektup", "mühürlü mektubu"),
+        ("ahşap pusula", "ahşap pusulayı"),
+        ("bakır yüzük", "bakır yüzüğü"),
+        ("katlanmış harita", "katlanmış haritayı"),
+        ("mavi defter", "mavi defteri"),
+        ("çelik saat", "çelik saati"),
+        ("kehribar mercek", "kehribar merceği"),
+        ("toprak lamba", "toprak lambayı"),
+        ("yeşim jeton", "yeşim jetonu"),
+        ("demir fener", "demir feneri"),
+        ("ipek kese", "ipek keseyi"),
+        ("meşe flüt", "meşe flütü"),
+    ];
+    for (stem, expected) in obj_cases {
+        let got = tr_accusative(stem, false);
+        assert_eq!(got, expected, "tr_accusative({stem})");
+        assert!(!got.contains('\''), "common noun must not have apostrophe: {got}");
+    }
+    assert_eq!(tr_genitive("çelik saat", false), "çelik saatin");
+    assert_eq!(tr_dative("çelik saat", false), "çelik saate");
+    assert_eq!(tr_locative("çelik saat", false), "çelik saatte");
+
+    let actor_cases = [
+        ("Ahmet", "Ahmet'in", "Ahmet'e", "Ahmet'ten", "Ahmet'te", "Ahmet'le"),
+        ("Ayşe", "Ayşe'nin", "Ayşe'ye", "Ayşe'den", "Ayşe'de", "Ayşe'yle"),
+        ("Can", "Can'ın", "Can'a", "Can'dan", "Can'da", "Can'la"),
+        ("Yusuf", "Yusuf'un", "Yusuf'a", "Yusuf'tan", "Yusuf'ta", "Yusuf'la"),
+        ("Ömer", "Ömer'in", "Ömer'e", "Ömer'den", "Ömer'de", "Ömer'le"),
+        ("Tarık", "Tarık'ın", "Tarık'a", "Tarık'tan", "Tarık'ta", "Tarık'la"),
+        ("İrem", "İrem'in", "İrem'e", "İrem'den", "İrem'de", "İrem'le"),
+        ("Bruno", "Bruno'nun", "Bruno'ya", "Bruno'dan", "Bruno'da", "Bruno'yla"),
+        ("Ece", "Ece'nin", "Ece'ye", "Ece'den", "Ece'de", "Ece'yle"),
+        ("Arda", "Arda'nın", "Arda'ya", "Arda'dan", "Arda'da", "Arda'yla"),
+        ("Burak", "Burak'ın", "Burak'a", "Burak'tan", "Burak'ta", "Burak'la"),
+        ("Defne", "Defne'nin", "Defne'ye", "Defne'den", "Defne'de", "Defne'yle"),
+        ("Kaan", "Kaan'ın", "Kaan'a", "Kaan'dan", "Kaan'da", "Kaan'la"),
+        ("Sena", "Sena'nın", "Sena'ya", "Sena'dan", "Sena'da", "Sena'yla"),
+    ];
+    for (name, gen_exp, dat, abl, loc, com) in actor_cases {
+        assert_eq!(tr_genitive(name, true), gen_exp, "gen({name})");
+        assert_eq!(tr_dative(name, true), dat, "dat({name})");
+        assert_eq!(tr_ablative(name, true), abl, "abl({name})");
+        assert_eq!(tr_locative(name, true), loc, "loc({name})");
+        assert_eq!(tr_comitative(name, true), com, "com({name})");
+    }
+}

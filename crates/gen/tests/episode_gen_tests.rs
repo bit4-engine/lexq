@@ -386,6 +386,48 @@ fn compositional_world_multi_phenomenon_and_large_compound_ood() {
         "expected >= 70 distinct compound signatures, got {}",
         rep.train_compound_sigs + rep.eval_compound_sigs
     );
+    // Strict ALL-episode (root + sibling) compound_signature disjointness!
+    let tr_all_sigs: BTreeSet<u64> = train.iter().map(|e| e.compound_signature()).collect();
+    let ev_all_sigs: BTreeSet<u64> = eval.iter().map(|e| e.compound_signature()).collect();
+    assert!(
+        tr_all_sigs.is_disjoint(&ev_all_sigs),
+        "sibling compound_signature leaked across CompoundOod train/eval!"
+    );
+
+    // Check odd-count truncation has zero dangling ContrastLinks and valid word-boundary pronoun spans
+    let odd_eps = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 42,
+            count: 7,
+            families: vec![EpisodeFamily::CompositionalWorld],
+            include_contrasts: true,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(odd_eps.len(), 7);
+    let odd_ids: BTreeSet<u64> = odd_eps.iter().map(|e| e.episode_id).collect();
+    for ep in &odd_eps {
+        for c in &ep.contrasts {
+            assert!(odd_ids.contains(&c.target_episode_id), "dangling ContrastLink in odd batch");
+        }
+        for s in &ep.surfaces {
+            for sp in &s.spans {
+                if sp.mention_kind == MentionKind::Pronoun {
+                    let prev_a = s.text[..sp.byte_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphabetic);
+                    let next_a = s.text[sp.byte_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphabetic);
+                    assert!(!prev_a && !next_a, "mid-word pronoun span in CompositionalWorld");
+                }
+            }
+        }
+    }
 }
 
 #[test]

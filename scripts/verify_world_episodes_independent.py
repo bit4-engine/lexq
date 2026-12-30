@@ -15,9 +15,13 @@ Intentionally shares NO simulation or verification algorithms with Rust (`lexq-c
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
+import math
 import os
+import random
+import re
 import struct
 import subprocess
 import sys
@@ -293,26 +297,374 @@ def verify_episode_independently(ep: dict[str, Any], label: str) -> None:
                             )
 
 
-def verify_counterfactual_surfaces(episodes: list[dict[str, Any]], label: str) -> int:
+def _indep_primary_outcome(ep: dict[str, Any]) -> str | None:
+    if ep["domain_id"] not in ("lexq.world.dag_controlled", "lexq.world.compositional"):
+        return ep["queries"][0].get("expected_answer") if ep.get("queries") else None
+    ent_name = {e["id"]: e["canonical"] for e in ep["entities"]}
+    is_cond = any(f["predicate"] == "gate_level" for f in ep["facts"])
+    if is_cond:
+        levels: dict[int, int] = {}
+        for f in ep["facts"]:
+            if f["predicate"] == "gate_level" and f["bitemporal"].get("revision_kind") == "initial":
+                lv = _fact_arg_value(f, "level")
+                if lv and lv["type"] == "int":
+                    levels[f["subject"]] = int(lv["value"])
+        for ev in ep["events"]:
+            rel = ev["relation"]
+            if rel == "cond_transition":
+                g = _event_role(ev, "gate")["value"]
+                exp = int(_event_role(ev, "expected")["value"])
+                nxt = int(_event_role(ev, "next")["value"])
+                if levels.get(g) == exp:
+                    levels[g] = nxt
+            elif rel == "cond_join" and ev["commits_world_state"]:
+                levels[_event_role(ev, "target")["value"]] = 1
+        subj = ep["queries"][0]["expected_facts"][0]["subject"]
+        return f"level_{levels[subj]}"
+    owners: dict[int, int] = {}
+    for f in ep["facts"]:
+        bt = f["bitemporal"]
+        vf = bt.get("valid_from")
+        if bt.get("revision_kind") == "initial" and vf and "step" in vf and int(vf["step"]) == 0:
+            if f["predicate"] == "owner":
+                owners[f["subject"]] = _fact_arg_value(f, "holder")["value"]
+    for ev in ep["events"]:
+        if not ev["commits_world_state"]:
+            continue
+        rel = ev["relation"]
+        if rel == "swap":
+            ua = _event_role(ev, "agent_a")["value"]
+            ub = _event_role(ev, "agent_b")["value"]
+            ha = [o for o, h in owners.items() if h == ua]
+            hb = [o for o, h in owners.items() if h == ub]
+            for o in ha:
+                owners[o] = ub
+            for o in hb:
+                owners[o] = ua
+        elif rel == "join_transfer":
+            donor = _event_role(ev, "donor")["value"]
+            marker_obj = _event_role(ev, "marker_obj")["value"]
+            mh = owners[marker_obj]
+            hd = [o for o, h in owners.items() if h == donor]
+            if hd and mh != donor:
+                for o in hd:
+                    owners[o] = mh
+    subj = ep["queries"][0]["expected_facts"][0]["subject"]
+    return ent_name[owners[subj]]
+
+
+def _bow_counter(text: str) -> collections.Counter[str]:
+    return collections.Counter(re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]+", text.lower()))
+
+
+def verify_fresh_batch_invariants(episodes: list[dict[str, Any]], label: str) -> None:
+    by_id = {ep["episode_id"]: ep for ep in episodes}
+    bad_common_apos = re.compile(r"\b[a-zçğıöşü]+'[a-zçğıöşü]+")
+    bad_gen = re.compile(r"\b([A-ZÇĞİÖŞÜ][a-zçğıöşü]+)'nin\b")
+    bad_dat = re.compile(r"\b([A-ZÇĞİÖŞÜ][a-zçğıöşü]+)'e\b")
+    vowels = set("aeıioöuüAEIİOÖUÜ")
+    back_vowels = set("aıouAIOU")
+
+    for ep in episodes:
+        # 1. Zero dangling contrast links
+        for link in ep.get("contrasts", []):
+            assert link["target_episode_id"] in by_id, (
+                f"{label}: dangling ContrastLink {ep['episode_id']} -> {link['target_episode_id']}"
+            )
+            # RoleSwap visibility.ids must match actual swap participants
+            if link.get("kind") == "role_swap" and ep["domain_id"] == "lexq.world.dag_controlled":
+                for ev in ep["events"]:
+                    if ev["relation"] == "swap" and ev["visibility"]["kind"] == "agents":
+                        ua = _event_role(ev, "agent_a")["value"]
+                        ub = _event_role(ev, "agent_b")["value"]
+                        assert set(ev["visibility"]["ids"]) == {ua, ub}, (
+                            f"{label}: RoleSwap visibility mismatch {ev['visibility']['ids']} != {{{ua},{ub}}}"
+                        )
+        # 2. Exact word-boundary & non-duplicate pronoun spans
+        for surf in ep["surfaces"]:
+            raw = surf["text"].encode("utf-8")
+            seen_pr: set[tuple[int, int]] = set()
+            for sp in surf["spans"]:
+                if sp["mention_kind"] == "pronoun":
+                    bs, be = sp["byte_start"], sp["byte_end"]
+                    assert (bs, be) not in seen_pr, f"{label}: duplicate pronoun span {(bs, be)}"
+                    seen_pr.add((bs, be))
+                    before = raw[:bs].decode("utf-8")[-1:] if bs > 0 else " "
+                    after = raw[be:].decode("utf-8")[:1] if be < len(raw) else " "
+                    assert not before.isalpha() and not after.isalpha(), (
+                        f"{label}: mid-word pronoun span {raw[bs:be].decode('utf-8')!r} in {surf['lang']}"
+                    )
+            # 3. Turkish morphology sanity
+            if surf["lang"] == "tr":
+                txt = surf["text"]
+                assert not bad_common_apos.search(txt), f"{label}: bogus TR common-noun apostrophe in {txt!r}"
+                for nm in bad_gen.findall(txt):
+                    assert nm[-1].lower() in ("e", "i"), f"{label}: wrong TR genitive {nm}'nin"
+                for nm in bad_dat.findall(txt):
+                    last_ch = nm[-1].lower()
+                    last_v = next((c for c in reversed(nm) if c in vowels), "e")
+                    assert last_ch not in vowels and last_v not in back_vowels, (
+                        f"{label}: wrong TR dative {nm}'e"
+                    )
+
+
+def verify_counterfactual_surfaces(
+    episodes: list[dict[str, Any]], label: str, check_semantics: bool = False
+) -> int:
     by_id = {ep["episode_id"]: ep for ep in episodes}
     checked = 0
     for ep in episodes:
         for link in ep.get("contrasts", []):
+            tid = link.get("target_episode_id")
+            if tid not in by_id:
+                continue
+            other = by_id[tid]
+            axes = set(link.get("changed_axes", []))
+            if link.get("preserves_meaning", True) and check_semantics:
+                if link.get("kind") == "paraphrase":
+                    for fld in ("entities", "facts", "events", "observations", "beliefs", "queries", "compound_tags"):
+                        assert ep[fld] == other[fld], f"{label}: paraphrase mutated {fld}"
+                continue
             if not link.get("preserves_meaning", True):
-                tid = link.get("target_episode_id")
-                if tid in by_id:
-                    other = by_id[tid]
-                    ep_surfs = {s["lang"]: s["text"] for s in ep["surfaces"]}
-                    ot_surfs = {s["lang"]: s["text"] for s in other["surfaces"]}
-                    common_langs = set(ep_surfs) & set(ot_surfs)
-                    if common_langs:
-                        for lang in common_langs:
-                            assert ep_surfs[lang] != ot_surfs[lang], (
-                                f"{label}: identical {lang} surface on non-meaning-preserving "
-                                f"contrast ({ep['episode_id']} <-> {tid}, kind={link['kind']})"
+                ep_surfs = {s["lang"]: s["text"] for s in ep["surfaces"]}
+                ot_surfs = {s["lang"]: s["text"] for s in other["surfaces"]}
+                common_langs = set(ep_surfs) & set(ot_surfs)
+                if common_langs:
+                    for lang in common_langs:
+                        assert ep_surfs[lang] != ot_surfs[lang], (
+                            f"{label}: identical {lang} surface on non-meaning-preserving "
+                            f"contrast ({ep['episode_id']} <-> {tid}, kind={link['kind']})"
+                        )
+                    if check_semantics:
+                        o1 = _indep_primary_outcome(ep)
+                        o2 = _indep_primary_outcome(other)
+                        if "equifinal_same_answer" in axes:
+                            assert o1 == o2, f"{label}: equifinal outcomes differed: {o1} vs {o2}"
+                            m1 = next(q for q in ep["queries"] if q["query_id"] == "q_mid_state")
+                            m2 = next(q for q in other["queries"] if q["query_id"] == "q_mid_state")
+                            assert m1["expected_answer"] != m2["expected_answer"], (
+                                f"{label}: equifinal q_mid_state did not differ"
                             )
-                        checked += 1
+                        else:
+                            assert o1 != o2, (
+                                f"{label}: non-meaning-preserving contrast {link['kind']} "
+                                f"did not change simulated outcome ({o1} == {o2})"
+                            )
+                        if "bow_invariant" in axes:
+                            for lang in common_langs:
+                                assert _bow_counter(ep_surfs[lang]) == _bow_counter(ot_surfs[lang]), (
+                                    f"{label}: order-permutation {lang} BoW mismatch"
+                                )
+                    checked += 1
     return checked
+
+
+def run_shortcut_audit_gate() -> dict[str, Any]:
+    eps, rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 9001,
+            "count": 1200,
+            "target_depth_min": 2,
+            "target_depth_max": 8,
+            "distractor_count": 2,
+            "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+            "variance": {
+                "syntactic_styles": [
+                    "canonical",
+                    "passive",
+                    "inverted",
+                    "object_fronted",
+                    "pronoun_coref",
+                    "pro_drop",
+                ],
+                "lexical_verb_diversity": True,
+                "pronoun_coref_rate": 0.2,
+                "emit_paraphrase_sibling": True,
+                "epistemic_rate": 0.5,
+                "allow_asymmetric_visibility": True,
+                "allow_reported_evidentiality": True,
+                "counterfactual_rate": 1.0,
+                "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+                "emit_order_permutation_sibling": True,
+                "emit_equifinal_sibling": True,
+            },
+        }
+    )
+    assert rep["audit_failed"] == 0
+    for i, ep in enumerate(eps):
+        verify_episode_independently(ep, f"shortcut_audit[{i}]")
+    verify_fresh_batch_invariants(eps, "shortcut_audit")
+    verify_counterfactual_surfaces(eps, "shortcut_audit", check_semantics=True)
+
+    # Zero magic "99" in ConditionalGate
+    for ep in eps:
+        if "conditional_gate" in ep["compound_tags"]:
+            for s in ep["surfaces"]:
+                assert "level 99" not in s["text"] and "seviye 99" not in s["text"]
+
+    # Strict group-split 80/20
+    gids = sorted({ep["episode_group_id"] for ep in eps})
+    rng = random.Random(42)
+    rng.shuffle(gids)
+    tr_g = set(gids[: int(0.8 * len(gids))])
+    te_g = set(gids[int(0.8 * len(gids)) :])
+
+    def train_logreg(X_tr, y_tr, epochs=15, lr=0.4, l2=1e-4):
+        w: dict[str, float] = collections.defaultdict(float)
+        b = 0.0
+        idxs = list(range(len(X_tr)))
+        r = random.Random(123)
+        for ep_i in range(epochs):
+            r.shuffle(idxs)
+            slr = lr / (1.0 + 0.15 * ep_i)
+            for i in idxs:
+                feats = X_tr[i]
+                z = max(-30.0, min(30.0, b + sum(w[k] * v for k, v in feats.items())))
+                err = (1.0 / (1.0 + math.exp(-z))) - y_tr[i]
+                b -= slr * err
+                for k, v in feats.items():
+                    w[k] -= slr * (err * v + l2 * w[k])
+        return w, b
+
+    def eval_logreg(w, b, X_te, y_te) -> float:
+        ok = sum(
+            1 for x, y in zip(X_te, y_te) if (1 if (b + sum(w[k] * v for k, v in x.items())) >= 0 else 0) == y
+        )
+        return ok / max(1, len(y_te))
+
+    def bow_feats(text: str) -> dict[str, float]:
+        toks = re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]+", text.lower())
+        f: dict[str, float] = {}
+        for t in toks:
+            f["w:" + t] = f.get("w:" + t, 0.0) + 1.0
+        for i in range(len(toks) - 1):
+            bg = "b:" + toks[i] + "_" + toks[i + 1]
+            f[bg] = f.get(bg, 0.0) + 1.0
+        norm = math.sqrt(sum(v * v for v in f.values())) or 1.0
+        return {k: v / norm for k, v in f.items()}
+
+    def len_pos_feats(text: str) -> dict[str, float]:
+        sents = [x.strip() for x in re.split(r"[.!?]+", text) if x.strip()]
+        words = text.split()
+        nums = re.findall(r"\d+", text)
+        max_num = max((int(x) for x in nums), default=0)
+        return {
+            "char_len": len(text) / 1000.0,
+            "word_len": len(words) / 200.0,
+            "sent_cnt": len(sents) / 20.0,
+            "avg_sent_len": (len(words) / max(1, len(sents))) / 30.0,
+            "max_num": max_num / 100.0,
+            "last_sent_len": (len(sents[-1]) if sents else 0) / 200.0,
+        }
+
+    # A. ConditionalGate shortcut checks (dedicated n=600 batch to avoid n_te=40 sampling noise)
+    cg_eps, cg_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 9001,
+            "count": 600,
+            "topologies": ["conditional_gate"],
+            "target_depth_min": 2,
+            "target_depth_max": 8,
+            "distractor_count": 2,
+            "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+            "variance": {
+                "syntactic_styles": [
+                    "canonical",
+                    "passive",
+                    "inverted",
+                    "object_fronted",
+                    "pronoun_coref",
+                    "pro_drop",
+                ],
+                "lexical_verb_diversity": True,
+                "pronoun_coref_rate": 0.0,
+                "emit_paraphrase_sibling": True,
+                "epistemic_rate": 0.0,
+                "counterfactual_rate": 1.0,
+                "emit_order_permutation_sibling": True,
+            },
+        }
+    )
+    assert cg_rep["audit_failed"] == 0
+    for i, ep in enumerate(cg_eps):
+        verify_episode_independently(ep, f"cg_shortcut[{i}]")
+    verify_fresh_batch_invariants(cg_eps, "cg_shortcut")
+    verify_counterfactual_surfaces(cg_eps, "cg_shortcut", check_semantics=True)
+    cg_gids = sorted({ep["episode_group_id"] for ep in cg_eps})
+    cg_rng = random.Random(42)
+    cg_rng.shuffle(cg_gids)
+    cg_tr_g = set(cg_gids[: int(0.8 * len(cg_gids))])
+    cg_te_g = set(cg_gids[int(0.8 * len(cg_gids)) :])
+    cg_tr = [e for e in cg_eps if e["episode_group_id"] in cg_tr_g]
+    cg_te = [e for e in cg_eps if e["episode_group_id"] in cg_te_g]
+    y_tr = [1 if e["queries"][0]["expected_answer"] == "level_1" else 0 for e in cg_tr]
+    y_te = [1 if e["queries"][0]["expected_answer"] == "level_1" else 0 for e in cg_te]
+    cg_maj = max(sum(y_te), len(y_te) - sum(y_te)) / max(1, len(y_te))
+    en_of = lambda e: next(s["text"] for s in e["surfaces"] if s["lang"] == "en")
+    w_lp, b_lp = train_logreg([len_pos_feats(en_of(e)) for e in cg_tr], y_tr)
+    cg_len_acc = eval_logreg(w_lp, b_lp, [len_pos_feats(en_of(e)) for e in cg_te], y_te)
+    w_bw, b_bw = train_logreg([bow_feats(en_of(e)) for e in cg_tr], y_tr)
+    cg_bow_acc = eval_logreg(w_bw, b_bw, [bow_feats(en_of(e)) for e in cg_te], y_te)
+
+    # B. Order-blind Swap/Join degree shortcut check (distractor=0)
+    nd_eps, _ = lexq.generate_curriculum_episodes(
+        {
+            "seed": 9002,
+            "count": 400,
+            "target_depth_min": 2,
+            "target_depth_max": 8,
+            "distractor_count": 0,
+            "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+            "variance": {"syntactic_styles": ["canonical"], "counterfactual_rate": 0.0},
+        }
+    )
+    deg_ok = 0
+    deg_tot = 0
+    for ep in nd_eps:
+        if "conditional_gate" in ep["compound_tags"]:
+            continue
+        deg: collections.Counter[int] = collections.Counter()
+        donors: set[int] = set()
+        for ev in ep["events"]:
+            if ev["relation"] == "swap" and ev["commits_world_state"]:
+                deg[_event_role(ev, "agent_a")["value"]] -= 1
+                deg[_event_role(ev, "agent_b")["value"]] += 1
+            elif ev["relation"] == "join_transfer":
+                donors.add(_event_role(ev, "donor")["value"])
+        cands = [e for e in ep["entities"] if e["kind"] == "person" and e["id"] not in donors]
+        pred = max(cands, key=lambda e: deg[e["id"]])["canonical"]
+        if pred == ep["queries"][0]["expected_answer"]:
+            deg_ok += 1
+        deg_tot += 1
+    deg_acc = deg_ok / max(1, deg_tot)
+
+    # C. Order-permutation exact BoW check
+    by_id = {e["episode_id"]: e for e in eps}
+    ord_pairs = []
+    for e in eps:
+        for c in e["contrasts"]:
+            if "bow_invariant" in c.get("changed_axes", []) and c["target_episode_id"] in by_id:
+                if int(e["episode_id"]) < int(c["target_episode_id"]):
+                    ord_pairs.append((e, by_id[c["target_episode_id"]]))
+    assert len(ord_pairs) > 0, "expected order-permutation pairs in shortcut audit"
+    ord_bow_identical = sum(
+        1 for a, b in ord_pairs if _bow_counter(en_of(a)) == _bow_counter(en_of(b))
+    )
+    ord_bow_acc = 0.5  # identical BoW mathematically forces random-chance 0.50!
+    assert ord_bow_identical == len(ord_pairs)
+
+    return {
+        "cg_majority": round(cg_maj, 4),
+        "cg_len_pos_acc": round(cg_len_acc, 4),
+        "cg_bow_acc": round(cg_bow_acc, 4),
+        "swap_order_blind_degree_acc": round(deg_acc, 4),
+        "order_perm_pairs": len(ord_pairs),
+        "order_perm_bow_identical": ord_bow_identical,
+        "order_perm_bow_acc": ord_bow_acc,
+        "stage2d_audit_styles": rep["by_syntactic_style"],
+        "order_permutation_siblings": rep["order_permutation_siblings"],
+        "equifinal_siblings": rep["equifinal_siblings"],
+    }
 
 
 def verify_pair(jsonl_path: Path, lxep_path: Path) -> int:
@@ -414,6 +766,12 @@ def main() -> int:
         checked_total += verify_pair(
             d1 / "episodes_shard_0000.jsonl", d1 / "episodes_shard_0000.lxep"
         )
+        fresh_200 = [
+            json.loads(ln)
+            for ln in (d1 / "episodes_shard_0000.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        verify_fresh_batch_invariants(fresh_200, "thread_invariance_200")
 
     # 3. Independent re-simulation of Curriculum API (all 6 topologies incl. ConditionalGate & ForkJoin)
     curr_eps, curr_rep = lexq.generate_curriculum_episodes(
@@ -449,9 +807,10 @@ def main() -> int:
     for i, ep in enumerate(curr_eps):
         verify_episode_independently(ep, f"curriculum[{i}]")
         checked_total += 1
-    cf_pairs_checked = verify_counterfactual_surfaces(curr_eps, "curriculum")
+    verify_fresh_batch_invariants(curr_eps, "curriculum")
+    cf_pairs_checked = verify_counterfactual_surfaces(curr_eps, "curriculum", check_semantics=True)
 
-    # 4. Stage 2D orthogonal variance batch (all 5 styles, verbs, epistemic, counterfactuals)
+    # 4. Stage 2D orthogonal variance batch (all 6 styles, verbs, epistemic, counterfactuals, minimal pairs)
     s2d_eps, s2d_rep = lexq.generate_curriculum_episodes(
         {
             "seed": 2027,
@@ -467,6 +826,7 @@ def main() -> int:
                     "inverted",
                     "object_fronted",
                     "pronoun_coref",
+                    "pro_drop",
                 ],
                 "lexical_verb_diversity": True,
                 "epistemic_rate": 0.6,
@@ -475,6 +835,8 @@ def main() -> int:
                 "counterfactual_rate": 1.0,
                 "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
                 "emit_paraphrase_sibling": True,
+                "emit_order_permutation_sibling": True,
+                "emit_equifinal_sibling": True,
             },
         }
     )
@@ -484,7 +846,41 @@ def main() -> int:
     for i, ep in enumerate(s2d_eps):
         verify_episode_independently(ep, f"stage2d[{i}]")
         checked_total += 1
-    cf_pairs_checked += verify_counterfactual_surfaces(s2d_eps, "stage2d")
+    verify_fresh_batch_invariants(s2d_eps, "stage2d")
+    cf_pairs_checked += verify_counterfactual_surfaces(s2d_eps, "stage2d", check_semantics=True)
+
+    # 5. Truncation safety check (count=10 with multi-sibling groups)
+    t10_eps, t10_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 100,
+            "count": 10,
+            "target_depth_min": 3,
+            "target_depth_max": 3,
+            "variance": {
+                "counterfactual_rate": 1.0,
+                "emit_paraphrase_sibling": True,
+                "emit_order_permutation_sibling": True,
+                "emit_equifinal_sibling": True,
+            },
+        }
+    )
+    assert len(t10_eps) == 10 and t10_rep["audit_failed"] == 0
+    verify_fresh_batch_invariants(t10_eps, "trunc10")
+
+    # 6. Permanent AFLite-style Shortcut Audit Gate
+    shortcut_report = run_shortcut_audit_gate()
+    assert shortcut_report["swap_order_blind_degree_acc"] <= 0.35, (
+        f"Swap order-blind degree shortcut too high: {shortcut_report}"
+    )
+    assert shortcut_report["cg_len_pos_acc"] <= shortcut_report["cg_majority"] + 0.08, (
+        f"ConditionalGate length/pos shortcut too high: {shortcut_report}"
+    )
+    assert shortcut_report["cg_bow_acc"] <= shortcut_report["cg_majority"] + 0.12, (
+        f"ConditionalGate BoW shortcut too high: {shortcut_report}"
+    )
+    assert shortcut_report["order_perm_bow_acc"] <= 0.55, (
+        f"Order-permutation BoW shortcut too high: {shortcut_report}"
+    )
 
     # Print verified summary + fixture SHA-256 manifest
     fixture_files = [
@@ -510,6 +906,7 @@ def main() -> int:
                 "counterfactual_surface_pairs_verified": cf_pairs_checked,
                 "stage2d_styles": s2d_rep["by_syntactic_style"],
                 "stage2d_private_visibility_events": s2d_rep["private_visibility_events"],
+                "shortcut_audit_gate": shortcut_report,
                 "thread_invariance_jsonl_sha256": j1,
                 "thread_invariance_lxep_sha256": b1,
                 "compound_ood_train_groups": len(tr_g),

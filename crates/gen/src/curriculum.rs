@@ -15,6 +15,7 @@ use lexq_core::episode::{
     allows_episode_split,
 };
 use lexq_core::json::{JsonVal, parse_json_bytes, write_json_str};
+use lexq_core::tr_morph::{tr_accusative, tr_genitive};
 use lexq_core::types::{Lang, PackSplit};
 use lexq_core::SplitMix64;
 use lexq_verify::audit_world_episode;
@@ -258,15 +259,17 @@ pub enum SyntacticStyle {
     Inverted,
     ObjectFronted,
     PronounCoref,
+    ProDrop,
 }
 
 impl SyntacticStyle {
-    pub const ALL: [SyntacticStyle; 5] = [
+    pub const ALL: [SyntacticStyle; 6] = [
         SyntacticStyle::Canonical,
         SyntacticStyle::Passive,
         SyntacticStyle::Inverted,
         SyntacticStyle::ObjectFronted,
         SyntacticStyle::PronounCoref,
+        SyntacticStyle::ProDrop,
     ];
 
     #[inline]
@@ -277,6 +280,7 @@ impl SyntacticStyle {
             SyntacticStyle::Inverted => "inverted",
             SyntacticStyle::ObjectFronted => "object_fronted",
             SyntacticStyle::PronounCoref => "pronoun_coref",
+            SyntacticStyle::ProDrop => "pro_drop",
         }
     }
 
@@ -288,6 +292,7 @@ impl SyntacticStyle {
             SyntacticStyle::Inverted => "inverted",
             SyntacticStyle::ObjectFronted => "object_fronted",
             SyntacticStyle::PronounCoref => "pronoun_coref",
+            SyntacticStyle::ProDrop => "pro_drop",
         }
     }
 
@@ -298,6 +303,7 @@ impl SyntacticStyle {
             "inverted" | "devrik" => Some(SyntacticStyle::Inverted),
             "object_fronted" | "obj_front" | "nesne_onde" => Some(SyntacticStyle::ObjectFronted),
             "pronoun_coref" | "pronoun" | "coref" | "zamir" => Some(SyntacticStyle::PronounCoref),
+            "pro_drop" | "prodrop" | "ozne_dusmesi" => Some(SyntacticStyle::ProDrop),
             _ => None,
         }
     }
@@ -329,6 +335,10 @@ pub struct VarianceControls {
     pub counterfactual_rate: f64,
     /// Counterfactual mutation kinds (empty defaults to `[ContrastKind::PolarityFlip]`).
     pub counterfactual_kinds: Vec<ContrastKind>,
+    /// Emit a BoW-invariant event-order permutation sibling with a strictly different answer.
+    pub emit_order_permutation_sibling: bool,
+    /// Emit an equifinal sibling with the same final answer but a different intermediate trajectory.
+    pub emit_equifinal_sibling: bool,
 }
 
 impl Default for VarianceControls {
@@ -345,6 +355,8 @@ impl Default for VarianceControls {
             allow_source_claim_overlay: false,
             counterfactual_rate: 1.0,
             counterfactual_kinds: Vec::new(),
+            emit_order_permutation_sibling: false,
+            emit_equifinal_sibling: false,
         }
     }
 }
@@ -603,6 +615,15 @@ impl CurriculumSpec {
                     }
                 }
             }
+            if let Some(b) = vv
+                .get("emit_order_permutation_sibling")
+                .and_then(JsonVal::as_bool)
+            {
+                spec.variance.emit_order_permutation_sibling = b;
+            }
+            if let Some(b) = vv.get("emit_equifinal_sibling").and_then(JsonVal::as_bool) {
+                spec.variance.emit_equifinal_sibling = b;
+            }
         }
         if let Some(s) = v.get("split_mode").and_then(JsonVal::as_str) {
             spec.split_mode = match s.trim().to_ascii_lowercase().as_str() {
@@ -651,6 +672,8 @@ pub struct CurriculumBatchReport {
     pub by_syntactic_style: BTreeMap<String, usize>,
     pub counterfactual_siblings: usize,
     pub paraphrase_siblings: usize,
+    pub order_permutation_siblings: usize,
+    pub equifinal_siblings: usize,
     pub private_visibility_events: usize,
 }
 
@@ -736,9 +759,11 @@ impl CurriculumBatchReport {
             out.push_str(&v.to_string());
         }
         out.push_str(&format!(
-            "}},\"counterfactual_siblings\":{},\"paraphrase_siblings\":{},\"private_visibility_events\":{}}}",
+            "}},\"counterfactual_siblings\":{},\"paraphrase_siblings\":{},\"order_permutation_siblings\":{},\"equifinal_siblings\":{},\"private_visibility_events\":{}}}",
             self.counterfactual_siblings,
             self.paraphrase_siblings,
+            self.order_permutation_siblings,
+            self.equifinal_siblings,
             self.private_visibility_events,
         ));
         out
@@ -1128,22 +1153,71 @@ fn pick_object_bilingual(rng: &mut SplitMix64, used: &mut BTreeSet<usize>) -> (u
     (idx, en.to_owned(), tr.to_owned())
 }
 
-fn span_for(text: &str, needle: &str, target: SpanTarget, mention_kind: MentionKind) -> Option<TextSpan> {
+fn find_word_span_in_sentence(
+    sent: &str,
+    base_offset: usize,
+    needle: &str,
+    target: SpanTarget,
+    mention_kind: MentionKind,
+) -> Option<TextSpan> {
     if needle.is_empty() {
         return None;
     }
-    let start = text.find(needle)?;
-    let end = start + needle.len();
-    if text.is_char_boundary(start) && text.is_char_boundary(end) {
-        Some(TextSpan {
-            byte_start: start,
-            byte_end: end,
-            target,
-            mention_kind,
-        })
-    } else {
-        None
+    let mut search_from = 0usize;
+    while let Some(rel) = sent[search_from..].find(needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        if sent.is_char_boundary(start) && sent.is_char_boundary(end) {
+            let prev_alpha = sent[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic);
+            let next_alpha = sent[end..].chars().next().is_some_and(char::is_alphabetic);
+            if !prev_alpha && !next_alpha {
+                return Some(TextSpan {
+                    byte_start: base_offset + start,
+                    byte_end: base_offset + end,
+                    target,
+                    mention_kind,
+                });
+            }
+        }
+        let step = sent[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+        search_from = start + step;
     }
+    None
+}
+
+fn push_sent_with_spans(
+    sents: &mut Vec<String>,
+    byte_offset: &mut usize,
+    spans: &mut Vec<TextSpan>,
+    sent: String,
+    event_id: Option<u32>,
+    pronouns: &[(&str, SpanTarget)],
+) {
+    if !sents.is_empty() {
+        *byte_offset += 1;
+    }
+    let base = *byte_offset;
+    let slen = sent.len();
+    *byte_offset += slen;
+    if let Some(eid) = event_id {
+        spans.push(TextSpan {
+            byte_start: base,
+            byte_end: base + slen,
+            target: SpanTarget::Event(eid),
+            mention_kind: MentionKind::Verbatim,
+        });
+    }
+    for (needle, target) in pronouns {
+        if let Some(sp) =
+            find_word_span_in_sentence(&sent, base, needle, target.clone(), MentionKind::Pronoun)
+        {
+            spans.push(sp);
+        }
+    }
+    sents.push(sent);
 }
 
 /// Builds a `Vec<DagStep>` of exact length `depth` tracking `obj` on agent slice `[agent_lo..agent_hi)`.
@@ -1239,7 +1313,15 @@ fn build_verified_swap_chain(
         }
     }
 
-    let final_carrier = swaps.last().map(|&(_, v)| v).unwrap_or(init_carrier);
+    let final_carrier = sim_chain(&swaps, None);
+    // Randomly orient every (u, v) pair because SWAP is symmetric: eliminates the
+    // order-blind degree shortcut `argmax(count(agent_b) - count(agent_a))`.
+    for pair in &mut swaps {
+        if rng.gen_bool() {
+            *pair = (pair.1, pair.0);
+        }
+    }
+    debug_assert_eq!(sim_chain(&swaps, None), final_carrier);
     (swaps, final_carrier)
 }
 
@@ -1328,10 +1410,11 @@ pub fn build_dag_sim_plan(
             let decoy_obj = (n_objects - 1) as u32;
             let nd = distractor_count.max(if distractor_count > 0 { distractor_count } else { 1 });
             for di in 0..nd {
+                let exp = 1 + (di as u32 % (d.max(2) as u32));
                 extras.push(DagStep::CondBlockedDistractor {
                     gate_obj: decoy_obj,
-                    expected_level: 9 + (di as u32 % 5),
-                    next_level: 15,
+                    expected_level: exp,
+                    next_level: exp + 1,
                 });
             }
         }
@@ -1509,20 +1592,25 @@ pub fn build_dag_sim_plan(
         let d_u = active_agents as u32;
         let d_v = d_u + 1;
         for di in 0..distractor_count {
-            if di % 3 == 2 {
-                let (pol, modality) = if di % 2 == 0 {
-                    (Polarity::Negative, Modality::Actual)
-                } else {
-                    (Polarity::Positive, Modality::Planned)
+            let (u, v) = if rng.gen_bool() {
+                (d_v, d_u)
+            } else {
+                (d_u, d_v)
+            };
+            if di % 2 == 1 {
+                let (pol, modality) = match rng.gen_range_usize(3) {
+                    0 => (Polarity::Negative, Modality::Actual),
+                    1 => (Polarity::Positive, Modality::Planned),
+                    _ => (Polarity::Positive, Modality::Hypothetical),
                 };
                 extras.push(DagStep::DistractorNonCommit {
-                    u: d_u,
-                    v: d_v,
+                    u,
+                    v,
                     pol,
                     modality,
                 });
             } else {
-                extras.push(DagStep::DistractorSwap { u: d_u, v: d_v });
+                extras.push(DagStep::DistractorSwap { u, v });
             }
         }
         if extra_phenomena.contains(&PhenomenonTag::NonCommittingGuard) && distractor_count == 0 {
@@ -1608,6 +1696,19 @@ pub fn build_dag_sim_plan(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PronounRef {
+    SwapU,
+    SwapV,
+}
+
+type SwapRenderOutput = (
+    String,
+    String,
+    Vec<(&'static str, PronounRef)>,
+    Vec<(&'static str, PronounRef)>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn render_swap_sentence(
     step_num: i64,
@@ -1619,8 +1720,8 @@ fn render_swap_sentence(
     pol: Polarity,
     modality: Modality,
     opts: RenderOpts,
-    step_idx: usize,
-) -> (String, String, Option<(&'static str, &'static str)>) {
+    content_key: usize,
+) -> SwapRenderOutput {
     const EN_VERBS: [(&str, &str, &str); 5] = [
         ("swapped", "swap", "swapped"),
         ("traded", "trade", "traded"),
@@ -1636,7 +1737,7 @@ fn render_swap_sentence(
         ("karşılıklı aktardı", "karşılıklı aktarmadı", "karşılıklı aktarıldı", "karşılıklı aktarılmadı", "karşılıklı aktarmayı planladı", "karşılıklı aktarabilir", "karşılıklı aktarılması planlandı"),
     ];
     let vi = if opts.lexical_verbs {
-        (opts.verb_seed.wrapping_add(step_idx)) % EN_VERBS.len()
+        (opts.verb_seed.wrapping_add(content_key)) % EN_VERBS.len()
     } else {
         0
     };
@@ -1680,31 +1781,46 @@ fn render_swap_sentence(
         (v_past.to_owned(), format!("were {v_pp}"), t_act, t_pas)
     };
 
-    let (en_body, tr_body, pronoun_pair) = match opts.style {
+    let vt_gen = tr_genitive(vt, true);
+    let (en_body, tr_body, en_pr, tr_pr) = match opts.style {
         SyntacticStyle::Canonical => (
             format!("{ue} and {ve} {en_act} the items they were holding."),
             format!("{ut} ile {vt} ellerindeki nesneleri {tr_act}."),
-            None,
+            Vec::new(),
+            Vec::new(),
         ),
         SyntacticStyle::Passive => (
             format!("the items held by {ue} and {ve} {en_pas}."),
-            format!("{ut} ile {vt}'nin ellerindeki nesneler {tr_pas}."),
-            None,
+            format!("{ut} ile {vt_gen} ellerindeki nesneler {tr_pas}."),
+            Vec::new(),
+            Vec::new(),
         ),
         SyntacticStyle::Inverted => (
-            format!("{} the items held by {ue} and {ve}.", en_pas),
-            format!("{tr_pas} {ut} ile {vt}'nin ellerindeki nesneler."),
-            None,
+            format!("{en_pas} the items held by {ue} and {ve}."),
+            format!("{tr_pas} {ut} ile {vt_gen} ellerindeki nesneler."),
+            Vec::new(),
+            Vec::new(),
         ),
         SyntacticStyle::ObjectFronted => (
             format!("the items that {ue} and {ve} carried {en_pas}."),
             format!("ellerindeki nesneleri {ut} ile {vt} {tr_act}."),
-            None,
+            Vec::new(),
+            Vec::new(),
         ),
         SyntacticStyle::PronounCoref => (
-            format!("{ue} met {ve}, and the two of them {en_act} what they held."),
-            format!("{ut} {vt} ile karşılaştı; ikisi ellerindekileri {tr_act}."),
-            Some(("the two of them", "ikisi")),
+            format!("{ue} met {ve}, and the former {en_act} items with the latter."),
+            format!("{ut} {vt} ile karşılaştı; ilki ve diğeri ellerindekileri {tr_act}."),
+            vec![
+                ("the former", PronounRef::SwapU),
+                ("the latter", PronounRef::SwapV),
+            ],
+            vec![("ilki", PronounRef::SwapU), ("diğeri", PronounRef::SwapV)],
+        ),
+        SyntacticStyle::ProDrop => (
+            format!("{ue} met {ve} and {en_act} items with them."),
+            format!("{ut} {vt_gen} yanına geldi; elindeki nesneyi onunla {tr_act}."),
+            vec![("them", PronounRef::SwapV)],
+            vec![("onunla", PronounRef::SwapV)],
         ),
     };
 
@@ -1722,7 +1838,7 @@ fn render_swap_sentence(
         en_s = format!("According to a report, {en_s}");
         tr_s = format!("Bir rapora göre {tr_s}");
     }
-    (en_s, tr_s, pronoun_pair)
+    (en_s, tr_s, en_pr, tr_pr)
 }
 
 fn render_join_sentence(
@@ -1732,8 +1848,8 @@ fn render_join_sentence(
     me: &str,
     mt: &str,
     opts: RenderOpts,
-    step_idx: usize,
-) -> (String, String, Option<(&'static str, &'static str)>) {
+    content_key: usize,
+) -> (String, String, Option<&'static str>, Option<&'static str>) {
     const EN_J: [(&str, &str); 4] = [
         ("handed", "was handed"),
         ("passed", "was passed"),
@@ -1747,37 +1863,50 @@ fn render_join_sentence(
         ("iletti", "iletildi"),
     ];
     let vi = if opts.lexical_verbs {
-        (opts.verb_seed.wrapping_add(step_idx)) % EN_J.len()
+        (opts.verb_seed.wrapping_add(content_key)) % EN_J.len()
     } else {
         0
     };
     let (ej, ejp) = EN_J[vi];
     let (tj, tjp) = TR_J[vi];
-    let (en_b, tr_b, pr) = match opts.style {
+    let mt_acc = tr_accusative(mt, false);
+    let dt_gen = tr_genitive(dt, true);
+    let (en_b, tr_b, pr_en, pr_tr) = match opts.style {
         SyntacticStyle::Canonical => (
             format!("{de} {ej} their current item to whoever was holding the {me}."),
-            format!("{dt} elindeki nesneyi o anda {mt}'ı tutan kişiye {tj}."),
+            format!("{dt} elindeki nesneyi o anda {mt_acc} tutan kişiye {tj}."),
+            None,
             None,
         ),
         SyntacticStyle::Passive => (
             format!("{de}'s current item {ejp} to whoever held the {me}."),
-            format!("{dt}'nin elindeki nesne o anda {mt}'ı tutan kişiye {tjp}."),
+            format!("{dt_gen} elindeki nesne o anda {mt_acc} tutan kişiye {tjp}."),
+            None,
             None,
         ),
         SyntacticStyle::Inverted => (
             format!("to whoever held the {me}, {de}'s current item {ejp}."),
-            format!("{tjp} o anda {mt}'ı tutan kişiye {dt}'nin elindeki nesne."),
+            format!("{tjp} o anda {mt_acc} tutan kişiye {dt_gen} elindeki nesne."),
+            None,
             None,
         ),
         SyntacticStyle::ObjectFronted => (
             format!("their current item {de} {ej} to whoever held the {me}."),
-            format!("elindeki nesneyi {dt} o anda {mt}'ı tutan kişiye {tj}."),
+            format!("elindeki nesneyi {dt} o anda {mt_acc} tutan kişiye {tj}."),
+            None,
             None,
         ),
         SyntacticStyle::PronounCoref => (
             format!("whoever held the {me} waited while {de} {ej} it over to them."),
-            format!("{dt} elindeki nesneyi aldı; onu o anda {mt}'ı tutan kişiye {tj}."),
-            Some(("them", "onu")),
+            format!("{dt} elindeki nesneyi aldı; onu o anda {mt_acc} tutan kişiye {tj}."),
+            Some("them"),
+            Some("onu"),
+        ),
+        SyntacticStyle::ProDrop => (
+            format!("{de} checked who held the {me} and {ej} the item to them."),
+            format!("{dt} {mt_acc} tutan kişiyi buldu; elindeki nesneyi ona {tj}."),
+            Some("them"),
+            Some("ona"),
         ),
     };
     let mut en_s = format!("At step {step_num}, {en_b}");
@@ -1786,7 +1915,7 @@ fn render_join_sentence(
         en_s = format!("According to a report, {en_s}");
         tr_s = format!("Bir rapora göre {tr_s}");
     }
-    (en_s, tr_s, pr)
+    (en_s, tr_s, pr_en, pr_tr)
 }
 
 fn render_cond_transition_sentence(
@@ -1796,7 +1925,7 @@ fn render_cond_transition_sentence(
     exp: u32,
     nxt: u32,
     opts: RenderOpts,
-    step_idx: usize,
+    content_key: usize,
 ) -> (String, String, Option<(&'static str, &'static str)>) {
     const EN_C: [(&str, &str); 4] = [
         ("advance it to", "be advanced to"),
@@ -1811,13 +1940,13 @@ fn render_cond_transition_sentence(
         ("güncelle", "güncellensin"),
     ];
     let vi = if opts.lexical_verbs {
-        (opts.verb_seed.wrapping_add(step_idx)) % EN_C.len()
+        (opts.verb_seed.wrapping_add(content_key)) % EN_C.len()
     } else {
         0
     };
     let (ec, ecp) = EN_C[vi];
     let (tc, tcp) = TR_C[vi];
-    let (en_s, tr_s, pr) = match opts.style {
+    match opts.style {
         SyntacticStyle::Canonical => (
             format!("At step {step_num}, if the {ge} is at level {exp}, {ec} level {nxt}; otherwise leave it unchanged."),
             format!("{step_num}. adımda {gt} seviye {exp} durumundaysa seviye {nxt} durumuna {tc}, değilse değiştirme."),
@@ -1843,8 +1972,12 @@ fn render_cond_transition_sentence(
             format!("{step_num}. adımda {gt} kontrol edildi: seviye {exp} durumundaysa onu seviye {nxt} durumuna {tc}, değilse bırak."),
             Some(("it", "onu")),
         ),
-    };
-    (en_s, tr_s, pr)
+        SyntacticStyle::ProDrop => (
+            format!("At step {step_num}, check the {ge}; if at level {exp}, {ec} level {nxt}, else leave it."),
+            format!("{step_num}. adımda {gt} incelendi; seviye {exp} ise onu seviye {nxt} durumuna {tc}, değilse dokunma."),
+            Some(("it", "onu")),
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1860,7 +1993,7 @@ fn render_cond_join_sentence(
     req_b: u32,
     target_level: u32,
     opts: RenderOpts,
-    step_idx: usize,
+    content_key: usize,
 ) -> (String, String, Option<(&'static str, &'static str)>) {
     const EN_U: [(&str, &str); 3] = [
         ("unlock", "is unlocked to"),
@@ -1873,12 +2006,13 @@ fn render_cond_join_sentence(
         ("serbest bırak", "serbest bırakılsın"),
     ];
     let vi = if opts.lexical_verbs {
-        (opts.verb_seed.wrapping_add(step_idx)) % EN_U.len()
+        (opts.verb_seed.wrapping_add(content_key)) % EN_U.len()
     } else {
         0
     };
     let (eu, eup) = EN_U[vi];
     let (tu, tup) = TR_U[vi];
+    let tt_acc = tr_accusative(tt, false);
     match opts.style {
         SyntacticStyle::Canonical => (
             format!("At step {step_num}, if the {gae} is at level {req_a} and the {gbe} is at level {req_b}, {eu} the {te} to level {target_level}; otherwise leave it locked."),
@@ -1897,13 +2031,18 @@ fn render_cond_join_sentence(
         ),
         SyntacticStyle::ObjectFronted => (
             format!("The {te} {eup} level {target_level} at step {step_num} only if the {gae} is at level {req_a} and the {gbe} is at level {req_b}; otherwise locked."),
-            format!("{tt} kilidini {step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} ise seviye {target_level} olarak {tu}, değilse kilitli bırak."),
+            format!("{tt_acc} {step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} ise seviye {target_level} olarak {tu}, değilse kilitli bırak."),
             None,
         ),
         SyntacticStyle::PronounCoref => (
             format!("At step {step_num}, check the {gae} (level {req_a}) and the {gbe} (level {req_b}): if both match, {eu} the {te} to level {target_level}; otherwise leave it locked."),
-            format!("{step_num}. adımda {gat} ({req_a}) ve {gbt} ({req_b}) denetlendi: ikisi de uygunsa {tt} seviye {target_level} olarak {tu}, değilse onu kilitli bırak."),
-            Some(("both", "onu")),
+            format!("{step_num}. adımda {gat} ({req_a}) ve {gbt} ({req_b}) denetlendi: ikisi de uygunsa {tt_acc} seviye {target_level} olarak {tu}, değilse onu kilitli bırak."),
+            Some(("it", "onu")),
+        ),
+        SyntacticStyle::ProDrop => (
+            format!("At step {step_num}, check the {gae} ({req_a}) and {gbe} ({req_b}); if matched, {eu} the {te} to level {target_level}, else keep it locked."),
+            format!("{step_num}. adımda {gat} ({req_a}) ve {gbt} ({req_b}) kontrol edildi; uygunsa {tt_acc} seviye {target_level} olarak {tu}, değilse onu kilitli tut."),
+            Some(("it", "onu")),
         ),
     }
 }
@@ -1970,8 +2109,10 @@ fn realize_dag_plan_opts(
 
     let mut sents_en: Vec<String> = Vec::new();
     let mut sents_tr: Vec<String> = Vec::new();
-    let mut raw_spans_en: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
-    let mut raw_spans_tr: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+    let mut off_en = 0usize;
+    let mut off_tr = 0usize;
+    let mut spans_en: Vec<TextSpan> = Vec::new();
+    let mut spans_tr: Vec<TextSpan> = Vec::new();
 
     // Initial state at step 0
     for (oi, &ag) in plan.init_owners.iter().enumerate() {
@@ -2033,8 +2174,22 @@ fn realize_dag_plan_opts(
         let at = &entities[ag as usize].aliases[0];
         let oe = &entities[oid as usize].canonical;
         let ot = &entities[oid as usize].aliases[0];
-        sents_en.push(format!("Initially, {ae} held the {oe}."));
-        sents_tr.push(format!("Başlangıçta {at} {ot}'ı tutuyordu."));
+        push_sent_with_spans(
+            &mut sents_en,
+            &mut off_en,
+            &mut spans_en,
+            format!("Initially, {ae} held the {oe}."),
+            None,
+            &[],
+        );
+        push_sent_with_spans(
+            &mut sents_tr,
+            &mut off_tr,
+            &mut spans_tr,
+            format!("Başlangıçta {at} {} tutuyordu.", tr_accusative(ot, false)),
+            None,
+            &[],
+        );
     }
 
     let mut has_bitemporal = false;
@@ -2238,7 +2393,8 @@ fn realize_dag_plan_opts(
                 } else {
                     None
                 };
-                let (en_s, tr_s, pr) = render_swap_sentence(
+                let content_key = (*u.min(v) as usize) * 31 + (*u.max(v) as usize);
+                let (en_s, tr_s, en_pr, tr_pr) = render_swap_sentence(
                     step_num,
                     ue,
                     ve,
@@ -2248,16 +2404,32 @@ fn realize_dag_plan_opts(
                     pol,
                     modality,
                     opts,
-                    s_idx,
+                    content_key,
                 );
-                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                if let Some((pe, pt)) = pr {
-                    raw_spans_en.push((pe.to_owned(), SpanTarget::Entity(*u), MentionKind::Pronoun));
-                    raw_spans_tr.push((pt.to_owned(), SpanTarget::Entity(*u), MentionKind::Pronoun));
-                }
-                sents_en.push(en_s);
-                sents_tr.push(tr_s);
+                let map_pr = |r: PronounRef| match r {
+                    PronounRef::SwapU => SpanTarget::Entity(*u),
+                    PronounRef::SwapV => SpanTarget::Entity(*v),
+                };
+                let pr_en_t: Vec<(&str, SpanTarget)> =
+                    en_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
+                let pr_tr_t: Vec<(&str, SpanTarget)> =
+                    tr_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             DagStep::JoinTransfer { donor, marker_obj } => {
                 let ev_id = next_ev_id;
@@ -2269,7 +2441,8 @@ fn realize_dag_plan_opts(
                 let marker_fact_id = cur_owner_fact[mi];
                 let mut closed = Vec::new();
                 let mut added = Vec::new();
-                if let Some(item) = held_by_agent[di]
+                let transferred_item = held_by_agent[di];
+                if let Some(item) = transferred_item
                     && marker_holder != *donor
                 {
                     let old_item_fid = cur_owner_fact[item];
@@ -2332,24 +2505,43 @@ fn realize_dag_plan_opts(
                 let dt = &entities[*donor as usize].aliases[0];
                 let me = &entities[(obj_base + *marker_obj) as usize].canonical;
                 let mt = &entities[(obj_base + *marker_obj) as usize].aliases[0];
-                let (en_s, tr_s, pr) =
-                    render_join_sentence(step_num, de, dt, me, mt, opts, s_idx);
-                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                if let Some((pe, pt)) = pr {
-                    raw_spans_en.push((
-                        pe.to_owned(),
-                        SpanTarget::Entity(marker_holder),
-                        MentionKind::Pronoun,
-                    ));
-                    raw_spans_tr.push((
-                        pt.to_owned(),
-                        SpanTarget::Entity(obj_base + *marker_obj),
-                        MentionKind::Pronoun,
-                    ));
-                }
-                sents_en.push(en_s);
-                sents_tr.push(tr_s);
+                let content_key = (*donor as usize) * 31 + (*marker_obj as usize);
+                let (en_s, tr_s, pr_en, pr_tr) =
+                    render_join_sentence(step_num, de, dt, me, mt, opts, content_key);
+                let pr_en_t: Vec<(&str, SpanTarget)> = pr_en
+                    .into_iter()
+                    .map(|s| (s, SpanTarget::Entity(marker_holder)))
+                    .collect();
+                let tr_pronoun_target = transferred_item
+                    .map(|item| obj_base + item as u32)
+                    .unwrap_or(obj_base + *marker_obj);
+                let pr_tr_t: Vec<(&str, SpanTarget)> = pr_tr
+                    .into_iter()
+                    .map(|s| {
+                        let tgt = if s == "onu" {
+                            SpanTarget::Entity(tr_pronoun_target)
+                        } else {
+                            SpanTarget::Entity(marker_holder)
+                        };
+                        (s, tgt)
+                    })
+                    .collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             DagStep::DistractorSwap { u, v } => {
                 let ev_id = next_ev_id;
@@ -2420,7 +2612,8 @@ fn realize_dag_plan_opts(
                 let ve = &entities[*v as usize].canonical;
                 let ut = &entities[*u as usize].aliases[0];
                 let vt = &entities[*v as usize].aliases[0];
-                let (en_s, tr_s, _) = render_swap_sentence(
+                let content_key = (*u.min(v) as usize) * 31 + (*u.max(v) as usize);
+                let (en_s, tr_s, en_pr, tr_pr) = render_swap_sentence(
                     step_num,
                     ue,
                     ve,
@@ -2430,10 +2623,32 @@ fn realize_dag_plan_opts(
                     Polarity::Positive,
                     Modality::Actual,
                     opts,
-                    s_idx,
+                    content_key,
                 );
-                sents_en.push(en_s);
-                sents_tr.push(tr_s);
+                let map_pr = |r: PronounRef| match r {
+                    PronounRef::SwapU => SpanTarget::Entity(*u),
+                    PronounRef::SwapV => SpanTarget::Entity(*v),
+                };
+                let pr_en_t: Vec<(&str, SpanTarget)> =
+                    en_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
+                let pr_tr_t: Vec<(&str, SpanTarget)> =
+                    tr_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             DagStep::DistractorNonCommit { u, v, pol, modality } => {
                 let ev_id = next_ev_id;
@@ -2442,10 +2657,10 @@ fn realize_dag_plan_opts(
                 events.push(EventRec {
                     id: ev_id,
                     step: step_num,
-                    relation: "transfer".to_owned(),
+                    relation: "swap".to_owned(),
                     roles: vec![
-                        ("agent".to_owned(), SemanticValue::Entity(*u)),
-                        ("recipient".to_owned(), SemanticValue::Entity(*v)),
+                        ("agent_a".to_owned(), SemanticValue::Entity(*u)),
+                        ("agent_b".to_owned(), SemanticValue::Entity(*v)),
                     ],
                     polarity: *pol,
                     modality: *modality,
@@ -2468,13 +2683,43 @@ fn realize_dag_plan_opts(
                 let ve = &entities[*v as usize].canonical;
                 let ut = &entities[*u as usize].aliases[0];
                 let vt = &entities[*v as usize].aliases[0];
-                if *pol == Polarity::Negative {
-                    sents_en.push(format!("At step {step_num}, {ue} did not hand anything to {ve}."));
-                    sents_tr.push(format!("{step_num}. adımda {ut} {vt}'e bir şey vermedi."));
-                } else {
-                    sents_en.push(format!("At step {step_num}, {ue} planned to pass their item to {ve}."));
-                    sents_tr.push(format!("{step_num}. adımda {ut} nesnesini {vt}'e vermeyi planladı."));
-                }
+                let content_key = (*u.min(v) as usize) * 31 + (*u.max(v) as usize);
+                let (en_s, tr_s, en_pr, tr_pr) = render_swap_sentence(
+                    step_num,
+                    ue,
+                    ve,
+                    ut,
+                    vt,
+                    None,
+                    *pol,
+                    *modality,
+                    opts,
+                    content_key,
+                );
+                let map_pr = |r: PronounRef| match r {
+                    PronounRef::SwapU => SpanTarget::Entity(*u),
+                    PronounRef::SwapV => SpanTarget::Entity(*v),
+                };
+                let pr_en_t: Vec<(&str, SpanTarget)> =
+                    en_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
+                let pr_tr_t: Vec<(&str, SpanTarget)> =
+                    tr_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             DagStep::BitemporalNote {
                 obj,
@@ -2511,8 +2756,22 @@ fn realize_dag_plan_opts(
                     });
                     let oe = &entities[oid as usize].canonical;
                     let ot = &entities[oid as usize].aliases[0];
-                    sents_en.push(format!("At step {step_num}, a tentative note about the {oe} was retracted."));
-                    sents_tr.push(format!("{step_num}. adımda {ot} hakkındaki geçici not geri çekildi."));
+                    push_sent_with_spans(
+                        &mut sents_en,
+                        &mut off_en,
+                        &mut spans_en,
+                        format!("At step {step_num}, a tentative note about the {oe} was retracted."),
+                        None,
+                        &[],
+                    );
+                    push_sent_with_spans(
+                        &mut sents_tr,
+                        &mut off_tr,
+                        &mut spans_tr,
+                        format!("{step_num}. adımda {ot} hakkındaki geçici not geri çekildi."),
+                        None,
+                        &[],
+                    );
                 } else {
                     let f_err = next_fact_id;
                     next_fact_id += 1;
@@ -2562,8 +2821,22 @@ fn realize_dag_plan_opts(
                     });
                     let oe = &entities[oid as usize].canonical;
                     let ot = &entities[oid as usize].aliases[0];
-                    sents_en.push(format!("At step {step_num}, the reading for the {oe} was corrected from {wrong_val} to {right_val}."));
-                    sents_tr.push(format!("{step_num}. adımda {ot} ölçümü {wrong_val} değerinden {right_val} değerine düzeltildi."));
+                    push_sent_with_spans(
+                        &mut sents_en,
+                        &mut off_en,
+                        &mut spans_en,
+                        format!("At step {step_num}, the reading for the {oe} was corrected from {wrong_val} to {right_val}."),
+                        None,
+                        &[],
+                    );
+                    push_sent_with_spans(
+                        &mut sents_tr,
+                        &mut off_tr,
+                        &mut spans_tr,
+                        format!("{step_num}. adımda {ot} ölçümü {wrong_val} değerinden {right_val} değerine düzeltildi."),
+                        None,
+                        &[],
+                    );
                 }
             }
             DagStep::SourceClaimNote { obj, conflicting } => {
@@ -2601,11 +2874,39 @@ fn realize_dag_plan_opts(
                 let oe = &entities[oid as usize].canonical;
                 let ot = &entities[oid as usize].aliases[0];
                 if *conflicting {
-                    sents_en.push(format!("Two external reports conflicted on the {oe}."));
-                    sents_tr.push(format!("İki dış rapor {ot} hakkında çelişti."));
+                    push_sent_with_spans(
+                        &mut sents_en,
+                        &mut off_en,
+                        &mut spans_en,
+                        format!("Two external reports conflicted on the {oe}."),
+                        None,
+                        &[],
+                    );
+                    push_sent_with_spans(
+                        &mut sents_tr,
+                        &mut off_tr,
+                        &mut spans_tr,
+                        format!("İki dış rapor {ot} hakkında çelişti."),
+                        None,
+                        &[],
+                    );
                 } else {
-                    sents_en.push(format!("An external report tagged the {oe}."));
-                    sents_tr.push(format!("Bir dış rapor {ot} hakkında kayıt düştü."));
+                    push_sent_with_spans(
+                        &mut sents_en,
+                        &mut off_en,
+                        &mut spans_en,
+                        format!("An external report tagged the {oe}."),
+                        None,
+                        &[],
+                    );
+                    push_sent_with_spans(
+                        &mut sents_tr,
+                        &mut off_tr,
+                        &mut spans_tr,
+                        format!("Bir dış rapor {ot} hakkında kayıt düştü."),
+                        None,
+                        &[],
+                    );
                 }
             }
             DagStep::CondTransition { .. }
@@ -2616,14 +2917,6 @@ fn realize_dag_plan_opts(
 
     let text_en = sents_en.join(" ");
     let text_tr = sents_tr.join(" ");
-    let spans_en: Vec<TextSpan> = raw_spans_en
-        .into_iter()
-        .filter_map(|(needle, target, mk)| span_for(&text_en, &needle, target, mk))
-        .collect();
-    let spans_tr: Vec<TextSpan> = raw_spans_tr
-        .into_iter()
-        .filter_map(|(needle, target, mk)| span_for(&text_tr, &needle, target, mk))
-        .collect();
 
     tags.sort_unstable();
     tags.dedup();
@@ -2795,8 +3088,10 @@ fn realize_conditional_gate_plan(
     let mut next_ev_id = 1u32;
     let mut sents_en: Vec<String> = Vec::new();
     let mut sents_tr: Vec<String> = Vec::new();
-    let mut raw_spans_en: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
-    let mut raw_spans_tr: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+    let mut off_en = 0usize;
+    let mut off_tr = 0usize;
+    let mut spans_en: Vec<TextSpan> = Vec::new();
+    let mut spans_tr: Vec<TextSpan> = Vec::new();
 
     for oi in 0..plan.n_objects {
         let fid = next_fact_id;
@@ -2818,8 +3113,22 @@ fn realize_conditional_gate_plan(
         cur_fact[oi] = fid;
         let oe = &entities[oi].canonical;
         let ot = &entities[oi].aliases[0];
-        sents_en.push(format!("Initially, the {oe} is at level 0."));
-        sents_tr.push(format!("Başlangıçta {ot} seviye 0 durumundadır."));
+        push_sent_with_spans(
+            &mut sents_en,
+            &mut off_en,
+            &mut spans_en,
+            format!("Initially, the {oe} is at level 0."),
+            None,
+            &[],
+        );
+        push_sent_with_spans(
+            &mut sents_tr,
+            &mut off_tr,
+            &mut spans_tr,
+            format!("Başlangıçta {ot} seviye 0 durumundadır."),
+            None,
+            &[],
+        );
     }
 
     let mut tags: Vec<String> = vec![
@@ -2908,6 +3217,8 @@ fn realize_conditional_gate_plan(
                 });
                 let ge = &entities[gi].canonical;
                 let gt = &entities[gi].aliases[0];
+                let content_key =
+                    (*gate_obj as usize) * 37 + (*expected_level as usize) * 7 + (*next_level as usize);
                 let (en_s, tr_s, pr) = render_cond_transition_sentence(
                     step_num,
                     ge,
@@ -2915,16 +3226,32 @@ fn realize_conditional_gate_plan(
                     *expected_level,
                     *next_level,
                     opts,
-                    s_idx,
+                    content_key,
                 );
-                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                if let Some((pe, pt)) = pr {
-                    raw_spans_en.push((pe.to_owned(), SpanTarget::Entity(*gate_obj), MentionKind::Pronoun));
-                    raw_spans_tr.push((pt.to_owned(), SpanTarget::Entity(*gate_obj), MentionKind::Pronoun));
-                }
-                sents_en.push(en_s);
-                sents_tr.push(tr_s);
+                let pr_en_t: Vec<(&str, SpanTarget)> = pr
+                    .into_iter()
+                    .map(|(pe, _)| (pe, SpanTarget::Entity(*gate_obj)))
+                    .collect();
+                let pr_tr_t: Vec<(&str, SpanTarget)> = pr
+                    .into_iter()
+                    .map(|(_, pt)| (pt, SpanTarget::Entity(*gate_obj)))
+                    .collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             DagStep::CondJoin {
                 gate_a,
@@ -3008,6 +3335,8 @@ fn realize_conditional_gate_plan(
                 let gat = &entities[ga].aliases[0];
                 let gbt = &entities[gb].aliases[0];
                 let tt = &entities[ti].aliases[0];
+                let content_key =
+                    (*gate_a as usize) * 41 + (*gate_b as usize) * 19 + (*target_obj as usize);
                 let (en_s, tr_s, pr) = render_cond_join_sentence(
                     step_num,
                     gae,
@@ -3020,16 +3349,32 @@ fn realize_conditional_gate_plan(
                     *req_b,
                     *target_level,
                     opts,
-                    s_idx,
+                    content_key,
                 );
-                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                if let Some((pe, pt)) = pr {
-                    raw_spans_en.push((pe.to_owned(), SpanTarget::Entity(*gate_a), MentionKind::Pronoun));
-                    raw_spans_tr.push((pt.to_owned(), SpanTarget::Entity(*target_obj), MentionKind::Pronoun));
-                }
-                sents_en.push(en_s);
-                sents_tr.push(tr_s);
+                let pr_en_t: Vec<(&str, SpanTarget)> = pr
+                    .into_iter()
+                    .map(|(pe, _)| (pe, SpanTarget::Entity(*target_obj)))
+                    .collect();
+                let pr_tr_t: Vec<(&str, SpanTarget)> = pr
+                    .into_iter()
+                    .map(|(_, pt)| (pt, SpanTarget::Entity(*target_obj)))
+                    .collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             DagStep::CondBlockedDistractor {
                 gate_obj,
@@ -3068,8 +3413,41 @@ fn realize_conditional_gate_plan(
                 tags.push("non_committing_guard".to_owned());
                 let ge = &entities[gi].canonical;
                 let gt = &entities[gi].aliases[0];
-                sents_en.push(format!("At step {step_num}, if the {ge} is at level {expected_level}, advance it to level {next_level}; otherwise leave it unchanged."));
-                sents_tr.push(format!("{step_num}. adımda {gt} seviye {expected_level} durumundaysa seviye {next_level} durumuna geçir, değilse değiştirme."));
+                let content_key =
+                    (*gate_obj as usize) * 37 + (*expected_level as usize) * 7 + (*next_level as usize);
+                let (en_s, tr_s, pr) = render_cond_transition_sentence(
+                    step_num,
+                    ge,
+                    gt,
+                    *expected_level,
+                    *next_level,
+                    opts,
+                    content_key,
+                );
+                let pr_en_t: Vec<(&str, SpanTarget)> = pr
+                    .into_iter()
+                    .map(|(pe, _)| (pe, SpanTarget::Entity(*gate_obj)))
+                    .collect();
+                let pr_tr_t: Vec<(&str, SpanTarget)> = pr
+                    .into_iter()
+                    .map(|(_, pt)| (pt, SpanTarget::Entity(*gate_obj)))
+                    .collect();
+                push_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    Some(ev_id),
+                    &pr_en_t,
+                );
+                push_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    Some(ev_id),
+                    &pr_tr_t,
+                );
             }
             _ => {}
         }
@@ -3077,14 +3455,6 @@ fn realize_conditional_gate_plan(
 
     let text_en = sents_en.join(" ");
     let text_tr = sents_tr.join(" ");
-    let spans_en: Vec<TextSpan> = raw_spans_en
-        .into_iter()
-        .filter_map(|(needle, target, mk)| span_for(&text_en, &needle, target, mk))
-        .collect();
-    let spans_tr: Vec<TextSpan> = raw_spans_tr
-        .into_iter()
-        .filter_map(|(needle, target, mk)| span_for(&text_tr, &needle, target, mk))
-        .collect();
 
     tags.sort_unstable();
     tags.dedup();
@@ -3176,8 +3546,176 @@ pub fn build_dag_first_world_group(
     )
 }
 
+fn helper_owner_at_step(plan: &DagSimPlan, end_step_inclusive: usize) -> u32 {
+    let mut active = vec![false; plan.steps.len()];
+    for a in active.iter_mut().take(end_step_inclusive + 1) {
+        *a = true;
+    }
+    simulate_obj_owner_masked(plan, &active, plan.primary_obj)
+}
+
+fn build_equifinal_swap_plan(
+    plan: &DagSimPlan,
+    rng: &mut SplitMix64,
+) -> Option<(DagSimPlan, usize)> {
+    if !matches!(
+        plan.topology,
+        TopologyKind::LinearChain | TopologyKind::CycleReturn | TopologyKind::NestedEpistemic
+    ) {
+        return None;
+    }
+    let backbone_idxs: Vec<usize> = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            if matches!(s, DagStep::Swap { non_committing: None, .. }) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let d = backbone_idxs.len();
+    if d < 2 || plan.n_agents < 4 {
+        return None;
+    }
+    let hi = match plan.topology {
+        TopologyKind::NestedEpistemic => plan.observer_agent.unwrap_or(4).min(plan.n_agents as u32),
+        _ => 4u32.min(plan.n_agents as u32),
+    };
+    if hi < 4 {
+        return None;
+    }
+
+    let init_carrier = plan.init_owners[plan.primary_obj];
+    let all_on = vec![true; plan.steps.len()];
+    let final_carrier = simulate_obj_owner_masked(plan, &all_on, plan.primary_obj);
+    let first_bi = backbone_idxs[0];
+    let orig_mid1 = helper_owner_at_step(plan, first_bi);
+
+    let mut chosen_seq: Option<Vec<(u32, u32)>> = None;
+    if d == 2 {
+        let alts: Vec<u32> = (0..hi)
+            .filter(|&a| a != init_carrier && a != orig_mid1 && a != final_carrier)
+            .collect();
+        if let Some(&mid1) = alts.get(rng.gen_range_usize(alts.len().max(1))) {
+            chosen_seq = Some(vec![(init_carrier, mid1), (mid1, final_carrier)]);
+        }
+    } else {
+        let mid_cands: Vec<u32> = (0..hi)
+            .filter(|&a| a != init_carrier && a != orig_mid1)
+            .collect();
+        for _ in 0..64 {
+            if mid_cands.is_empty() {
+                break;
+            }
+            let mid1 = mid_cands[rng.gen_range_usize(mid_cands.len())];
+            let mut seq = Vec::with_capacity(d);
+            seq.push((init_carrier, mid1));
+            let mut cur = mid1;
+            let mut prev = init_carrier;
+            let mut ok = true;
+            for step_k in 1..(d - 1) {
+                let mut cands: Vec<u32> = (0..hi).filter(|&a| a != cur && a != prev).collect();
+                if step_k + 1 == d - 1 {
+                    cands.retain(|&a| a != final_carrier);
+                }
+                if cands.is_empty() {
+                    ok = false;
+                    break;
+                }
+                let nxt = cands[rng.gen_range_usize(cands.len())];
+                seq.push((cur, nxt));
+                prev = cur;
+                cur = nxt;
+            }
+            if ok && cur != final_carrier {
+                seq.push((cur, final_carrier));
+                if seq.len() == d {
+                    chosen_seq = Some(seq);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut seq = chosen_seq?;
+    for pair in &mut seq {
+        if rng.gen_bool() {
+            *pair = (pair.1, pair.0);
+        }
+    }
+
+    let mut p_eq = plan.clone();
+    let last_k = d - 1;
+    for (k, &bi) in backbone_idxs.iter().enumerate() {
+        let (nu, nv) = seq[k];
+        if let DagStep::Swap {
+            u,
+            v,
+            asymmetric_viewers,
+            nested_for,
+            ..
+        } = &mut p_eq.steps[bi]
+        {
+            *u = nu;
+            *v = nv;
+            if asymmetric_viewers.is_some() {
+                *asymmetric_viewers = Some(vec![nu, nv]);
+            }
+            if nested_for.is_some() {
+                if let Some(obs) = plan.observer_agent {
+                    *nested_for = Some((nu, obs));
+                }
+            } else if plan.topology == TopologyKind::NestedEpistemic
+                && k == last_k
+                && let Some(obs) = plan.observer_agent
+            {
+                *asymmetric_viewers = Some(vec![nu, nv]);
+                *nested_for = Some((nu, obs));
+            }
+        }
+    }
+    let eq_final = simulate_obj_owner_masked(&p_eq, &all_on, p_eq.primary_obj);
+    let eq_mid1 = helper_owner_at_step(&p_eq, first_bi);
+    if eq_final == final_carrier && eq_mid1 != orig_mid1 {
+        Some((p_eq, first_bi))
+    } else {
+        None
+    }
+}
+
+fn attach_mid_state_query(ep: &mut WorldEpisode, plan: &DagSimPlan, mid_step_idx: usize) {
+    let step_num = (mid_step_idx + 1) as i64;
+    let tp = TimePoint::Step(step_num);
+    let mid_facts: Vec<FactRec> = ep
+        .facts_as_of(&tp, &tp)
+        .into_iter()
+        .cloned()
+        .collect();
+    let holder_id = helper_owner_at_step(plan, mid_step_idx);
+    let holder_name = ep.entities[holder_id as usize].canonical.clone();
+    let obj_ent_id = plan.n_agents + plan.primary_obj;
+    let obj_en = ep.entities[obj_ent_id].canonical.clone();
+    let obj_tr = ep.entities[obj_ent_id].aliases[0].clone();
+    ep.queries.push(EpisodeQuery {
+        query_id: "q_mid_state".to_owned(),
+        kind: QueryKind::BitemporalAsOf {
+            valid_at: tp.clone(),
+            recorded_at: tp,
+        },
+        question_en: format!("Who held the {obj_en} right after step {step_num}?"),
+        question_tr: Some(format!("{step_num}. adımdan hemen sonra {obj_tr} kimdeydi?")),
+        expected_facts: mid_facts,
+        expected_answer: Some(holder_name),
+        expected_best_query_id: None,
+    });
+}
+
 /// Builds a DAG-first episode group with independent orthogonal Stage 2D variance controls
-/// (syntactic/lexical surface diversity, epistemic/visibility overlays, and counterfactual twins).
+/// (syntactic/lexical surface diversity, epistemic/visibility overlays, counterfactual twins,
+/// BoW-invariant order-permutation pairs, and equifinal same-answer pairs).
 #[allow(clippy::too_many_arguments)]
 pub fn build_dag_first_world_group_with_variance(
     topology: TopologyKind,
@@ -3191,23 +3729,30 @@ pub fn build_dag_first_world_group_with_variance(
 ) -> (Vec<WorldEpisode>, DagSimPlan) {
     let mut plan = build_dag_sim_plan(topology, target_depth, distractor_count, extra_phenomena, rng);
 
+    // Strictly decoupled child RNG streams so changing one variance axis never perturbs another.
+    let base_mix = rng.next_u64();
+    let mut rng_syn = SplitMix64::from_coords(base_mix, 1, group_id, 0x51A7);
+    let mut rng_epi = SplitMix64::from_coords(base_mix, 2, group_id, 0xE915);
+    let mut rng_cf = SplitMix64::from_coords(base_mix, 3, group_id, 0xCF01);
+    let mut rng_min = SplitMix64::from_coords(base_mix, 4, group_id, 0xA1B2);
+
     // 1. Syntactic/lexical axis (independent of epistemic and counterfactual axes)
     let active_styles: &[SyntacticStyle] = if variance.syntactic_styles.is_empty() {
         &[SyntacticStyle::Canonical]
     } else {
         &variance.syntactic_styles
     };
-    let mut style = active_styles[rng.gen_range_usize(active_styles.len())];
+    let mut style = active_styles[rng_syn.gen_range_usize(active_styles.len())];
     let pr_rate = sanitize_unit(variance.pronoun_coref_rate);
-    if pr_rate > 0.0 && ((rng.next_u64() as f64) / (u64::MAX as f64)) < pr_rate {
+    if pr_rate > 0.0 && ((rng_syn.next_u64() as f64) / (u64::MAX as f64)) < pr_rate {
         style = SyntacticStyle::PronounCoref;
     }
-    let verb_seed = rng.next_u64() as usize;
+    let verb_seed = rng_syn.next_u64() as usize;
 
     // 2. Epistemic axis (independent of syntactic and counterfactual axes)
     let ep_rate = sanitize_unit(variance.epistemic_rate);
     let enable_epistemic =
-        ep_rate > 0.0 && ((rng.next_u64() as f64) / (u64::MAX as f64)) < ep_rate;
+        ep_rate > 0.0 && ((rng_epi.next_u64() as f64) / (u64::MAX as f64)) < ep_rate;
     let mut reported = false;
     if enable_epistemic {
         if variance.allow_asymmetric_visibility
@@ -3239,11 +3784,11 @@ pub fn build_dag_first_world_group_with_variance(
                 .iter()
                 .any(|s| matches!(s, DagStep::BitemporalNote { .. }))
         {
-            let wv = 10 + rng.gen_range_usize(20) as i64;
+            let wv = 10 + rng_epi.gen_range_usize(20) as i64;
             plan.steps.push(DagStep::BitemporalNote {
                 obj: 0,
                 wrong_val: wv,
-                right_val: wv + 1 + rng.gen_range_usize(10) as i64,
+                right_val: wv + 1 + rng_epi.gen_range_usize(10) as i64,
                 is_retraction: false,
             });
         }
@@ -3256,7 +3801,7 @@ pub fn build_dag_first_world_group_with_variance(
         {
             plan.steps.push(DagStep::SourceClaimNote {
                 obj: 0,
-                conflicting: rng.gen_bool(),
+                conflicting: rng_epi.gen_bool(),
             });
         }
     }
@@ -3268,10 +3813,13 @@ pub fn build_dag_first_world_group_with_variance(
         reported,
     };
 
-    // 3. Counterfactual & paraphrase sibling axes
+    let all_on = vec![true; plan.steps.len()];
+    let root_outcome = simulate_primary_outcome_from_init(&plan, &all_on, &plan.init_owners);
+
+    // 3. Counterfactual & paraphrase & minimal-pair sibling axes
     let cf_rate = sanitize_unit(variance.counterfactual_rate);
     let emit_cf = cf_rate > 0.0
-        && (cf_rate >= 1.0 || ((rng.next_u64() as f64) / (u64::MAX as f64)) < cf_rate);
+        && (cf_rate >= 1.0 || ((rng_cf.next_u64() as f64) / (u64::MAX as f64)) < cf_rate);
     let mut next_sib_id = base_ep_id.wrapping_add(1);
     let mut root_contrasts = Vec::new();
 
@@ -3281,83 +3829,179 @@ pub fn build_dag_first_world_group_with_variance(
         } else {
             &variance.counterfactual_kinds
         };
-        let chosen_kind = kinds[rng.gen_range_usize(kinds.len())];
+        let chosen_kind = kinds[rng_cf.gen_range_usize(kinds.len())];
         let cf_id = next_sib_id;
         next_sib_id = next_sib_id.wrapping_add(1);
 
         if plan.topology == TopologyKind::ConditionalGate {
-            if let Some(ci) = plan
-                .steps
-                .iter()
-                .position(|s| matches!(s, DagStep::CondTransition { .. }))
-            {
-                let mut p2 = plan.clone();
-                if let DagStep::CondTransition { expected_level, .. } = &mut p2.steps[ci] {
-                    *expected_level = 99;
+            let mut built_cg = None;
+            let (ck, axes) = match chosen_kind {
+                ContrastKind::ModalityFlip => (
+                    ContrastKind::ModalityFlip,
+                    vec!["precondition".to_owned(), "modality".to_owned()],
+                ),
+                _ => (ContrastKind::PolarityFlip, vec!["precondition".to_owned()]),
+            };
+            // Prefer BoW-invariant order-swap of two consecutive transitions on the same gate
+            // (zero magic numbers like `99`!) when depth >= 3.
+            let try_order_swap = plan.target_depth >= 3 && rng_cf.gen_bool();
+            if try_order_swap {
+                let g1_idxs: Vec<usize> = plan
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| match s {
+                        DagStep::CondTransition { gate_obj: 1, .. } => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                if g1_idxs.len() >= 2 {
+                    let pick = rng_cf.gen_range_usize(g1_idxs.len() - 1);
+                    let mut p2 = plan.clone();
+                    p2.steps.swap(g1_idxs[pick], g1_idxs[pick + 1]);
+                    if simulate_primary_outcome_from_init(&p2, &all_on, &p2.init_owners)
+                        != root_outcome
+                    {
+                        p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                        let sw_axes = vec!["event_order".to_owned(), "precondition".to_owned()];
+                        built_cg = Some((cf_id, p2, ck, sw_axes));
+                    }
                 }
-                p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
-                let (ck, axes) = match chosen_kind {
-                    ContrastKind::ModalityFlip => (
-                        ContrastKind::ModalityFlip,
-                        vec!["precondition".to_owned(), "modality".to_owned()],
-                    ),
-                    _ => (ContrastKind::PolarityFlip, vec!["precondition".to_owned()]),
-                };
+            }
+            if built_cg.is_none() {
+                let ct_idxs: Vec<usize> = plan
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| match s {
+                        DagStep::CondTransition { .. } => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                if !ct_idxs.is_empty() {
+                    let start_k = rng_cf.gen_range_usize(ct_idxs.len());
+                    for off in 0..ct_idxs.len() {
+                        let ci = ct_idxs[(start_k + off) % ct_idxs.len()];
+                        let mut p2 = plan.clone();
+                        if let DagStep::CondTransition {
+                            expected_level,
+                            next_level,
+                            ..
+                        } = &mut p2.steps[ci]
+                        {
+                            // Realistic in-range threshold bump (NEVER magic 99!)
+                            let bump = 1u32;
+                            *expected_level = expected_level.saturating_add(bump);
+                            *next_level = expected_level.saturating_add(1);
+                        }
+                        if simulate_primary_outcome_from_init(&p2, &all_on, &p2.init_owners)
+                            != root_outcome
+                        {
+                            p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                            built_cg = Some((cf_id, p2, ck, axes));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, ck_f, ref axes_f)) = built_cg {
                 root_contrasts.push(ContrastLink {
                     target_episode_id: cf_id,
-                    kind: ck,
-                    changed_axes: axes.clone(),
+                    kind: ck_f,
+                    changed_axes: axes_f.clone(),
                     preserves_meaning: false,
                 });
-                Some((cf_id, p2, ck, axes))
-            } else {
-                None
             }
+            built_cg
         } else {
-            let first_swap_idx = plan
+            let swap_idxs: Vec<usize> = plan
                 .steps
                 .iter()
-                .position(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
-            let last_swap_idx = plan
-                .steps
-                .iter()
-                .rposition(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
+                .enumerate()
+                .filter_map(|(i, s)| match s {
+                    DagStep::Swap { non_committing: None, .. } => Some(i),
+                    _ => None,
+                })
+                .collect();
             let mut built = None;
-            if chosen_kind == ContrastKind::RoleSwap
-                && let Some(li) = last_swap_idx
-                && let DagStep::Swap { u, v, .. } = plan.steps[li]
-            {
-                let (lo, hi) = if matches!(
-                    plan.topology,
-                    TopologyKind::ForkJoin | TopologyKind::BranchingTree
-                ) {
-                    if u < 3 { (0u32, 3u32) } else { (3u32, 6u32) }
-                } else {
-                    (0u32, 4u32.min(plan.n_agents as u32))
-                };
-                if let Some(alt) = (lo..hi).find(|&a| a != u && a != v) {
-                    let mut p2 = plan.clone();
-                    if let DagStep::Swap { v: pv, .. } = &mut p2.steps[li] {
-                        *pv = alt;
+            if chosen_kind == ContrastKind::RoleSwap {
+                'search: for &li in swap_idxs.iter().rev() {
+                    if let DagStep::Swap { u, v, .. } = plan.steps[li] {
+                        let (lo, hi) = if matches!(
+                            plan.topology,
+                            TopologyKind::ForkJoin | TopologyKind::BranchingTree
+                        ) {
+                            if u < 3 { (0u32, 3u32) } else { (3u32, 6u32) }
+                        } else {
+                            (0u32, 4u32.min(plan.n_agents as u32))
+                        };
+                        let alts: Vec<u32> = (lo..hi).filter(|&a| a != u && a != v).collect();
+                        for flip_v in [true, false] {
+                            for &alt in &alts {
+                                let mut p2 = plan.clone();
+                                let mut axis_name = "agent_b";
+                                if let DagStep::Swap {
+                                    u: pu,
+                                    v: pv,
+                                    asymmetric_viewers,
+                                    nested_for,
+                                    ..
+                                } = &mut p2.steps[li]
+                                {
+                                    let old_end = if flip_v { *pv } else { *pu };
+                                    if flip_v {
+                                        *pv = alt;
+                                        axis_name = "agent_b";
+                                    } else {
+                                        *pu = alt;
+                                        axis_name = "agent_a";
+                                    }
+                                    let nu = *pu;
+                                    let nv = *pv;
+                                    // Keep asymmetric_viewers & nested_for synchronized with actual participants.
+                                    if let Some(ids) = asymmetric_viewers.as_mut() {
+                                        for id in ids.iter_mut() {
+                                            if *id == old_end {
+                                                *id = alt;
+                                            }
+                                        }
+                                        if ids.len() != 2 || !ids.contains(&nu) || !ids.contains(&nv)
+                                        {
+                                            *ids = vec![nu, nv];
+                                        }
+                                    }
+                                    if let Some((holder, _about)) = nested_for.as_mut()
+                                        && *holder == old_end
+                                    {
+                                        *holder = alt;
+                                    }
+                                }
+                                if simulate_primary_outcome_from_init(&p2, &all_on, &p2.init_owners)
+                                    != root_outcome
+                                {
+                                    p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                                    let axes = vec![axis_name.to_owned()];
+                                    root_contrasts.push(ContrastLink {
+                                        target_episode_id: cf_id,
+                                        kind: ContrastKind::RoleSwap,
+                                        changed_axes: axes.clone(),
+                                        preserves_meaning: false,
+                                    });
+                                    built = Some((cf_id, p2, ContrastKind::RoleSwap, axes));
+                                    break 'search;
+                                }
+                            }
+                        }
                     }
-                    p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
-                    let axes = vec!["agent_b".to_owned()];
-                    root_contrasts.push(ContrastLink {
-                        target_episode_id: cf_id,
-                        kind: ContrastKind::RoleSwap,
-                        changed_axes: axes.clone(),
-                        preserves_meaning: false,
-                    });
-                    built = Some((cf_id, p2, ContrastKind::RoleSwap, axes));
                 }
             }
             if built.is_none()
-                && let Some(si) = first_swap_idx
+                && let Some(&si) = swap_idxs.first()
             {
                 let mut p2 = plan.clone();
                 let (pol, modality, ck, axes) = match chosen_kind {
                     ContrastKind::ModalityFlip => {
-                        let m = if rng.gen_bool() {
+                        let m = if rng_cf.gen_bool() {
                             Modality::Planned
                         } else {
                             Modality::Hypothetical
@@ -3379,14 +4023,17 @@ pub fn build_dag_first_world_group_with_variance(
                 if let DagStep::Swap { non_committing, .. } = &mut p2.steps[si] {
                     *non_committing = Some((pol, modality));
                 }
-                p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
-                root_contrasts.push(ContrastLink {
-                    target_episode_id: cf_id,
-                    kind: ck,
-                    changed_axes: axes.clone(),
-                    preserves_meaning: false,
-                });
-                built = Some((cf_id, p2, ck, axes));
+                if simulate_primary_outcome_from_init(&p2, &all_on, &p2.init_owners) != root_outcome
+                {
+                    p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                    root_contrasts.push(ContrastLink {
+                        target_episode_id: cf_id,
+                        kind: ck,
+                        changed_axes: axes.clone(),
+                        preserves_meaning: false,
+                    });
+                    built = Some((cf_id, p2, ck, axes));
+                }
             }
             built
         }
@@ -3395,12 +4042,21 @@ pub fn build_dag_first_world_group_with_variance(
     };
 
     let para_spec = if variance.emit_paraphrase_sibling {
-        let para_style = SyntacticStyle::ALL
+        let mut alt_styles: Vec<SyntacticStyle> = active_styles
             .iter()
             .copied()
-            .find(|&s| s != style)
-            .unwrap_or(SyntacticStyle::Passive);
+            .filter(|&s| s != style)
+            .collect();
+        if alt_styles.is_empty() {
+            alt_styles = SyntacticStyle::ALL
+                .iter()
+                .copied()
+                .filter(|&s| s != style)
+                .collect();
+        }
+        let para_style = alt_styles[rng_syn.gen_range_usize(alt_styles.len())];
         let para_id = next_sib_id;
+        next_sib_id = next_sib_id.wrapping_add(1);
         root_contrasts.push(ContrastLink {
             target_episode_id: para_id,
             kind: ContrastKind::Paraphrase,
@@ -3412,9 +4068,91 @@ pub fn build_dag_first_world_group_with_variance(
         None
     };
 
-    let (root, _) = realize_dag_plan_opts(&plan, base_ep_id, group_id, root_contrasts, opts);
-    let root_en = root.surfaces.iter().find(|s| s.lang == Lang::En).map(|s| s.text.clone());
-    let root_tr = root.surfaces.iter().find(|s| s.lang == Lang::Tr).map(|s| s.text.clone());
+    // Order-permutation (100% BoW-invariant, strictly different outcome) sibling
+    let ord_spec = if variance.emit_order_permutation_sibling {
+        let mut found: Option<DagSimPlan> = None;
+        for i in 0..plan.steps.len().saturating_sub(1) {
+            let compatible = match (&plan.steps[i], &plan.steps[i + 1]) {
+                (
+                    DagStep::Swap {
+                        non_committing: None,
+                        asymmetric_viewers: None,
+                        ..
+                    },
+                    DagStep::Swap {
+                        non_committing: None,
+                        asymmetric_viewers: None,
+                        ..
+                    },
+                ) => true,
+                (
+                    DagStep::CondTransition { gate_obj: ga, .. },
+                    DagStep::CondTransition { gate_obj: gb, .. },
+                ) => ga == gb,
+                _ => false,
+            };
+            if !compatible {
+                continue;
+            }
+            let mut p_ord = plan.clone();
+            p_ord.steps.swap(i, i + 1);
+            if simulate_primary_outcome_from_init(&p_ord, &all_on, &p_ord.init_owners)
+                != root_outcome
+            {
+                found = Some(p_ord);
+                break;
+            }
+        }
+        found.map(|p_ord| {
+            let ord_id = next_sib_id;
+            next_sib_id = next_sib_id.wrapping_add(1);
+            let axes = vec!["event_order".to_owned(), "bow_invariant".to_owned()];
+            root_contrasts.push(ContrastLink {
+                target_episode_id: ord_id,
+                kind: ContrastKind::SpanMutation,
+                changed_axes: axes.clone(),
+                preserves_meaning: false,
+            });
+            (ord_id, p_ord, axes)
+        })
+    } else {
+        None
+    };
+
+    // Equifinal (same final answer, different intermediate causal trajectory) sibling
+    let eq_spec = if variance.emit_equifinal_sibling {
+        build_equifinal_swap_plan(&plan, &mut rng_min).map(|(p_eq, mid_idx)| {
+            let eq_id = next_sib_id;
+            let axes = vec![
+                "causal_trajectory".to_owned(),
+                "equifinal_same_answer".to_owned(),
+            ];
+            root_contrasts.push(ContrastLink {
+                target_episode_id: eq_id,
+                kind: ContrastKind::SpanMutation,
+                changed_axes: axes.clone(),
+                preserves_meaning: false,
+            });
+            (eq_id, p_eq, mid_idx, axes)
+        })
+    } else {
+        None
+    };
+
+    let (mut root, _) = realize_dag_plan_opts(&plan, base_ep_id, group_id, root_contrasts, opts);
+    if let Some((_, _, mid_idx, _)) = &eq_spec {
+        attach_mid_state_query(&mut root, &plan, *mid_idx);
+    }
+    let root_en = root
+        .surfaces
+        .iter()
+        .find(|s| s.lang == Lang::En)
+        .map(|s| s.text.clone());
+    let root_tr = root
+        .surfaces
+        .iter()
+        .find(|s| s.lang == Lang::Tr)
+        .map(|s| s.text.clone());
 
     let mut out = vec![root];
     if let Some((cf_id, p2, ck, axes)) = cf_spec {
@@ -3430,8 +4168,16 @@ pub fn build_dag_first_world_group_with_variance(
             }],
             opts,
         );
-        let sib_en = sib.surfaces.iter().find(|s| s.lang == Lang::En).map(|s| s.text.as_str());
-        let sib_tr = sib.surfaces.iter().find(|s| s.lang == Lang::Tr).map(|s| s.text.as_str());
+        let sib_en = sib
+            .surfaces
+            .iter()
+            .find(|s| s.lang == Lang::En)
+            .map(|s| s.text.as_str());
+        let sib_tr = sib
+            .surfaces
+            .iter()
+            .find(|s| s.lang == Lang::Tr)
+            .map(|s| s.text.as_str());
         debug_assert_ne!(
             sib_en,
             root_en.as_deref(),
@@ -3453,7 +4199,7 @@ pub fn build_dag_first_world_group_with_variance(
             verb_seed: verb_seed.wrapping_add(1),
             reported,
         };
-        let (para, _) = realize_dag_plan_opts(
+        let (mut para, _) = realize_dag_plan_opts(
             &plan,
             para_id,
             group_id,
@@ -3465,7 +4211,41 @@ pub fn build_dag_first_world_group_with_variance(
             }],
             para_opts,
         );
+        if let Some((_, _, mid_idx, _)) = &eq_spec {
+            attach_mid_state_query(&mut para, &plan, *mid_idx);
+        }
         out.push(para);
+    }
+    if let Some((ord_id, p_ord, axes)) = ord_spec {
+        let (ord_ep, _) = realize_dag_plan_opts(
+            &p_ord,
+            ord_id,
+            group_id,
+            vec![ContrastLink {
+                target_episode_id: base_ep_id,
+                kind: ContrastKind::SpanMutation,
+                changed_axes: axes,
+                preserves_meaning: false,
+            }],
+            opts,
+        );
+        out.push(ord_ep);
+    }
+    if let Some((eq_id, p_eq, mid_idx, axes)) = eq_spec {
+        let (mut eq_ep, _) = realize_dag_plan_opts(
+            &p_eq,
+            eq_id,
+            group_id,
+            vec![ContrastLink {
+                target_episode_id: base_ep_id,
+                kind: ContrastKind::SpanMutation,
+                changed_axes: axes,
+                preserves_meaning: false,
+            }],
+            opts,
+        );
+        attach_mid_state_query(&mut eq_ep, &p_eq, mid_idx);
+        out.push(eq_ep);
     }
     (out, plan)
 }
@@ -3777,11 +4557,38 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             spec.distractor_count
         };
 
+        let remaining = spec.count - out.len();
         let mut group_var = spec.variance.clone();
-        if !contrasts {
+        if !contrasts || remaining <= 1 {
             group_var.counterfactual_rate = 0.0;
         }
-        let (group, _plan) = build_dag_first_world_group_with_variance(
+        // Reserve sibling budget strictly within `remaining` so groups never split and leave dangling links.
+        let mut budget = remaining.saturating_sub(1);
+        if group_var.counterfactual_rate > 0.0 {
+            if budget == 0 {
+                group_var.counterfactual_rate = 0.0;
+            } else {
+                budget -= 1;
+            }
+        }
+        if group_var.emit_paraphrase_sibling {
+            if budget == 0 {
+                group_var.emit_paraphrase_sibling = false;
+            } else {
+                budget -= 1;
+            }
+        }
+        if group_var.emit_order_permutation_sibling {
+            if budget == 0 {
+                group_var.emit_order_permutation_sibling = false;
+            } else {
+                budget -= 1;
+            }
+        }
+        if group_var.emit_equifinal_sibling && budget == 0 {
+            group_var.emit_equifinal_sibling = false;
+        }
+        let (mut group, _plan) = build_dag_first_world_group_with_variance(
             topo,
             depth,
             d_count,
@@ -3793,6 +4600,15 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
         );
         if group.is_empty() {
             continue;
+        }
+        if group.len() > remaining {
+            group.truncate(remaining);
+        }
+        // Prune any ContrastLink whose target episode is not retained in this group.
+        let retained_ids: BTreeSet<u64> = group.iter().map(|ep| ep.episode_id).collect();
+        for ep in &mut group {
+            ep.contrasts
+                .retain(|c| retained_ids.contains(&c.target_episode_id));
         }
 
         // Hard eval-set isolation guard: ALWAYS verify Train split routing and exclusion lists
@@ -3833,7 +4649,12 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                 for st_tag in &en_s.style_tags {
                     if matches!(
                         st_tag.as_str(),
-                        "active" | "passive" | "inverted" | "object_fronted" | "pronoun_coref"
+                        "active"
+                            | "passive"
+                            | "inverted"
+                            | "object_fronted"
+                            | "pronoun_coref"
+                            | "pro_drop"
                     ) {
                         *report.by_syntactic_style.entry(st_tag.clone()).or_default() += 1;
                         break;
@@ -3842,6 +4663,18 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             }
             if ep.episode_id != root_ep_id {
                 if ep
+                    .contrasts
+                    .iter()
+                    .any(|c| c.changed_axes.iter().any(|a| a == "bow_invariant"))
+                {
+                    report.order_permutation_siblings += 1;
+                } else if ep
+                    .contrasts
+                    .iter()
+                    .any(|c| c.changed_axes.iter().any(|a| a == "equifinal_same_answer"))
+                {
+                    report.equifinal_siblings += 1;
+                } else if ep
                     .contrasts
                     .iter()
                     .any(|c| c.kind == ContrastKind::Paraphrase && c.preserves_meaning)

@@ -40,6 +40,7 @@ use lexq_core::pack::schema::{FLAG_LANG_TR, KAIKKI_ACTION_TRANSITIVE, KAIKKI_COU
 #[cfg(feature = "native")]
 use lexq_core::types::{Compression, PackError};
 use lexq_core::types::{Lang, PackSplit};
+use lexq_core::tr_morph::{tr_ablative, tr_accusative, tr_dative, tr_genitive};
 use lexq_core::{KnowledgePack, SplitMix64};
 use lexq_verify::audit_world_episode;
 #[cfg(feature = "native")]
@@ -261,6 +262,79 @@ fn span_for(text: &str, needle: &str, target: SpanTarget, mention_kind: MentionK
     })
 }
 
+fn find_word_span_in_sentence(
+    sent: &str,
+    base_offset: usize,
+    needle: &str,
+    target: SpanTarget,
+    mention_kind: MentionKind,
+) -> Option<TextSpan> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = sent[search_from..].find(needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        if sent.is_char_boundary(start) && sent.is_char_boundary(end) {
+            let prev_alpha = sent[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic);
+            let next_alpha = sent[end..].chars().next().is_some_and(char::is_alphabetic);
+            if !prev_alpha && !next_alpha {
+                return Some(TextSpan {
+                    byte_start: base_offset + start,
+                    byte_end: base_offset + end,
+                    target,
+                    mention_kind,
+                });
+            }
+        }
+        let step = sent[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+        search_from = start + step;
+    }
+    None
+}
+
+fn push_comp_sent(
+    sents: &mut Vec<String>,
+    byte_offset: &mut usize,
+    spans: &mut Vec<TextSpan>,
+    sent: String,
+    event_id: Option<u32>,
+    extras: &[(&str, SpanTarget, MentionKind)],
+) {
+    if !sents.is_empty() {
+        *byte_offset += 1;
+    }
+    let base = *byte_offset;
+    let slen = sent.len();
+    *byte_offset += slen;
+    if let Some(eid) = event_id {
+        spans.push(TextSpan {
+            byte_start: base,
+            byte_end: base + slen,
+            target: SpanTarget::Event(eid),
+            mention_kind: MentionKind::Verbatim,
+        });
+    }
+    for (needle, target, mk) in extras {
+        if let Some(sp) = find_word_span_in_sentence(&sent, base, needle, target.clone(), *mk) {
+            spans.push(sp);
+        }
+    }
+    sents.push(sent);
+}
+
+fn prune_dangling_contrasts(group: &mut [WorldEpisode]) {
+    let retained: std::collections::BTreeSet<u64> = group.iter().map(|e| e.episode_id).collect();
+    for ep in group.iter_mut() {
+        ep.contrasts
+            .retain(|c| retained.contains(&c.target_episode_id));
+    }
+}
+
 fn non_zero_group_id(seed: u64, shard_id: u32, slot: u64) -> u64 {
     let mut r = SplitMix64::from_coords(seed ^ 0xE915_0DE0_0000_0001, shard_id, slot, 0);
     let v = r.next_u64();
@@ -346,10 +420,10 @@ fn build_csp_info_gain_group(
         format!("{} arrives before {}.", names[a], names[d]),
     ];
     let clue_tr = [
-        format!("{} {}'dan önce gelir.", names[a], names[b]),
-        format!("{} {}'dan önce gelir.", names[c], names[d]),
-        format!("{} {}'dan önce gelir.", names[b], names[c]),
-        format!("{} {}'dan önce gelir.", names[a], names[d]),
+        format!("{} {} önce gelir.", names[a], tr_ablative(names[b], true)),
+        format!("{} {} önce gelir.", names[c], tr_ablative(names[d], true)),
+        format!("{} {} önce gelir.", names[b], tr_ablative(names[c], true)),
+        format!("{} {} önce gelir.", names[a], tr_ablative(names[d], true)),
     ];
 
     let entities: Vec<EntityNode> = names
@@ -702,7 +776,7 @@ fn build_csp_info_gain_group(
             optimal_next_queries: Vec::new(),
         });
         let c_en = format!("{text_en} {} arrives before {}.", names[d], names[a]);
-        let c_tr = format!("{text_tr} {} {}'dan önce gelir.", names[d], names[a]);
+        let c_tr = format!("{text_tr} {} {} önce gelir.", names[d], tr_ablative(names[a], true));
         out.push(WorldEpisode {
             schema_version: WORLD_EPISODE_SCHEMA_VERSION,
             episode_id: contra_id,
@@ -714,6 +788,8 @@ fn build_csp_info_gain_group(
                 "order".to_owned(),
                 "contradiction".to_owned(),
                 "unsat_core".to_owned(),
+                csp_style_tag.to_owned(),
+                csp_cost_tag.to_owned(),
             ],
             entities,
             facts: Vec::new(),
@@ -787,27 +863,30 @@ fn build_state_transfer_group(
     let evid_choice = rng.gen_range_usize(2);
     let evid_tag = if evid_choice == 0 { "direct" } else { "reported" };
 
+    let obj_tr_acc = tr_accusative(obj_tr, false);
+    let b_tr_dat = tr_dative(b_tr, true);
+    let c_tr_dat = tr_dative(c_tr, true);
     let non_commit_mode = rng.gen_range_usize(3);
     let (ev2_pol, ev2_mod, ev2_en, ev2_tr, mod_tag) = match non_commit_mode {
         0 => (
             Polarity::Negative,
             Modality::Actual,
             format!("{b_en} did not give the {obj_en} to {c_en}."),
-            format!("{b_tr} {obj_tr}'ı {c_tr}'e vermedi."),
+            format!("{b_tr} {obj_tr_acc} {c_tr_dat} vermedi."),
             "negated",
         ),
         1 => (
             Polarity::Positive,
             Modality::Planned,
             format!("{b_en} planned to give the {obj_en} to {c_en}."),
-            format!("{b_tr} {obj_tr}'ı {c_tr}'e vermeyi planladı."),
+            format!("{b_tr} {obj_tr_acc} {c_tr_dat} vermeyi planladı."),
             "planned",
         ),
         _ => (
             Polarity::Positive,
             Modality::Hypothetical,
             format!("{b_en} might give the {obj_en} to {c_en}."),
-            format!("{b_tr} {obj_tr}'ı {c_tr}'e verebilir."),
+            format!("{b_tr} {obj_tr_acc} {c_tr_dat} verebilir."),
             "hypothetical",
         ),
     };
@@ -924,9 +1003,9 @@ fn build_state_transfer_group(
     let text_en_converse = format!("{b_en} received the {obj_en} from {a_en}. {ev2_en}");
     let ev1_en_coref = format!("{a_en} held the {obj_en} and handed it to {b_en}.");
     let text_en_coref = format!("{ev1_en_coref} {ev2_en}");
-    let ev1_tr_sent = format!("{a_tr} {obj_tr}'ı {b_tr}'e verdi.");
+    let ev1_tr_sent = format!("{a_tr} {obj_tr_acc} {b_tr_dat} verdi.");
     let text_tr_sov = format!("{ev1_tr_sent} {ev2_tr}");
-    let ev1_tr_coref = format!("{a_tr} {obj_tr}'ı aldı ve onu {b_tr}'e verdi.");
+    let ev1_tr_coref = format!("{a_tr} {obj_tr_acc} aldı ve onu {b_tr_dat} verdi.");
     let text_tr_coref = format!("{ev1_tr_coref} {ev2_tr}");
 
     let mut spans_en = Vec::new();
@@ -1085,7 +1164,13 @@ fn build_state_transfer_group(
             episode_group_id: group_id,
             producer: "lexq".to_owned(),
             domain_id: EpisodeFamily::StateTransferCounterfactual.domain_id().to_owned(),
-            compound_tags: vec!["transfer".to_owned(), "converse".to_owned(), mod_tag.to_owned()],
+            compound_tags: vec![
+                "transfer".to_owned(),
+                "converse".to_owned(),
+                mod_tag.to_owned(),
+                rel_tag.to_owned(),
+                evid_tag.to_owned(),
+            ],
             entities: entities.clone(),
             facts: vec![f0.clone(), f1],
             events: vec![ev1.clone(), ev2.clone()],
@@ -1159,7 +1244,13 @@ fn build_state_transfer_group(
             episode_group_id: group_id,
             producer: "lexq".to_owned(),
             domain_id: EpisodeFamily::StateTransferCounterfactual.domain_id().to_owned(),
-            compound_tags: vec!["transfer".to_owned(), "role_swap".to_owned()],
+            compound_tags: vec![
+                "transfer".to_owned(),
+                "role_swap".to_owned(),
+                mod_tag.to_owned(),
+                rel_tag.to_owned(),
+                evid_tag.to_owned(),
+            ],
             entities: entities.clone(),
             facts: vec![f0.clone(), f_swap.clone()],
             events: vec![ev1_swap],
@@ -1213,7 +1304,19 @@ fn build_state_transfer_group(
             episode_group_id: group_id,
             producer: "lexq".to_owned(),
             domain_id: EpisodeFamily::StateTransferCounterfactual.domain_id().to_owned(),
-            compound_tags: vec!["transfer".to_owned(), "negated".to_owned(), "polarity_flip".to_owned()],
+            compound_tags: {
+                let mut t = vec![
+                    "transfer".to_owned(),
+                    "negated".to_owned(),
+                    "polarity_flip".to_owned(),
+                    rel_tag.to_owned(),
+                    evid_tag.to_owned(),
+                ];
+                if mod_tag != "negated" {
+                    t.push(mod_tag.to_owned());
+                }
+                t
+            },
             entities,
             facts: vec![f_stay.clone()],
             events: vec![EventRec {
@@ -1730,16 +1833,18 @@ fn build_multi_agent_observer_group(
         },
     ];
 
+    let obj_tr_acc = tr_accusative(obj_tr, false);
+    let obj_tr_gen = tr_genitive(obj_tr, false);
     let text_en = format!(
         "At step 0 both {a} and {b} saw the {obj_en} in the {l1_en}. \
          After {a} left, {b} moved the {obj_en} to the {l2_en}."
     );
     let text_tr = format!(
-        "0. adımda hem {a} hem {b} {obj_tr}'ı {l1_tr} içinde gördü. \
-         {a} ayrıldıktan sonra {b} {obj_tr}'ı {l2_tr} içine taşıdı."
+        "0. adımda hem {a} hem {b} {obj_tr_acc} {l1_tr} içinde gördü. \
+         {a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr} içine taşıdı."
     );
     let ev_move_en = format!("After {a} left, {b} moved the {obj_en} to the {l2_en}.");
-    let ev_move_tr = format!("{a} ayrıldıktan sonra {b} {obj_tr}'ı {l2_tr} içine taşıdı.");
+    let ev_move_tr = format!("{a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr} içine taşıdı.");
     let mut spans_en = Vec::new();
     for (nm, eid) in [(a, 0u32), (b, 1), (obj_en, 2), (l1_en, 3), (l2_en, 4)] {
         if let Some(sp) = span_for(&text_en, nm, SpanTarget::Entity(eid), MentionKind::Canonical) {
@@ -1801,7 +1906,7 @@ fn build_multi_agent_observer_group(
                     recorded_at: TimePoint::Step(1),
                 },
                 question_en: format!("Where does {a} believe the {obj_en} is after step 1?"),
-                question_tr: Some(format!("1. adımdan sonra {a} {obj_tr}'ın nerede olduğuna inanır?")),
+                question_tr: Some(format!("1. adımdan sonra {a} {obj_tr_gen} nerede olduğuna inanır?")),
                 expected_facts: vec![f_loc1],
                 expected_answer: Some(l1_en.to_owned()),
                 expected_best_query_id: None,
@@ -1814,7 +1919,7 @@ fn build_multi_agent_observer_group(
                     recorded_at: TimePoint::Step(1),
                 },
                 question_en: format!("Where does {b} believe the {obj_en} is after step 1?"),
-                question_tr: Some(format!("1. adımdan sonra {b} {obj_tr}'ın nerede olduğuna inanır?")),
+                question_tr: Some(format!("1. adımdan sonra {b} {obj_tr_gen} nerede olduğuna inanır?")),
                 expected_facts: vec![f_loc2],
                 expected_answer: Some(l2_en.to_owned()),
                 expected_best_query_id: None,
@@ -2220,7 +2325,13 @@ fn build_wiki_epistemic_group(
             episode_group_id: group_id,
             producer: "lexq".to_owned(),
             domain_id: EpisodeFamily::WikiSourceEpistemic.domain_id().to_owned(),
-            compound_tags: vec!["wiki".to_owned(), "conflicting_claims".to_owned(), "span_mutation".to_owned()],
+            compound_tags: vec![
+                "wiki".to_owned(),
+                "conflicting_claims".to_owned(),
+                "span_mutation".to_owned(),
+                wiki_claim_tag.to_owned(),
+                wiki_conflict_tag.to_owned(),
+            ],
             entities,
             facts: vec![conflict_fact.clone()],
             events: Vec::new(),
@@ -2368,8 +2479,10 @@ fn simulate_compositional_episode(
 
     let mut sents_en: Vec<String> = Vec::new();
     let mut sents_tr: Vec<String> = Vec::new();
-    let mut raw_spans_en: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
-    let mut raw_spans_tr: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+    let mut off_en = 0usize;
+    let mut off_tr = 0usize;
+    let mut spans_en: Vec<TextSpan> = Vec::new();
+    let mut spans_tr: Vec<TextSpan> = Vec::new();
 
     // Initial state at step 0
     for oi in 0..n_objects {
@@ -2452,8 +2565,22 @@ fn simulate_compositional_episode(
         let ot = &entities[oid as usize].aliases[0];
         let le = &entities[loc as usize].canonical;
         let lt = &entities[loc as usize].aliases[0];
-        sents_en.push(format!("{ae} initially held the {oe} in the {le}."));
-        sents_tr.push(format!("Başlangıçta {at} {ot}'ı {lt} içinde tutuyordu."));
+        push_comp_sent(
+            &mut sents_en,
+            &mut off_en,
+            &mut spans_en,
+            format!("{ae} initially held the {oe} in the {le}."),
+            None,
+            &[],
+        );
+        push_comp_sent(
+            &mut sents_tr,
+            &mut off_tr,
+            &mut spans_tr,
+            format!("Başlangıçta {at} {} {lt} içinde tutuyordu.", tr_accusative(ot, false)),
+            None,
+            &[],
+        );
     }
 
     let mut tags: Vec<String> = vec![
@@ -2563,6 +2690,10 @@ fn simulate_compositional_episode(
                 let oe = &entities[oid as usize].canonical;
                 let ot = &entities[oid as usize].aliases[0];
                 let use_coref = s_idx % 2 == 1;
+                let rt_dat = tr_dative(rt, true);
+                let ot_acc = tr_accusative(ot, false);
+                let mut en_extras: Vec<(&str, SpanTarget, MentionKind)> = Vec::new();
+                let mut tr_extras: Vec<(&str, SpanTarget, MentionKind)> = Vec::new();
                 let (en_sent, tr_sent) = if use_coref {
                     has_coref = true;
                     tags.push("coref_pronoun".to_owned());
@@ -2574,14 +2705,14 @@ fn simulate_compositional_episode(
                         _ => format!("At step {step_num}, {ae} handed it to {re}."),
                     };
                     let tr = match (pol, modality) {
-                        (Polarity::Negative, _) => format!("{step_num}. adımda {at} onu {rt}'e vermedi."),
-                        (_, Modality::Planned) => format!("{step_num}. adımda {at} onu {rt}'e vermeyi planladı."),
-                        (_, Modality::Hypothetical) => format!("{step_num}. adımda {at} onu {rt}'e verebilir."),
-                        (_, Modality::Possible) => format!("{step_num}. adımda {at} onu muhtemelen {rt}'e devredebilir."),
-                        _ => format!("{step_num}. adımda {at} onu {rt}'e verdi."),
+                        (Polarity::Negative, _) => format!("{step_num}. adımda {at} onu {rt_dat} vermedi."),
+                        (_, Modality::Planned) => format!("{step_num}. adımda {at} onu {rt_dat} vermeyi planladı."),
+                        (_, Modality::Hypothetical) => format!("{step_num}. adımda {at} onu {rt_dat} verebilir."),
+                        (_, Modality::Possible) => format!("{step_num}. adımda {at} onu muhtemelen {rt_dat} devredebilir."),
+                        _ => format!("{step_num}. adımda {at} onu {rt_dat} verdi."),
                     };
-                    raw_spans_en.push((" it.".to_owned(), SpanTarget::Entity(oid), MentionKind::Pronoun));
-                    raw_spans_tr.push(("onu".to_owned(), SpanTarget::Entity(oid), MentionKind::Pronoun));
+                    en_extras.push(("it", SpanTarget::Entity(oid), MentionKind::Pronoun));
+                    tr_extras.push(("onu", SpanTarget::Entity(oid), MentionKind::Pronoun));
                     (en, tr)
                 } else {
                     let en = match (pol, modality) {
@@ -2592,20 +2723,32 @@ fn simulate_compositional_episode(
                         _ => format!("At step {step_num}, {ae} gave the {oe} to {re}."),
                     };
                     let tr = match (pol, modality) {
-                        (Polarity::Negative, _) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e vermedi."),
-                        (_, Modality::Planned) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e vermeyi planladı."),
-                        (_, Modality::Hypothetical) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e verebilir."),
-                        (_, Modality::Possible) => format!("{step_num}. adımda {at} {ot}'ı {rt}'e vermiş olabilir."),
-                        _ => format!("{step_num}. adımda {at} {ot}'ı {rt}'e verdi."),
+                        (Polarity::Negative, _) => format!("{step_num}. adımda {at} {ot_acc} {rt_dat} vermedi."),
+                        (_, Modality::Planned) => format!("{step_num}. adımda {at} {ot_acc} {rt_dat} vermeyi planladı."),
+                        (_, Modality::Hypothetical) => format!("{step_num}. adımda {at} {ot_acc} {rt_dat} verebilir."),
+                        (_, Modality::Possible) => format!("{step_num}. adımda {at} {ot_acc} {rt_dat} vermiş olabilir."),
+                        _ => format!("{step_num}. adımda {at} {ot_acc} {rt_dat} verdi."),
                     };
-                    raw_spans_en.push((oe.clone(), SpanTarget::Role { event_id: ev_id, role: "theme".to_owned() }, MentionKind::Canonical));
+                    en_extras.push((
+                        oe.as_str(),
+                        SpanTarget::Role {
+                            event_id: ev_id,
+                            role: "theme".to_owned(),
+                        },
+                        MentionKind::Canonical,
+                    ));
                     (en, tr)
                 };
-                raw_spans_en.push((en_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_tr.push((tr_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_en.push((ae.clone(), SpanTarget::Role { event_id: ev_id, role: "agent".to_owned() }, MentionKind::Canonical));
-                sents_en.push(en_sent);
-                sents_tr.push(tr_sent);
+                en_extras.push((
+                    ae.as_str(),
+                    SpanTarget::Role {
+                        event_id: ev_id,
+                        role: "agent".to_owned(),
+                    },
+                    MentionKind::Canonical,
+                ));
+                push_comp_sent(&mut sents_en, &mut off_en, &mut spans_en, en_sent, Some(ev_id), &en_extras);
+                push_comp_sent(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_sent, Some(ev_id), &tr_extras);
             }
             CompStepKind::Move {
                 agent,
@@ -2749,18 +2892,22 @@ fn simulate_compositional_episode(
                 let (en_sent, tr_sent) = if asymmetric {
                     (
                         format!("At step {step_num}, only {ae} saw the {oe} moved to the {le}."),
-                        format!("{step_num}. adımda {ot}'ın {lt} içine taşındığını yalnızca {at} gördü."),
+                        format!(
+                            "{step_num}. adımda {} {lt} içine taşındığını yalnızca {at} gördü.",
+                            tr_genitive(ot, false)
+                        ),
                     )
                 } else {
                     (
                         format!("At step {step_num}, {ae} moved the {oe} to the {le}."),
-                        format!("{step_num}. adımda {at} {ot}'ı {lt} içine taşıdı."),
+                        format!(
+                            "{step_num}. adımda {at} {} {lt} içine taşıdı.",
+                            tr_accusative(ot, false)
+                        ),
                     )
                 };
-                raw_spans_en.push((en_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                raw_spans_tr.push((tr_sent.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
-                sents_en.push(en_sent);
-                sents_tr.push(tr_sent);
+                push_comp_sent(&mut sents_en, &mut off_en, &mut spans_en, en_sent, Some(ev_id), &[]);
+                push_comp_sent(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_sent, Some(ev_id), &[]);
             }
             CompStepKind::BitemporalCorrection {
                 obj,
@@ -2819,8 +2966,22 @@ fn simulate_compositional_episode(
                 });
                 let oe = &entities[oid as usize].canonical;
                 let ot = &entities[oid as usize].aliases[0];
-                sents_en.push(format!("At step {step_num}, the logged reading for the {oe} was corrected from {wrong_val} to {right_val}."));
-                sents_tr.push(format!("{step_num}. adımda {ot} ölçüm kaydı {wrong_val} değerinden {right_val} değerine düzeltildi."));
+                push_comp_sent(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    format!("At step {step_num}, the logged reading for the {oe} was corrected from {wrong_val} to {right_val}."),
+                    None,
+                    &[],
+                );
+                push_comp_sent(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    format!("{step_num}. adımda {ot} ölçüm kaydı {wrong_val} değerinden {right_val} değerine düzeltildi."),
+                    None,
+                    &[],
+                );
             }
             CompStepKind::BitemporalRetraction { agent } => {
                 has_bitemporal = true;
@@ -2852,8 +3013,22 @@ fn simulate_compositional_episode(
                 });
                 let ae = &entities[a_id as usize].canonical;
                 let at = &entities[a_id as usize].aliases[0];
-                sents_en.push(format!("At step {step_num}, an earlier alert about {ae} was retracted."));
-                sents_tr.push(format!("{step_num}. adımda {at} hakkındaki önceki uyarı geri çekildi."));
+                push_comp_sent(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    format!("At step {step_num}, an earlier alert about {ae} was retracted."),
+                    None,
+                    &[],
+                );
+                push_comp_sent(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    format!("{step_num}. adımda {at} hakkındaki önceki uyarı geri çekildi."),
+                    None,
+                    &[],
+                );
             }
             CompStepKind::SourceClaim { obj, conflicting } => {
                 let oid = obj_ids[obj as usize];
@@ -2901,28 +3076,28 @@ fn simulate_compositional_episode(
                 } else {
                     format!("Bir dış rapor {ot} hakkında kayıt düştü.")
                 };
-                raw_spans_en.push((oe.clone(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim));
-                raw_spans_tr.push((ot.clone(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim));
-                sents_en.push(en_s);
-                sents_tr.push(tr_s);
+                push_comp_sent(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    en_s,
+                    None,
+                    &[(oe.as_str(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim)],
+                );
+                push_comp_sent(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    tr_s,
+                    None,
+                    &[(ot.as_str(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim)],
+                );
             }
         }
     }
 
     let text_en = sents_en.join(" ");
     let text_tr = sents_tr.join(" ");
-    let mut spans_en = Vec::new();
-    for (needle, target, mk) in raw_spans_en {
-        if let Some(sp) = span_for(&text_en, &needle, target, mk) {
-            spans_en.push(sp);
-        }
-    }
-    let mut spans_tr = Vec::new();
-    for (needle, target, mk) in raw_spans_tr {
-        if let Some(sp) = span_for(&text_tr, &needle, target, mk) {
-            spans_tr.push(sp);
-        }
-    }
 
     let final_owner_facts: Vec<FactRec> = cur_owner_fact
         .iter()
@@ -3373,6 +3548,12 @@ pub fn generate_episode_batch(
             continue;
         }
         next_ep_id = next_ep_id.wrapping_add(group.len() as u64 + 1);
+        let remaining = cfg.count - out.len();
+        let mut group = group;
+        if group.len() > remaining {
+            group.truncate(remaining);
+            prune_dangling_contrasts(&mut group);
+        }
         for ep in group {
             out.push(ep.masked_view(cfg.view_mask));
             if out.len() >= cfg.count {
@@ -3678,36 +3859,45 @@ pub fn generate_compound_ood_split(
     let mut eval_groups = BTreeSet::new();
     let mut train_sig_set = BTreeSet::new();
     let mut eval_sig_set = BTreeSet::new();
+    let mut train_all_sigs = BTreeSet::new();
+    let mut eval_all_sigs = BTreeSet::new();
     let mut train_tags = BTreeSet::new();
     let mut eval_tags = BTreeSet::new();
 
-    for (sig, grp) in groups {
+    for (sig, mut grp) in groups {
+        let grp_sigs: BTreeSet<u64> = grp.iter().map(WorldEpisode::compound_signature).collect();
         if eval_sigs.contains(&sig) {
-            if eval_eps.len() < eval_count {
+            if eval_eps.len() < eval_count && grp_sigs.is_disjoint(&train_all_sigs) {
+                let remaining = eval_count - eval_eps.len();
+                if grp.len() > remaining {
+                    grp.truncate(remaining);
+                    prune_dangling_contrasts(&mut grp);
+                }
                 eval_groups.insert(grp[0].episode_group_id);
                 eval_sig_set.insert(sig);
+                for ep in &grp {
+                    eval_all_sigs.insert(ep.compound_signature());
+                }
                 for t in &grp[0].compound_tags {
                     eval_tags.insert(t.clone());
                 }
-                for ep in grp {
-                    eval_eps.push(ep);
-                    if eval_eps.len() >= eval_count {
-                        break;
-                    }
-                }
+                eval_eps.extend(grp);
             }
-        } else if train_eps.len() < train_count {
+        } else if train_eps.len() < train_count && grp_sigs.is_disjoint(&eval_all_sigs) {
+            let remaining = train_count - train_eps.len();
+            if grp.len() > remaining {
+                grp.truncate(remaining);
+                prune_dangling_contrasts(&mut grp);
+            }
             train_groups.insert(grp[0].episode_group_id);
             train_sig_set.insert(sig);
+            for ep in &grp {
+                train_all_sigs.insert(ep.compound_signature());
+            }
             for t in &grp[0].compound_tags {
                 train_tags.insert(t.clone());
             }
-            for ep in grp {
-                train_eps.push(ep);
-                if train_eps.len() >= train_count {
-                    break;
-                }
-            }
+            train_eps.extend(grp);
         }
     }
 
@@ -3735,12 +3925,16 @@ pub fn generate_compound_ood_split(
                 continue;
             }
             let sig = grp[0].compound_signature();
-            if eval_sig_set.contains(&sig) {
+            let grp_sigs: BTreeSet<u64> = grp.iter().map(WorldEpisode::compound_signature).collect();
+            if eval_sig_set.contains(&sig) || !grp_sigs.is_disjoint(&eval_all_sigs) {
                 continue;
             }
             if grp[0].compound_tags.iter().any(|t| eval_tags.contains(t) && !train_tags.contains(t)) {
                 train_groups.insert(gid);
                 train_sig_set.insert(sig);
+                for ep in &grp {
+                    train_all_sigs.insert(ep.compound_signature());
+                }
                 for t in &grp[0].compound_tags {
                     train_tags.insert(t.clone());
                 }
@@ -3826,7 +4020,12 @@ pub fn generate_episode_batch_parallel(
         .collect();
 
     let mut out = Vec::with_capacity(cfg.count);
-    for grp in groups {
+    for mut grp in groups {
+        let remaining = cfg.count - out.len();
+        if grp.len() > remaining {
+            grp.truncate(remaining);
+            prune_dangling_contrasts(&mut grp);
+        }
         for ep in grp {
             out.push(ep.masked_view(cfg.view_mask));
             if out.len() >= cfg.count {
