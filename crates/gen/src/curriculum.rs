@@ -1726,7 +1726,7 @@ fn render_swap_sentence(
     type TrSwapVerb = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
     const TR_VERBS: [TrSwapVerb; 5] = [
         ("takas etti", "takas etmedi", "takas edildi", "takas edilmedi", "takas etmeyi planladı", "takas edebilir", "takas edilmesi planlandı", "takas edilebilir"),
-        ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş yapıldı", "değiş tokuş yapılmadı", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir", "değiş tokuş yapılması planlandı", "değiş tokuş yapılabilir"),
+        ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş edildi", "değiş tokuş edilmedi", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir", "değiş tokuş edilmesi planlandı", "değiş tokuş edilebilir"),
         ("karşılıklı değiştirdi", "karşılıklı değiştirmedi", "karşılıklı değiştirildi", "karşılıklı değiştirilmedi", "karşılıklı değiştirmeyi planladı", "karşılıklı değiştirebilir", "karşılıklı değiştirilmesi planlandı", "karşılıklı değiştirilebilir"),
         ("birbirine devretti", "birbirine devretmedi", "birbirine devredildi", "birbirine devredilmedi", "birbirine devretmeyi planladı", "birbirine devredebilir", "birbirine devredilmesi planlandı", "birbirine devredilebilir"),
         ("karşılıklı aktardı", "karşılıklı aktarmadı", "karşılıklı aktarıldı", "karşılıklı aktarılmadı", "karşılıklı aktarmayı planladı", "karşılıklı aktarabilir", "karşılıklı aktarılması planlandı", "karşılıklı aktarılabilir"),
@@ -1735,9 +1735,9 @@ fn render_swap_sentence(
     const TR_PRODROP_VERBS: [(&str, &str, &str, &str); 5] = [
         ("takas etti", "takas etmedi", "takas etmeyi planladı", "takas edebilir"),
         ("değiştirdi", "değiştirmedi", "değiştirmeyi planladı", "değiştirebilir"),
-        ("değiş tokuş etti", "değiş tokuş etmedi", "değiş tokuş etmeyi planladı", "değiş tokuş edebilir"),
+        ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir"),
         ("trampa etti", "trampa etmedi", "trampa etmeyi planladı", "trampa edebilir"),
-        ("takasa verdi", "takasa vermedi", "takasa vermeyi planladı", "takasa verebilir"),
+        ("takas yaptı", "takas yapmadı", "takas yapmayı planladı", "takas yapabilir"),
     ];
     let vi = if opts.lexical_verbs {
         (opts.verb_seed.wrapping_add(content_key)) % EN_VERBS.len()
@@ -1843,18 +1843,26 @@ fn render_swap_sentence(
         ),
     };
 
-    let mut en_s = if let Some((vn_en, _)) = viewers {
-        format!("At step {step_num}, privately seen only by {vn_en}, {en_body}")
+    let (en_s, mut tr_s) = if let Some((vn_en, vn_tr)) = viewers {
+        (
+            if opts.reported {
+                format!("According to a report, at step {step_num}, privately seen only by {vn_en}, {en_body}")
+            } else {
+                format!("At step {step_num}, privately seen only by {vn_en}, {en_body}")
+            },
+            format!("{step_num}. adımda yalnızca {vn_tr} görürken {tr_body}"),
+        )
     } else {
-        format!("At step {step_num}, {en_body}")
-    };
-    let mut tr_s = if let Some((_, vn_tr)) = viewers {
-        format!("{step_num}. adımda yalnızca {vn_tr} görürken {tr_body}")
-    } else {
-        format!("{step_num}. adımda {tr_body}")
+        (
+            if opts.reported {
+                format!("According to a report, at step {step_num}, {en_body}")
+            } else {
+                format!("At step {step_num}, {en_body}")
+            },
+            format!("{step_num}. adımda {tr_body}"),
+        )
     };
     if opts.reported {
-        en_s = format!("According to a report, {en_s}");
         tr_s = format!("Bir rapora göre {tr_s}");
     }
     (en_s, tr_s, en_pr, tr_pr)
@@ -1928,12 +1936,16 @@ fn render_join_sentence(
             Some("ona"),
         ),
     };
-    let mut en_s = format!("At step {step_num}, {en_b}");
-    let mut tr_s = format!("{step_num}. adımda {tr_b}");
-    if opts.reported {
-        en_s = format!("According to a report, {en_s}");
-        tr_s = format!("Bir rapora göre {tr_s}");
-    }
+    let en_s = if opts.reported {
+        format!("According to a report, at step {step_num}, {en_b}")
+    } else {
+        format!("At step {step_num}, {en_b}")
+    };
+    let tr_s = if opts.reported {
+        format!("Bir rapora göre {step_num}. adımda {tr_b}")
+    } else {
+        format!("{step_num}. adımda {tr_b}")
+    };
     (en_s, tr_s, pr_en, pr_tr)
 }
 
@@ -1956,7 +1968,7 @@ fn render_cond_transition_sentence(
         ("geçir", "geçirilsin"),
         ("taşı", "taşınsın"),
         ("yükselt", "yükseltilsin"),
-        ("güncelle", "güncellensin"),
+        ("getir", "getirilsin"),
     ];
     let vi = if opts.lexical_verbs {
         (opts.verb_seed.wrapping_add(content_key)) % EN_C.len()
@@ -2122,6 +2134,8 @@ fn realize_dag_plan_opts(
 
     let mut owner_of_obj: Vec<u32> = plan.init_owners.clone();
     let mut cur_owner_fact: Vec<u32> = vec![0u32; plan.n_objects];
+    let mut obs_belief_holder: Option<u32> =
+        plan.observer_agent.map(|_| plan.init_owners[plan.primary_obj]);
     let mut obs_belief_fact: Option<u32> = None;
     let mut obs_belief_id: Option<u32> = None;
 
@@ -2329,46 +2343,86 @@ fn realize_dag_plan_opts(
                     unchanged_entity_ids: unchanged,
                 });
 
-                // Update outside observer's belief when this swap is globally visible
+                // Update outside observer's belief when this swap is visible to them.
+                // Uses obs_belief_holder so stale/diverged beliefs stay faithful even after
+                // an unseen private swap followed by a globally visible swap.
                 if commits
-                    && let (Some(obs_ag), Some(pnf)) = (plan.observer_agent, primary_new_fid)
+                    && let Some(obs_ag) = plan.observer_agent
                 {
                     let obs_saw = match asymmetric_viewers {
                         None => true,
                         Some(ids) => ids.contains(&obs_ag),
                     };
                     if obs_saw {
-                        observations.push(ObservationRec {
-                            id: next_obs_id,
-                            step: step_num,
-                            observer_entity_id: obs_ag,
-                            target_event_id: Some(ev_id),
-                            target_fact_id: Some(pnf),
-                            observed_at: TimePoint::Step(step_num),
-                            mode: ObservationMode::Direct,
-                        });
-                        next_obs_id += 1;
-                        let bid = next_belief_id;
-                        next_belief_id += 1;
-                        beliefs.push(BeliefRec {
-                            id: bid,
-                            holder_entity_id: obs_ag,
-                            about_holder_entity_id: None,
-                            about_belief_id: None,
-                            fact_id: pnf,
-                            epistemic: EpistemicStatus::AgentBelief,
-                            source_reliability: SourceReliability::VerifiedReference,
-                            bitemporal: BitemporalSpan {
-                                valid_from: Some(TimePoint::Step(step_num)),
-                                valid_until: None,
-                                recorded_from: Some(TimePoint::Step(step_num)),
-                                recorded_until: None,
-                                supersedes_fact_id: obs_belief_id,
-                                revision_kind: RevisionKind::WorldUpdate,
-                            },
-                        });
-                        obs_belief_fact = Some(pnf);
-                        obs_belief_id = Some(bid);
+                        if let Some(bh) = obs_belief_holder
+                            && (bh == *u || bh == *v)
+                        {
+                            let new_bh = if bh == *u { *v } else { *u };
+                            let bf_fid = match primary_new_fid {
+                                Some(pnf) if owner_of_obj[plan.primary_obj] == new_bh => pnf,
+                                _ => {
+                                    let nfid = next_fact_id;
+                                    next_fact_id += 1;
+                                    facts.push(FactRec {
+                                        id: nfid,
+                                        predicate: "owner".to_owned(),
+                                        subject: obj_base + plan.primary_obj as u32,
+                                        args: vec![(
+                                            "holder".to_owned(),
+                                            SemanticValue::Entity(new_bh),
+                                        )],
+                                        polarity: Polarity::Positive,
+                                        modality: Modality::Actual,
+                                        tense: Tense::Past,
+                                        evidentiality: Evidentiality::Inferred,
+                                        epistemic: EpistemicStatus::AgentBelief,
+                                        source_reliability: SourceReliability::VerifiedReference,
+                                        source_id: None,
+                                        bitemporal: BitemporalSpan {
+                                            valid_from: Some(TimePoint::Step(step_num)),
+                                            valid_until: None,
+                                            recorded_from: Some(TimePoint::Step(step_num)),
+                                            recorded_until: None,
+                                            supersedes_fact_id: obs_belief_fact,
+                                            revision_kind: RevisionKind::WorldUpdate,
+                                        },
+                                    });
+                                    nfid
+                                }
+                            };
+                            observations.push(ObservationRec {
+                                id: next_obs_id,
+                                step: step_num,
+                                observer_entity_id: obs_ag,
+                                target_event_id: Some(ev_id),
+                                target_fact_id: Some(bf_fid),
+                                observed_at: TimePoint::Step(step_num),
+                                mode: ObservationMode::Direct,
+                            });
+                            next_obs_id += 1;
+                            let bid = next_belief_id;
+                            next_belief_id += 1;
+                            beliefs.push(BeliefRec {
+                                id: bid,
+                                holder_entity_id: obs_ag,
+                                about_holder_entity_id: None,
+                                about_belief_id: None,
+                                fact_id: bf_fid,
+                                epistemic: EpistemicStatus::AgentBelief,
+                                source_reliability: SourceReliability::VerifiedReference,
+                                bitemporal: BitemporalSpan {
+                                    valid_from: Some(TimePoint::Step(step_num)),
+                                    valid_until: None,
+                                    recorded_from: Some(TimePoint::Step(step_num)),
+                                    recorded_until: None,
+                                    supersedes_fact_id: obs_belief_id,
+                                    revision_kind: RevisionKind::WorldUpdate,
+                                },
+                            });
+                            obs_belief_holder = Some(new_bh);
+                            obs_belief_fact = Some(bf_fid);
+                            obs_belief_id = Some(bid);
+                        }
                     } else if let Some((holder, about)) = *nested_for
                         && let (Some(bfid), Some(bid)) = (obs_belief_fact, obs_belief_id)
                     {
@@ -2643,6 +2697,74 @@ fn realize_dag_plan_opts(
                     unchanged_entity_ids: Vec::new(),
                 });
                 tags.push("distractor_swap".to_owned());
+                // Globally visible DistractorSwap also updates outside observer's belief when
+                // it moves the agent that obs_ag currently believes holds primary_obj.
+                if let Some(obs_ag) = plan.observer_agent
+                    && let Some(bh) = obs_belief_holder
+                    && (bh == *u || bh == *v)
+                {
+                    let new_bh = if bh == *u { *v } else { *u };
+                    let bf_fid = if owner_of_obj[plan.primary_obj] == new_bh {
+                        cur_owner_fact[plan.primary_obj]
+                    } else {
+                        let nfid = next_fact_id;
+                        next_fact_id += 1;
+                        facts.push(FactRec {
+                            id: nfid,
+                            predicate: "owner".to_owned(),
+                            subject: obj_base + plan.primary_obj as u32,
+                            args: vec![("holder".to_owned(), SemanticValue::Entity(new_bh))],
+                            polarity: Polarity::Positive,
+                            modality: Modality::Actual,
+                            tense: Tense::Past,
+                            evidentiality: Evidentiality::Inferred,
+                            epistemic: EpistemicStatus::AgentBelief,
+                            source_reliability: SourceReliability::VerifiedReference,
+                            source_id: None,
+                            bitemporal: BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: obs_belief_fact,
+                                revision_kind: RevisionKind::WorldUpdate,
+                            },
+                        });
+                        nfid
+                    };
+                    observations.push(ObservationRec {
+                        id: next_obs_id,
+                        step: step_num,
+                        observer_entity_id: obs_ag,
+                        target_event_id: Some(ev_id),
+                        target_fact_id: Some(bf_fid),
+                        observed_at: TimePoint::Step(step_num),
+                        mode: ObservationMode::Direct,
+                    });
+                    next_obs_id += 1;
+                    let bid = next_belief_id;
+                    next_belief_id += 1;
+                    beliefs.push(BeliefRec {
+                        id: bid,
+                        holder_entity_id: obs_ag,
+                        about_holder_entity_id: None,
+                        about_belief_id: None,
+                        fact_id: bf_fid,
+                        epistemic: EpistemicStatus::AgentBelief,
+                        source_reliability: SourceReliability::VerifiedReference,
+                        bitemporal: BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(step_num)),
+                            valid_until: None,
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: obs_belief_id,
+                            revision_kind: RevisionKind::WorldUpdate,
+                        },
+                    });
+                    obs_belief_holder = Some(new_bh);
+                    obs_belief_fact = Some(bf_fid);
+                    obs_belief_id = Some(bid);
+                }
                 let ue = &entities[*u as usize].canonical;
                 let ve = &entities[*v as usize].canonical;
                 let ut = &entities[*u as usize].aliases[0];
@@ -4049,7 +4171,9 @@ pub fn build_dag_first_world_group_with_variance(
         reported,
     };
 
-    // Optional anti-recency tail swap: non-interfering swap between two active agents NOT holding primary_obj.
+    // Optional anti-recency tail swaps calibrated to exact equilibrium (0: 50%, 1: 25%, 2: 25%):
+    // keeps P(final carrier in last swap) near 0.50 (2/4 uniform for 4 active agents) so neither
+    // positive recency (pick_last) nor inverse recency (elim_last) creates a shortcut.
     if variance.anti_recency_tail_swaps
         && matches!(
             plan.topology,
@@ -4067,14 +4191,38 @@ pub fn build_dag_first_world_group_with_variance(
         };
         let idle_active: Vec<u32> = (0..hi).filter(|&a| a != fc).collect();
         if idle_active.len() >= 2 {
-            let i0 = rng_min.gen_range_usize(idle_active.len());
-            let i1 = (i0 + 1 + rng_min.gen_range_usize(idle_active.len() - 1)) % idle_active.len();
-            let (u, v) = if rng_min.gen_bool() {
-                (idle_active[i0], idle_active[i1])
-            } else {
-                (idle_active[i1], idle_active[i0])
+            let tail_roll = rng_min.gen_range_usize(4);
+            let k_tail = match tail_roll {
+                0 | 1 => 0usize, // 50%: final carrier remains in last swap (exact 2/4 uniform equilibrium)
+                2 => 1usize,     // 25%: 1 non-carrier tail swap
+                _ => 2usize,     // 25%: 2 non-carrier tail swaps (breaks 2nd-to-last shortcut too)
             };
-            plan.steps.push(DagStep::DistractorSwap { u, v });
+            let mut prev_pair: Option<(u32, u32)> = None;
+            for _ in 0..k_tail {
+                let mut i0 = rng_min.gen_range_usize(idle_active.len());
+                let mut i1 =
+                    (i0 + 1 + rng_min.gen_range_usize(idle_active.len() - 1)) % idle_active.len();
+                let (mut u, mut v) = if rng_min.gen_bool() {
+                    (idle_active[i0], idle_active[i1])
+                } else {
+                    (idle_active[i1], idle_active[i0])
+                };
+                if idle_active.len() >= 3
+                    && let Some((pu, pv)) = prev_pair
+                    && ((u == pu && v == pv) || (u == pv && v == pu))
+                {
+                    i0 = (i0 + 1) % idle_active.len();
+                    i1 = (i0 + 1 + rng_min.gen_range_usize(idle_active.len() - 1))
+                        % idle_active.len();
+                    u = idle_active[i0];
+                    v = idle_active[i1];
+                    if rng_min.gen_bool() {
+                        std::mem::swap(&mut u, &mut v);
+                    }
+                }
+                prev_pair = Some((u, v));
+                plan.steps.push(DagStep::DistractorSwap { u, v });
+            }
         }
     }
 

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "pack_version": "stage2d_v1",
+  "seed": 2027,
+  "all_families_count": 48,
+  "masked_view_count": 12,
+  "stage2d_curriculum_count": 120,
+  "compound_ood_train": 121,
+  "compound_ood_eval": 30,
+  "all_episode_compound_overlap": 0
+}

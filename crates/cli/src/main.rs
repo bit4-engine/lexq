@@ -25,7 +25,7 @@ use lexq_gen::{
     write_episodes_jsonl_file,
 };
 use lexq_gen::curriculum::{
-    CurriculumMixRatios, CurriculumSpec, SyntacticStyle, TopologyKind,
+    CurriculumMixRatios, CurriculumSpec, SyntacticStyle, TopologyKind, VarianceControls,
     build_dag_first_world_group, generate_curriculum_episodes, verify_plan_minimality,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
@@ -2918,12 +2918,13 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
 fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-fixture-pack --out-dir DIR [--seed N]",
+        "Usage: lexq-cli episode-fixture-pack --out-dir DIR [--seed N] [--stage2d]",
     ) {
         return rc;
     }
     let mut out_dir = PathBuf::from("./fixtures/world_episode_v1");
     let mut seed = 2026u64;
+    let mut stage2d = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2942,6 +2943,10 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
                 };
                 seed = v;
                 i += 2;
+            }
+            "--stage2d" => {
+                stage2d = true;
+                i += 1;
             }
             other => {
                 eprintln!("unknown episode-fixture-pack flag: {other}");
@@ -2988,6 +2993,92 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
     let _ = write_lxep_file(&ood_dir.join("train.lxep"), &train_ood);
     let _ = write_episodes_jsonl_file(&ood_dir.join("eval_ood.jsonl"), &eval_ood, Compression::None);
     let _ = write_lxep_file(&ood_dir.join("eval_ood.lxep"), &eval_ood);
+
+    let sig_of = |ep: &WorldEpisode| -> Vec<String> {
+        let mut s = ep.compound_tags.clone();
+        s.sort();
+        s.dedup();
+        s
+    };
+    let tr_all_sigs: std::collections::BTreeSet<Vec<String>> = train_ood.iter().map(sig_of).collect();
+    let ev_all_sigs: std::collections::BTreeSet<Vec<String>> = eval_ood.iter().map(sig_of).collect();
+    let all_ep_overlap = tr_all_sigs.intersection(&ev_all_sigs).count();
+
+    if stage2d {
+        assert_eq!(
+            all_ep_overlap, 0,
+            "stage2d pack requires zero ALL-episode compound signature overlap"
+        );
+        let s2d_spec = CurriculumSpec {
+            seed,
+            count: 120,
+            target_depth_min: 2,
+            target_depth_max: 6,
+            distractor_count: 2,
+            mix: CurriculumMixRatios {
+                targeted_ratio: 0.0,
+                exploration_ratio: 1.0,
+                replay_ratio: 0.0,
+            },
+            variance: VarianceControls {
+                syntactic_styles: SyntacticStyle::ALL.to_vec(),
+                lexical_verb_diversity: true,
+                epistemic_rate: 0.5,
+                allow_asymmetric_visibility: true,
+                allow_reported_evidentiality: true,
+                counterfactual_rate: 1.0,
+                counterfactual_kinds: vec![
+                    ContrastKind::PolarityFlip,
+                    ContrastKind::ModalityFlip,
+                    ContrastKind::RoleSwap,
+                ],
+                emit_paraphrase_sibling: true,
+                emit_order_permutation_sibling: true,
+                emit_equifinal_sibling: true,
+                anti_recency_tail_swaps: true,
+                ..VarianceControls::default()
+            },
+            ..CurriculumSpec::default()
+        };
+        let (s2d_eps, s2d_rep) = generate_curriculum_episodes(&s2d_spec);
+        assert_eq!(s2d_rep.audit_failed, 0, "stage2d curriculum audit failed");
+        let _ = write_episodes_jsonl_file(
+            &out_dir.join("stage2d_curriculum.jsonl"),
+            &s2d_eps,
+            Compression::None,
+        );
+        if let Err(e) = write_lxep_file(&out_dir.join("stage2d_curriculum.lxep"), &s2d_eps) {
+            eprintln!("write stage2d_curriculum.lxep failed: {e}");
+            return ExitCode::from(3);
+        }
+
+        let split_audit = format!(
+            "{{\n  \"seed\": {seed},\n  \"train_episodes\": {},\n  \"eval_episodes\": {},\n  \"train_groups\": {},\n  \"eval_groups\": {},\n  \"train_compound_sigs\": {},\n  \"eval_compound_sigs\": {},\n  \"atomic_tags_in_eval\": {},\n  \"atomic_tags_covered_in_train\": {},\n  \"group_overlap\": {},\n  \"compound_overlap\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap}\n}}\n",
+            rep.train_episodes,
+            rep.eval_episodes,
+            rep.train_groups,
+            rep.eval_groups,
+            rep.train_compound_sigs,
+            rep.eval_compound_sigs,
+            rep.atomic_tags_in_eval,
+            rep.atomic_tags_covered_in_train,
+            rep.group_overlap,
+            rep.compound_overlap,
+        );
+        let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
+
+        let manifest = format!(
+            "{{\n  \"schema_version\": 1,\n  \"pack_version\": \"stage2d_v1\",\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"stage2d_curriculum_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap}\n}}\n",
+            all_eps.len(),
+            sample12.len(),
+            s2d_eps.len(),
+            rep.train_episodes,
+            rep.eval_episodes,
+        );
+        let _ = fs::write(out_dir.join("manifest.json"), manifest);
+        print!("{split_audit}");
+        return ExitCode::from(0);
+    }
 
     let split_audit = format!(
         "{{\n  \"seed\": {seed},\n  \"train_episodes\": {},\n  \"eval_episodes\": {},\n  \"train_groups\": {},\n  \"eval_groups\": {},\n  \"train_compound_sigs\": {},\n  \"eval_compound_sigs\": {},\n  \"atomic_tags_in_eval\": {},\n  \"atomic_tags_covered_in_train\": {},\n  \"group_overlap\": {},\n  \"compound_overlap\": {}\n}}\n",

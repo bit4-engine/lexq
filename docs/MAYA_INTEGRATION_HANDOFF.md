@@ -7,9 +7,36 @@ Full schema details live in [WORLD_EPISODE_INTEGRATION_SPEC.md](WORLD_EPISODE_IN
 
 ---
 
-## 1. Frozen Fixture Pack (`fixtures/world_episode_v1/`) — SHA-256 Lock
+## 1. Fixture Packs & SHA-256 Locks
 
-Verified independently by `scripts/verify_world_episodes_independent.py` (`519/519` episodes re-simulated from scratch in pure Python, zero shared Rust logic):
+> **Recommended for Stage 2D / MAYA:** Use **`fixtures/world_episode_stage2d_v1/`** (`all_episode_compound_overlap = 0` across every root + sibling, calibrated `anti_recency_tail_swaps`, dynamic `obs_belief_holder` tracking across post-private swaps, all 6 syntactic styles, `order_perm` + `equifinal`). `fixtures/world_episode_v1/` is kept frozen and untouched for legacy v1 backward compatibility (its older `compound_ood` split predates sibling tag inheritance and retains 5 legacy sibling compound-signature overlaps).
+
+### 1.1 Clean Stage 2D Pack (`fixtures/world_episode_stage2d_v1/`)
+
+Verified independently by `scripts/verify_world_episodes_independent.py` (`988/988` total episodes across both packs + fresh audits re-simulated in pure Python, zero shared Rust logic):
+
+| File | SHA-256 |
+|---|---|
+| `manifest.json` | `306332ed8a2e844693d555df28a8259e4edae249822528fc4c9f77907075c8af` |
+| `all_families.jsonl` | `432fcd08872768b296122545de828cde32d2fa8453673e80fa665a4868e1b078` |
+| `all_families.lxep` | `f9a3869085c3f9e76ef7f11b0fa1506288b7b7a68745567d5cc5c377b09aefe8` |
+| `stage2d_curriculum.jsonl` | `83872df99ffbe080a812cb7a911650289400aa04249210c581b464557a59244f` |
+| `stage2d_curriculum.lxep` | `23d7a663ff53bc788c555ad7a2397f1dc2177d4532e0015934b9951f635ce2a8` |
+| `masked_views/surfaces_only.jsonl` | `3dba002b78a3fdf670e96cc25b973d2f8707a94117ddaa6e16c78b435030dcba` |
+| `masked_views/surfaces_and_spans.jsonl` | `6ac81fe57882a1446d2336f044e7b57a5800b2de467d78c5e89be7be16a38736` |
+| `masked_views/surfaces_and_outcomes.jsonl` | `726eb944eaa9d7a11d659001bb2230de14a0d31a37e6fb2efcf5b007334d5a8b` |
+| `masked_views/hide_events.jsonl` | `46c8cace2674642eb5fd28d223b03f3458eb72432f53ae3e35e37c638ad63dae` |
+| `compound_ood/train.jsonl` | `4adab1eedb4cc7b976dfadf3845d0295b769bde45a3f33a6c013e3d8c97716ab` |
+| `compound_ood/train.lxep` | `5922fb7ee392badf300959b69c5e5bcde41822f01d3048ccd6cc94ba6525a3da` |
+| `compound_ood/eval_ood.jsonl` | `f52677e6ea02569803a2ecb4bbfcb82efe4d0f68a8e9a172cc6a92637a608010` |
+| `compound_ood/eval_ood.lxep` | `c2b73082bb1eb81d7069e9f6ff7c0993b30682d3e3a8f11980da0e74926ab462` |
+| `compound_ood/split_audit.json` | `ed72642ffb278cad8c383e336848ccffc88a0536060b7edcbda07cd0fd298e95` |
+
+Stage 2D Compound OOD guarantees: `train = 60 groups` (`121` episodes), `eval_ood = 19 groups` (`30` episodes), `group_overlap = 0`, `compound_overlap = 0`, **`all_episode_compound_overlap = 0`**, `32/32` root atomic tags (`37` total incl. sibling tags) covered in train.
+
+### 1.2 Frozen Legacy Fixture Pack (`fixtures/world_episode_v1/`) — Untouched SHA-256 Lock
+
+Verified independently by `scripts/verify_world_episodes_independent.py` (all 12 SHA-256 checksums preserved verbatim):
 
 | File | SHA-256 |
 |---|---|

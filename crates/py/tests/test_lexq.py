@@ -443,6 +443,44 @@ def test_world_episode_fixture_pack_integrity() -> None:
     assert tr_s.isdisjoint(ev_s), "compound signature overlap in compound_ood fixture"
     assert ev_t.issubset(tr_t), f"unseen atomic tags in eval_ood: {ev_t - tr_t}"
 
+    # Verify clean versioned Stage 2D fixture pack (zero ALL-episode sibling sig overlap)
+    s2d = Path(__file__).resolve().parents[3] / "fixtures" / "world_episode_stage2d_v1"
+    assert s2d.is_dir(), f"stage2d fixture pack missing: {s2d}"
+    s2d_manifest = json.loads((s2d / "manifest.json").read_text(encoding="utf-8"))
+    assert s2d_manifest["pack_version"] == "stage2d_v1"
+    assert s2d_manifest["all_episode_compound_overlap"] == 0
+    for stem in ("all_families", "stage2d_curriculum"):
+        j_rows = [json.loads(line) for line in (s2d / f"{stem}.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        with lexq.open_episode_shard(s2d / f"{stem}.lxep") as sh:
+            assert len(sh) == len(j_rows)
+            for i, j_ep in enumerate(j_rows):
+                assert sh[i] == j_ep
+                assert lexq.audit_episode(j_ep)["ok"] is True
+                for ev in j_ep["events"]:
+                    vis = ev["visibility"]
+                    if vis["kind"] == "agents":
+                        assert isinstance(vis.get("ids"), list) and len(vis["ids"]) > 0
+
+    def load_all_sigs(p: Path) -> tuple[set[str], set[tuple[str, ...]], set[str]]:
+        groups: set[str] = set()
+        sigs: set[tuple[str, ...]] = set()
+        tags: set[str] = set()
+        with lexq.open_episode_shard(p) as sh:
+            for i in range(len(sh)):
+                ep = sh[i]
+                assert lexq.audit_episode(ep)["ok"] is True
+                groups.add(ep["episode_group_id"])
+                t_sorted = tuple(sorted(set(ep["compound_tags"])))
+                sigs.add(t_sorted)
+                tags.update(t_sorted)
+        return groups, sigs, tags
+
+    s2_tr_g, s2_tr_s, s2_tr_t = load_all_sigs(s2d / "compound_ood" / "train.lxep")
+    s2_ev_g, s2_ev_s, s2_ev_t = load_all_sigs(s2d / "compound_ood" / "eval_ood.lxep")
+    assert s2_tr_g.isdisjoint(s2_ev_g), "group overlap in stage2d compound_ood"
+    assert s2_tr_s.isdisjoint(s2_ev_s), "ALL-episode compound sig overlap in stage2d compound_ood"
+    assert s2_ev_t.issubset(s2_tr_t), f"unseen atomic tags in stage2d eval_ood: {s2_ev_t - s2_tr_t}"
+
 
 def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
     spec = {

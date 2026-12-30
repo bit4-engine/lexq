@@ -732,11 +732,11 @@ def run_shortcut_audit_gate() -> dict[str, Any]:
         f"cf=0 ConditionalGate collapsed to {cg_root_vals}"
     )
 
-    # B2. Swap/Join anti_recency_tail_swaps at d=0 must crush last-swap recency
+    # B2. Swap/Join anti_recency_tail_swaps at d=0 must hit equilibrium (no positive AND no inverse shortcut)
     ar_eps, _ = lexq.generate_curriculum_episodes(
         {
             "seed": 9003,
-            "count": 240,
+            "count": 400,
             "topologies": ["linear_chain", "cycle_return", "nested_epistemic"],
             "target_depth_min": 2,
             "target_depth_max": 6,
@@ -745,19 +745,89 @@ def run_shortcut_audit_gate() -> dict[str, Any]:
             "variance": {"counterfactual_rate": 0.0, "anti_recency_tail_swaps": True},
         }
     )
+    en_of_ar = lambda e: next(s["text"] for s in e["surfaces"] if s["lang"] == "en")
     ar_hits = 0
     ar_tot = 0
+    ar_pick_ok = 0
+    ar_elim_ok = 0
+    ar_elim_tot = 0
+    ar_rows: list[tuple[dict[str, Any], set[str]]] = []
     for ep in ar_eps:
         sws = [ev for ev in ep["events"] if ev["relation"] == "swap" and ev["commits_world_state"]]
-        if sws:
-            ua = _event_role(sws[-1], "agent_a")["value"]
-            ub = _event_role(sws[-1], "agent_b")["value"]
-            nms = {en["canonical"] for en in ep["entities"] if en["id"] in (ua, ub)}
-            if ep["queries"][0]["expected_answer"] in nms:
-                ar_hits += 1
-            ar_tot += 1
+        if not sws:
+            continue
+        ua = _event_role(sws[-1], "agent_a")["value"]
+        ub = _event_role(sws[-1], "agent_b")["value"]
+        last_nms = {en["canonical"] for en in ep["entities"] if en["id"] in (ua, ub)}
+        ans = ep["queries"][0]["expected_answer"]
+        if ans in last_nms:
+            ar_hits += 1
+        ar_tot += 1
+        # Uniform random pick among last-swap actors (expected value = P(ans in last) / 2)
+        last_list = sorted(last_nms)
+        if last_list[int(ep["episode_id"]) % len(last_list)] == ans:
+            ar_pick_ok += 1
+        # Inverse-recency classifier: eliminate last-swap actors, pick among remaining person entities
+        rem = sorted(
+            en["canonical"]
+            for en in ep["entities"]
+            if en["kind"] == "person" and en["canonical"] not in last_nms
+        )
+        if rem:
+            if rem[int(ep["episode_id"]) % len(rem)] == ans:
+                ar_elim_ok += 1
+            ar_elim_tot += 1
+        ar_rows.append((ep, last_nms))
     ar_last_swap_rate = ar_hits / max(1, ar_tot)
-    assert ar_last_swap_rate <= 0.10, f"anti_recency last-swap rate too high: {ar_last_swap_rate}"
+    ar_pick_last_acc = ar_pick_ok / max(1, ar_tot)
+    ar_elim_last_acc = ar_elim_ok / max(1, ar_elim_tot)
+
+    def ar_cand_feats(ep, p, last_nms):
+        text = en_of_ar(ep)
+        name = p["canonical"]
+        all_names = [x["canonical"] for x in ep["entities"] if x["kind"] == "person"]
+        step_sents = [s.strip() for s in text.split(". ") if s.strip() and not s.strip().startswith("Initially")]
+        occ = [m.start() for m in re.finditer(r"\b" + re.escape(name) + r"\b", text)]
+        slot_last = 0
+        for st in step_sents:
+            found = sorted((m.start(), nm) for nm in all_names for m in [re.search(r"\b" + re.escape(nm) + r"\b", st)] if m)
+            nms = [nm for _, nm in found]
+            if name in nms:
+                slot_last = nms.index(name) + 1
+        in_last = 1.0 if name in last_nms else 0.0
+        return {
+            "in_last": in_last,
+            "not_in_last": 1.0 - in_last,
+            "last_pos": (occ[-1] / max(1, len(text))) if occ else -1.0,
+            "cnt": len(occ) / 10.0,
+            "slot2": 1.0 if slot_last == 2 else 0.0,
+        }
+
+    ar_split = int(0.8 * len(ar_rows))
+    X_art, y_art = [], []
+    for ep, lnms in ar_rows[:ar_split]:
+        ans = ep["queries"][0]["expected_answer"]
+        for p in ep["entities"]:
+            if p["kind"] == "person":
+                X_art.append(ar_cand_feats(ep, p, lnms))
+                y_art.append(1 if p["canonical"] == ans else 0)
+    w_ar, b_ar = train_logreg(X_art, y_art, epochs=15, lr=0.35)
+    ar_lin_ok = 0
+    for ep, lnms in ar_rows[ar_split:]:
+        ps = [p for p in ep["entities"] if p["kind"] == "person"]
+        pred = max(ps, key=lambda p: b_ar + sum(w_ar[k] * v for k, v in ar_cand_feats(ep, p, lnms).items()))["canonical"]
+        if pred == ep["queries"][0]["expected_answer"]:
+            ar_lin_ok += 1
+    ar_linear_ranker_acc = ar_lin_ok / max(1, len(ar_rows) - ar_split)
+
+    assert 0.35 <= ar_last_swap_rate <= 0.65, (
+        f"anti_recency last-swap rate out of equilibrium [0.35, 0.65]: {ar_last_swap_rate}"
+    )
+    assert ar_pick_last_acc <= 0.35, f"anti_recency pick_last_acc too high: {ar_pick_last_acc}"
+    assert ar_elim_last_acc <= 0.38, f"anti_recency elim_last_acc too high: {ar_elim_last_acc}"
+    assert ar_linear_ranker_acc <= 0.50, (
+        f"anti_recency linear_ranker_acc too high: {ar_linear_ranker_acc} (w={dict(w_ar)})"
+    )
 
     # B3. Position/slot linear candidate ranker (d=2) across all 5 swap topologies
     def cand_feats(ep, p):
@@ -869,6 +939,10 @@ def run_shortcut_audit_gate() -> dict[str, Any]:
         "cg_roots_only_values": sorted(cg_root_vals),
         "swap_order_blind_degree_acc": round(deg_acc, 4),
         "anti_recency_d0_last_swap_rate": round(ar_last_swap_rate, 4),
+        "anti_recency_d0_pick_last_acc": round(ar_pick_last_acc, 4),
+        "anti_recency_d0_elim_last_acc": round(ar_elim_last_acc, 4),
+        "anti_recency_d0_linear_ranker_acc": round(ar_linear_ranker_acc, 4),
+        "anti_recency_d0_w_in_last": round(w_ar["in_last"], 4),
         "pos_slot_ranker_d2": pos_slot_accs,
         "equifinal_topologies_covered": sorted(eq_topos),
         "order_perm_pairs": len(ord_pairs),
@@ -944,6 +1018,60 @@ def main() -> int:
     assert tr_g.isdisjoint(ev_g), "group overlap in compound_ood"
     assert tr_s.isdisjoint(ev_s), "compound overlap in compound_ood"
     assert ev_t.issubset(tr_t), f"unseen atomic tags: {ev_t - tr_t}"
+
+    # 1b. Clean versioned Stage 2D fixture pack (ALL-episode sibling sig overlap == 0)
+    s2d_fx = ROOT / "fixtures" / "world_episode_stage2d_v1"
+    assert s2d_fx.is_dir(), f"missing Stage 2D fixture pack: {s2d_fx}"
+    checked_total += verify_pair(s2d_fx / "all_families.jsonl", s2d_fx / "all_families.lxep")
+    checked_total += verify_pair(
+        s2d_fx / "stage2d_curriculum.jsonl", s2d_fx / "stage2d_curriculum.lxep"
+    )
+    checked_total += verify_pair(
+        s2d_fx / "compound_ood" / "train.jsonl", s2d_fx / "compound_ood" / "train.lxep"
+    )
+    checked_total += verify_pair(
+        s2d_fx / "compound_ood" / "eval_ood.jsonl", s2d_fx / "compound_ood" / "eval_ood.lxep"
+    )
+    s2d_curr_rows = [
+        json.loads(ln)
+        for ln in (s2d_fx / "stage2d_curriculum.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    verify_fresh_batch_invariants(s2d_curr_rows, "stage2d_fixture_curriculum")
+    verify_counterfactual_surfaces(s2d_curr_rows, "stage2d_fixture_curriculum", check_semantics=True)
+
+    for mv_name in (
+        "surfaces_only.jsonl",
+        "surfaces_and_spans.jsonl",
+        "surfaces_and_outcomes.jsonl",
+        "hide_events.jsonl",
+    ):
+        p = s2d_fx / "masked_views" / mv_name
+        rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 12
+        for r in rows:
+            assert r["schema_version"] == 1 and r["surfaces"]
+
+    def load_all_ep_meta(lp: Path) -> tuple[set[str], set[tuple[str, ...]], set[str]]:
+        groups: set[str] = set()
+        sigs: set[tuple[str, ...]] = set()
+        tags: set[str] = set()
+        with lexq.open_episode_shard(lp) as sh:
+            for i in range(len(sh)):
+                ep = sh[i]
+                groups.add(ep["episode_group_id"])
+                ts = tuple(sorted(set(ep["compound_tags"])))
+                sigs.add(ts)
+                tags.update(ts)
+        return groups, sigs, tags
+
+    s2_tr_g, s2_tr_s, s2_tr_t = load_all_ep_meta(s2d_fx / "compound_ood" / "train.lxep")
+    s2_ev_g, s2_ev_s, s2_ev_t = load_all_ep_meta(s2d_fx / "compound_ood" / "eval_ood.lxep")
+    assert s2_tr_g.isdisjoint(s2_ev_g), "group overlap in stage2d compound_ood"
+    assert s2_tr_s.isdisjoint(s2_ev_s), (
+        f"ALL-episode sibling sig overlap in stage2d compound_ood: {s2_tr_s & s2_ev_s}"
+    )
+    assert s2_ev_t.issubset(s2_tr_t), f"unseen atomic tags in stage2d: {s2_ev_t - s2_tr_t}"
 
     # 2. Thread-count invariance (RAYON_NUM_THREADS=1 vs 8) & CLI determinism
     with tempfile.TemporaryDirectory(prefix="lexq_indep_") as td:
@@ -1117,6 +1245,8 @@ def main() -> int:
         "compound_ood/split_audit.json",
     ]
     hashes = {rel: sha256_file(FIXTURES / rel) for rel in fixture_files}
+    stage2d_files = fixture_files + ["stage2d_curriculum.jsonl", "stage2d_curriculum.lxep"]
+    s2d_hashes = {rel: sha256_file(s2d_fx / rel) for rel in stage2d_files}
     print(
         json.dumps(
             {
@@ -1131,8 +1261,13 @@ def main() -> int:
                 "compound_ood_train_groups": len(tr_g),
                 "compound_ood_eval_groups": len(ev_g),
                 "compound_ood_atomic_tags": len(ev_t),
+                "stage2d_ood_all_ep_overlap": len(s2_tr_s & s2_ev_s),
+                "stage2d_ood_train_groups": len(s2_tr_g),
+                "stage2d_ood_eval_groups": len(s2_ev_g),
+                "stage2d_ood_atomic_tags": len(s2_ev_t),
                 "curriculum_replay_from_forgetting": curr_rep["replay_from_forgetting_episodes"],
                 "fixture_sha256": hashes,
+                "stage2d_fixture_sha256": s2d_hashes,
             },
             indent=2,
         )

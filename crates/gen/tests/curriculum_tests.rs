@@ -1026,6 +1026,10 @@ fn all_11_fixes_grammar_cond_join_roles_mid_state_tr_antirecency_and_coverage() 
                 && !en.contains("were bartered the items"),
             "ungrammatical EN inverted: {en}"
         );
+        assert!(
+            !en.contains("According to a report, At step"),
+            "capitalized 'At step' after comma in EN reported evidentiality: {en}"
+        );
         let en_s = ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
         if en_s.style_tags.iter().any(|t| t == "passive" || t == "inverted") {
             assert!(
@@ -1117,4 +1121,86 @@ fn all_11_fixes_grammar_cond_join_roles_mid_state_tr_antirecency_and_coverage() 
         assert!(eq_found, "expected equifinal sibling on {}", topo.as_str());
         assert!(ord_d2_found, "expected d==2 order_perm sibling on {}", topo.as_str());
     }
+
+    // 7. Calibrated anti_recency_tail_swaps equilibrium (no positive AND no inverse recency shortcut)
+    let ar_spec = CurriculumSpec {
+        seed: 9003,
+        count: 400,
+        topologies: vec![
+            TopologyKind::LinearChain,
+            TopologyKind::CycleReturn,
+            TopologyKind::NestedEpistemic,
+        ],
+        target_depth_min: 2,
+        target_depth_max: 6,
+        distractor_count: 0,
+        mix: lexq_gen::curriculum::CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            counterfactual_rate: 0.0,
+            anti_recency_tail_swaps: true,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (ar_eps, ar_rep) = generate_curriculum_episodes(&ar_spec);
+    assert_eq!(ar_rep.audit_failed, 0);
+    let mut ar_hits = 0usize;
+    let mut ar_tot = 0usize;
+    let mut ar_elim_ok = 0usize;
+    let mut ar_elim_tot = 0usize;
+    for ep in &ar_eps {
+        let Some(last_sw) = ep
+            .events
+            .iter()
+            .rev()
+            .find(|ev| ev.relation == "swap" && ev.commits_world_state)
+        else {
+            continue;
+        };
+        let ua = match last_sw.roles.iter().find(|(k, _)| k == "agent_a").map(|(_, v)| v) {
+            Some(lexq_core::episode::SemanticValue::Entity(id)) => *id,
+            _ => continue,
+        };
+        let ub = match last_sw.roles.iter().find(|(k, _)| k == "agent_b").map(|(_, v)| v) {
+            Some(lexq_core::episode::SemanticValue::Entity(id)) => *id,
+            _ => continue,
+        };
+        let ans = ep.queries[0].expected_answer.as_deref().unwrap_or("");
+        let in_last = ep
+            .entities
+            .iter()
+            .any(|en| (en.id == ua || en.id == ub) && en.canonical == ans);
+        if in_last {
+            ar_hits += 1;
+        }
+        ar_tot += 1;
+        // Inverse-recency classifier: eliminate last-swap actors and pick uniformly among remaining
+        let rem: Vec<&str> = ep
+            .entities
+            .iter()
+            .filter(|en| en.kind == "person" && en.id != ua && en.id != ub)
+            .map(|en| en.canonical.as_str())
+            .collect();
+        if !rem.is_empty() {
+            let pick = rem[ep.episode_id as usize % rem.len()];
+            if pick == ans {
+                ar_elim_ok += 1;
+            }
+            ar_elim_tot += 1;
+        }
+    }
+    let last_rate = (ar_hits as f64) / (ar_tot.max(1) as f64);
+    let elim_acc = (ar_elim_ok as f64) / (ar_elim_tot.max(1) as f64);
+    assert!(
+        (0.35..=0.65).contains(&last_rate),
+        "anti_recency last-swap rate drifted out of equilibrium: {last_rate:.4}"
+    );
+    assert!(
+        elim_acc <= 0.38,
+        "anti_recency inverse-recency elim_last_acc too high: {elim_acc:.4}"
+    );
 }
