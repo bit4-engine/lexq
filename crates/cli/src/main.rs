@@ -11,21 +11,23 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use lexq_core::{
-    Compression, CurriculumProfile, Domain, FamilyId, GenMode, KnowledgePack, Lang, OutputFormat,
-    PackError, PackSplit, SplitMix64, approx_tokens, prompt_fingerprint,
+    Compression, ContrastKind, CurriculumProfile, Domain, EpisodeSplitMode, EpisodeViewMask,
+    FamilyId, GenMode, KnowledgePack, Lang, OutputFormat, PackError, PackSplit, QueryKind,
+    SplitMix64, WorldEpisode, approx_tokens, prompt_fingerprint,
 };
 use lexq_gen::{
-    AuditConfig, FilterConfig, GenerateConfig, LessonConfig, PackGenIndex,
-    audit_dataset_with_mode_lang, collect_prompt_fingerprints, filter_dataset, format_sample,
-    generate_batch_with_pack, generate_batch_with_pack_and_index,
-    generate_lesson_batch_with_pack_and_index, generate_lesson_stream_with_pack_and_index,
-    generate_stream_with_pack,
+    AuditConfig, EpisodeFamily, EpisodeGenConfig, FilterConfig, GenerateConfig, LessonConfig,
+    PackGenIndex, audit_dataset_with_mode_lang, collect_prompt_fingerprints, filter_dataset,
+    format_sample, generate_batch_with_pack, generate_batch_with_pack_and_index,
+    generate_episode_batch, generate_episode_stream, generate_lesson_batch_with_pack_and_index,
+    generate_lesson_stream_with_pack_and_index, generate_stream_with_pack, read_episodes_file,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
-    LexqErrorKind, NliLabel, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
-    diagnose_and_coach_lang, parse_json_bytes, score_lexq_steps_lang, verify_bytes,
-    verify_bytes_lang, verify_with_steps, verify_with_steps_lang, write_json_str,
+    LexqErrorKind, NliLabel, SemanticIsoOptions, VariantEval, VerifierSpec, VerifyScratch,
+    audit_world_episode, compute_grpo_reward_for_spec, diagnose_and_coach_lang, parse_json_bytes,
+    score_lexq_steps_lang, score_twin_probe, verify_bytes, verify_bytes_lang,
+    verify_semantic_state_isomorphic, verify_with_steps, verify_with_steps_lang, write_json_str,
 };
 
 fn main() -> ExitCode {
@@ -48,6 +50,9 @@ fn main() -> ExitCode {
         "coach" => cmd_coach(&args[1..]),
         "eval-set" => cmd_eval_set(&args[1..]),
         "eval-score" => cmd_eval_score(&args[1..]),
+        "episode-gen" => cmd_episode_gen(&args[1..]),
+        "episode-audit" => cmd_episode_audit(&args[1..]),
+        "episode-eval" => cmd_episode_eval(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage();
@@ -72,7 +77,10 @@ fn print_usage() {
            audit     Audit generated JSONL or JSONL.zst shard integrity, dedup, and verification\n  \
            coach     Run zero-token-leak Diagnostic Tutor on a response + VerifierSpec\n  \
            eval-set  Generate a fixed held-out JSONL benchmark suite across families\n  \
-           eval-score Score model predictions JSONL against an eval-set and print OOD breakdown"
+           eval-score Score model predictions JSONL against an eval-set and print OOD breakdown\n  \
+           episode-gen   Generate architecture-agnostic WorldEpisode records (JSONL / .lxep)\n  \
+           episode-audit Audit WorldEpisode .jsonl, .jsonl.zst, or .lxep integrity\n  \
+           episode-eval  Evaluate semantic state predictions via anchored isomorphism & Twin Probe"
     );
 }
 
@@ -1901,5 +1909,441 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
     }
     out.push_str("}}");
     println!("{out}");
+    ExitCode::from(0)
+}
+
+fn parse_episode_view(s: &str) -> Option<EpisodeViewMask> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "full" => Some(EpisodeViewMask::FULL),
+        "surfaces_only" => Some(EpisodeViewMask::SURFACES_ONLY),
+        "surfaces_outcomes" | "surfaces_and_outcomes" => Some(EpisodeViewMask::SURFACES_AND_OUTCOMES),
+        "surfaces_spans" | "surfaces_and_spans" => Some(EpisodeViewMask::SURFACES_AND_SPANS),
+        "hide_events" | "surfaces_and_states_hide_events" => {
+            Some(EpisodeViewMask::SURFACES_AND_STATES_HIDE_EVENTS)
+        }
+        _ => None,
+    }
+}
+
+fn parse_episode_split_mode(s: &str) -> Option<EpisodeSplitMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "group" | "group_random" => Some(EpisodeSplitMode::GroupRandom),
+        "compound_ood" | "mcd" => Some(EpisodeSplitMode::CompoundOod),
+        _ => None,
+    }
+}
+
+fn load_episodes_from_path(path: &std::path::Path) -> Result<Vec<WorldEpisode>, String> {
+    read_episodes_file(path)
+}
+
+fn cmd_episode_gen(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli episode-gen [--count N] [--out-dir DIR] [--format jsonl|lxep|both] [--compress zstd|none] [--families f1,f2] [--split all|train|eval] [--split-mode group|compound_ood] [--view full|surfaces_only|surfaces_outcomes|surfaces_spans|hide_events] [--no-contrasts] [--pack PATH] [--seed N] [--shard N]",
+    ) {
+        return rc;
+    }
+    let mut cfg = EpisodeGenConfig::default();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut format = String::new();
+    let mut compress = Compression::None;
+    let mut pack_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--count" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --count");
+                    return ExitCode::from(2);
+                };
+                cfg.count = v;
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                cfg.seed = v;
+                i += 2;
+            }
+            "--shard" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("invalid --shard");
+                    return ExitCode::from(2);
+                };
+                cfg.shard_id = v;
+                i += 2;
+            }
+            "--out-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --out-dir");
+                    return ExitCode::from(2);
+                };
+                out_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--format" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --format");
+                    return ExitCode::from(2);
+                };
+                format = v.to_ascii_lowercase();
+                i += 2;
+            }
+            "--compress" => {
+                let Some(v) = args.get(i + 1).and_then(|s| Compression::parse(s)) else {
+                    eprintln!("invalid --compress (expected zstd|none)");
+                    return ExitCode::from(2);
+                };
+                compress = v;
+                i += 2;
+            }
+            "--families" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --families");
+                    return ExitCode::from(2);
+                };
+                match EpisodeFamily::parse_csv(v) {
+                    Ok(fams) => cfg.families = fams,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--split" => {
+                let Some(v) = args.get(i + 1).and_then(|s| PackSplit::parse(s)) else {
+                    eprintln!("invalid --split (expected all|train|eval)");
+                    return ExitCode::from(2);
+                };
+                cfg.split = v;
+                i += 2;
+            }
+            "--split-mode" => {
+                let Some(v) = args.get(i + 1).and_then(|s| parse_episode_split_mode(s)) else {
+                    eprintln!("invalid --split-mode (expected group|compound_ood)");
+                    return ExitCode::from(2);
+                };
+                cfg.split_mode = v;
+                i += 2;
+            }
+            "--view" => {
+                let Some(v) = args.get(i + 1).and_then(|s| parse_episode_view(s)) else {
+                    eprintln!("invalid --view");
+                    return ExitCode::from(2);
+                };
+                cfg.view_mask = v;
+                i += 2;
+            }
+            "--no-contrasts" => {
+                cfg.include_contrasts = false;
+                i += 1;
+            }
+            "--pack" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --pack");
+                    return ExitCode::from(2);
+                };
+                pack_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown episode-gen flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let loaded_pack = if let Some(pp) = pack_path {
+        match KnowledgePack::open(&pp) {
+            Ok(p) => {
+                let idx = PackGenIndex::build_with_split(&p, cfg.split);
+                Some((p, idx))
+            }
+            Err(e) => return pack_err_exit(e),
+        }
+    } else {
+        None
+    };
+    let pack_ref = loaded_pack.as_ref().map(|(p, _)| p);
+    let idx_ref = loaded_pack.as_ref().map(|(_, idx)| idx);
+
+    if let Some(od) = out_dir {
+        let fmt = if format.is_empty() { "both" } else { format.as_str() };
+        let (emit_jsonl, emit_lxep) = match fmt {
+            "jsonl" => (true, false),
+            "lxep" => (false, true),
+            "both" => (true, true),
+            _ => {
+                eprintln!("invalid --format (expected jsonl|lxep|both)");
+                return ExitCode::from(2);
+            }
+        };
+        match generate_episode_stream(&cfg, &od, emit_jsonl, emit_lxep, compress, pack_ref, idx_ref)
+        {
+            Ok(man) => {
+                print!("{}", man.to_json_string());
+                ExitCode::from(0)
+            }
+            Err(e) => pack_err_exit(e),
+        }
+    } else {
+        let eps = generate_episode_batch(&cfg, pack_ref, idx_ref);
+        let stdout = std::io::stdout();
+        let mut bw = BufWriter::new(stdout.lock());
+        for ep in &eps {
+            if writeln!(bw, "{}", ep.to_jsonl_line()).is_err() {
+                return ExitCode::from(1);
+            }
+        }
+        let _ = bw.flush();
+        ExitCode::from(0)
+    }
+}
+
+fn cmd_episode_audit(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(args, "Usage: lexq-cli episode-audit <PATH>") {
+        return rc;
+    }
+    let Some(path_s) = args.first() else {
+        eprintln!("Usage: lexq-cli episode-audit <PATH>");
+        return ExitCode::from(2);
+    };
+    let episodes = match load_episodes_from_path(std::path::Path::new(path_s)) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut by_domain: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_precision: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut sample_errors: Vec<String> = Vec::new();
+
+    for ep in &episodes {
+        *by_domain.entry(ep.domain_id.clone()).or_default() += 1;
+        for step in &ep.info_trace {
+            *by_precision.entry(step.precision.as_str()).or_default() += 1;
+        }
+        let res = audit_world_episode(ep);
+        if res.ok {
+            passed += 1;
+        } else {
+            failed += 1;
+            if sample_errors.len() < 10 {
+                sample_errors.push(format!("ep {}: {}", ep.episode_id, res.errors.join("; ")));
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(256);
+    let _ = write!(
+        out,
+        "{{\"total\":{},\"passed\":{passed},\"failed\":{failed},\"by_domain\":{{",
+        episodes.len()
+    );
+    for (i, (k, v)) in by_domain.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        let _ = write!(out, ":{v}");
+    }
+    out.push_str("},\"by_precision\":{");
+    for (i, (k, v)) in by_precision.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        let _ = write!(out, ":{v}");
+    }
+    out.push_str("},\"sample_errors\":[");
+    for (i, e) in sample_errors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, e);
+    }
+    out.push_str("]}");
+    println!("{out}");
+    if failed == 0 {
+        ExitCode::from(0)
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn parse_entities_facts_json(raw: &str, key_ent: &str, key_facts: &str) -> Result<WorldEpisode, String> {
+    let val = parse_json_bytes(raw.as_bytes()).map_err(|e| e.to_owned())?;
+    let ent_val = val.get(key_ent).ok_or_else(|| format!("missing '{key_ent}'"))?;
+    let facts_val = val
+        .get(key_facts)
+        .ok_or_else(|| format!("missing '{key_facts}'"))?;
+    let mut wrapped = String::from(
+        "{\"schema_version\":1,\"episode_id\":\"0\",\"episode_group_id\":\"1\",\"producer\":\"eval\",\"domain_id\":\"eval\",\"compound_tags\":[],\"entities\":",
+    );
+    lexq_core::write_json_val(&mut wrapped, ent_val);
+    wrapped.push_str(",\"facts\":");
+    lexq_core::write_json_val(&mut wrapped, facts_val);
+    wrapped.push_str(
+        ",\"events\":[],\"observations\":[],\"beliefs\":[],\"info_trace\":[],\"surfaces\":[],\"queries\":[],\"contrasts\":[],\"descriptive_hints\":null,\"domain_ext\":null}",
+    );
+    WorldEpisode::from_jsonl_line(&wrapped)
+}
+
+fn cmd_episode_eval(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli episode-eval <GOLD_PATH> <PRED_JSONL>",
+    ) {
+        return rc;
+    }
+    if args.len() < 2 {
+        eprintln!("Usage: lexq-cli episode-eval <GOLD_PATH> <PRED_JSONL>");
+        return ExitCode::from(2);
+    }
+    let gold_eps = match load_episodes_from_path(std::path::Path::new(&args[0])) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error loading gold: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let pred_text = match fs::read_to_string(&args[1]) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error reading preds: {e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let mut pred_map: BTreeMap<u64, WorldEpisode> = BTreeMap::new();
+    for (idx, line) in pred_text.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let val = match parse_json_bytes(t.as_bytes()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid pred line {}: {e}", idx + 1);
+                return ExitCode::from(2);
+            }
+        };
+        let ep_id = match val.get("episode_id") {
+            Some(lexq_verify::JsonVal::Str(s)) => s.parse::<u64>().ok(),
+            Some(lexq_verify::JsonVal::Int(n)) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        };
+        let Some(id) = ep_id else {
+            eprintln!("pred line {} missing valid episode_id", idx + 1);
+            return ExitCode::from(2);
+        };
+        match parse_entities_facts_json(t, "entities", "facts") {
+            Ok(ep) => {
+                pred_map.insert(id, ep);
+            }
+            Err(e) => {
+                eprintln!("pred line {} parse error: {e}", idx + 1);
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let opts = SemanticIsoOptions::default();
+    let mut exact_iso_pass = 0u64;
+    let mut by_domain: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut by_group: BTreeMap<u64, Vec<&WorldEpisode>> = BTreeMap::new();
+
+    fn gold_facts_for(ep: &WorldEpisode) -> &[lexq_core::FactRec] {
+        for q in &ep.queries {
+            if matches!(q.kind, QueryKind::FinalState | QueryKind::BitemporalAsOf { .. })
+                && !q.expected_facts.is_empty()
+            {
+                return &q.expected_facts;
+            }
+        }
+        &ep.facts
+    }
+
+    let mut ep_ok: BTreeMap<u64, bool> = BTreeMap::new();
+    for ep in &gold_eps {
+        by_group.entry(ep.episode_group_id).or_default().push(ep);
+        let gold_f = gold_facts_for(ep);
+        let matched = pred_map.get(&ep.episode_id).is_some_and(|pred| {
+            verify_semantic_state_isomorphic(&ep.entities, gold_f, &pred.entities, &pred.facts, opts)
+                .matched
+        });
+        ep_ok.insert(ep.episode_id, matched);
+        let entry = by_domain.entry(ep.domain_id.clone()).or_default();
+        entry.0 += 1;
+        if matched {
+            exact_iso_pass += 1;
+            entry.1 += 1;
+        }
+    }
+
+    let mut twin_passed = 0u64;
+    let mut twin_total = 0u64;
+    let gold_by_id: BTreeMap<u64, &WorldEpisode> =
+        gold_eps.iter().map(|e| (e.episode_id, e)).collect();
+    for group in by_group.values() {
+        let Some(root) = group.iter().find(|e| !e.contrasts.is_empty()) else {
+            continue;
+        };
+        let mut variants = Vec::new();
+        for link in &root.contrasts {
+            let Some(&sib) = gold_by_id.get(&link.target_episode_id) else {
+                continue;
+            };
+            let matched_own = ep_ok.get(&sib.episode_id).copied().unwrap_or(false);
+            let matched_orig = pred_map.get(&sib.episode_id).is_some_and(|pred| {
+                verify_semantic_state_isomorphic(
+                    &root.entities,
+                    gold_facts_for(root),
+                    &pred.entities,
+                    &pred.facts,
+                    opts,
+                )
+                .matched
+            });
+            variants.push(VariantEval {
+                episode_id: sib.episode_id,
+                kind: link.kind,
+                matched_own_gold: matched_own,
+                matched_orig_gold: matched_orig,
+            });
+        }
+        if !variants.is_empty() {
+            twin_total += 1;
+            let root_ok = ep_ok.get(&root.episode_id).copied().unwrap_or(false);
+            if score_twin_probe(root_ok, &variants).strict_twin_pass {
+                twin_passed += 1;
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(256);
+    let _ = write!(
+        out,
+        "{{\"total_episodes\":{},\"exact_iso_pass\":{exact_iso_pass},\"strict_twin_groups_passed\":{twin_passed},\"strict_twin_groups_total\":{twin_total},\"by_domain\":{{",
+        gold_eps.len()
+    );
+    for (i, (k, (tot, ok))) in by_domain.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, k);
+        let _ = write!(out, ":{{\"total\":{tot},\"passed\":{ok}}}");
+    }
+    out.push_str("}}");
+    println!("{out}");
+    let _ = ContrastKind::Paraphrase;
     ExitCode::from(0)
 }

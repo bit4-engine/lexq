@@ -331,6 +331,78 @@ def test_multilingual_tr_and_bilingual_bridge() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_world_episodes_lxep_mmap_audit_iso_and_twin_probe() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="lexq_py_ep_"))
+    try:
+        eps = lexq.generate_episodes(count=24, seed=2026, include_contrasts=True)
+        assert len(eps) == 24
+        for ep in eps:
+            audit = lexq.audit_episode(ep)
+            assert audit["ok"] is True, f"episode audit failed: {audit}"
+
+        lxep_path = tmp / "episodes_shard_0000.lxep"
+        meta = lexq.write_episode_shard(str(lxep_path), count=24, seed=2026, include_contrasts=True)
+        assert meta["count"] == 24 and lxep_path.exists()
+
+        with lexq.open_episode_shard(lxep_path) as shard:
+            assert len(shard) == 24
+            assert shard.header["format_version"] == 1
+            for i, orig in enumerate(eps):
+                ent = shard.index_entry(i)
+                assert ent["episode_id"] == orig["episode_id"]
+                assert ent["episode_group_id"] == orig["episode_group_id"]
+                with shard.raw_record_view(i) as mv:
+                    assert isinstance(mv, memoryview) and len(mv) == ent["record_len"]
+                assert shard[i] == orig
+            gid = eps[0]["episode_group_id"]
+            g_idxs = shard.group_indices(gid)
+            assert 0 in g_idxs and len(g_idxs) >= 1
+
+        # Anchored alpha-equivalence: anonymous renumbering passes, anchored swap fails, epistemic conflation fails
+        base_bitemp = {
+            "valid_from": {"step": 0},
+            "valid_until": None,
+            "recorded_from": {"step": 0},
+            "recorded_until": None,
+            "supersedes_fact_id": None,
+            "revision_kind": "initial",
+        }
+        gold_entities = [
+            {"id": 0, "kind": "person", "anchor": "anchored", "canonical": "Ahmet", "aliases": [], "external_ref": "p:0"},
+            {"id": 1, "kind": "person", "anchor": "anchored", "canonical": "Mehmet", "aliases": [], "external_ref": "p:1"},
+            {"id": 10, "kind": "object", "anchor": "anonymous", "canonical": "b1", "aliases": [], "external_ref": None},
+            {"id": 11, "kind": "object", "anchor": "anonymous", "canonical": "b2", "aliases": [], "external_ref": None},
+        ]
+        gold_facts = [
+            {"id": 1, "predicate": "owner", "subject": 10, "args": [{"name": "holder", "value": {"type": "entity", "value": 0}}, {"name": "color", "value": {"type": "str", "value": "red"}}], "polarity": "positive", "modality": "actual", "tense": "past", "evidentiality": "direct", "epistemic": "synthetic_world_truth", "source_reliability": "synthetic_oracle", "source_id": None, "bitemporal": base_bitemp},
+            {"id": 2, "predicate": "owner", "subject": 11, "args": [{"name": "holder", "value": {"type": "entity", "value": 1}}, {"name": "color", "value": {"type": "str", "value": "blue"}}], "polarity": "positive", "modality": "actual", "tense": "past", "evidentiality": "direct", "epistemic": "synthetic_world_truth", "source_reliability": "synthetic_oracle", "source_id": None, "bitemporal": base_bitemp},
+        ]
+        pred_entities = [gold_entities[0], gold_entities[1], {**gold_entities[2], "id": 99}, {**gold_entities[3], "id": 42}]
+        pred_facts_ok = [{**gold_facts[0], "subject": 99}, {**gold_facts[1], "subject": 42}]
+        assert lexq.verify_semantic_state(gold_entities, gold_facts, pred_entities, pred_facts_ok)["matched"] is True
+
+        pred_facts_swap = [
+            {**gold_facts[0], "subject": 99, "args": [{"name": "holder", "value": {"type": "entity", "value": 1}}, {"name": "color", "value": {"type": "str", "value": "red"}}]},
+            {**gold_facts[1], "subject": 42, "args": [{"name": "holder", "value": {"type": "entity", "value": 0}}, {"name": "color", "value": {"type": "str", "value": "blue"}}]},
+        ]
+        assert lexq.verify_semantic_state(gold_entities, gold_facts, pred_entities, pred_facts_swap)["matched"] is False
+
+        pred_facts_epi = [{**pred_facts_ok[0], "epistemic": "source_supported_claim"}, pred_facts_ok[1]]
+        r_epi = lexq.verify_semantic_state(gold_entities, gold_facts, pred_entities, pred_facts_epi)
+        assert r_epi["matched"] is False and r_epi["epistemic_mismatches"] >= 1
+
+        # Twin probe strict scoring
+        tp_fail = lexq.score_twin_probe(True, [{"episode_id": "2", "kind": "role_swap", "matched_own_gold": False, "matched_orig_gold": True}])
+        assert tp_fail["strict_twin_pass"] is False and tp_fail["counterfactual_frozen_on_orig"] == 1
+        tp_ok = lexq.score_twin_probe(True, [
+            {"episode_id": "2", "kind": "paraphrase", "matched_own_gold": True, "matched_orig_gold": True},
+            {"episode_id": "3", "kind": "role_swap", "matched_own_gold": True, "matched_orig_gold": False},
+        ])
+        assert tp_ok["strict_twin_pass"] is True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     os.environ.setdefault(
         "LEXQ_LIB_PATH",
@@ -343,6 +415,7 @@ if __name__ == "__main__":
         test_mastery_exam_distill_gating_and_rlvr_loop,
         test_cross_topic_lessons_and_audit,
         test_multilingual_tr_and_bilingual_bridge,
+        test_world_episodes_lxep_mmap_audit_iso_and_twin_probe,
     ):
         fn()
         print(f"PASS {fn.__name__}")

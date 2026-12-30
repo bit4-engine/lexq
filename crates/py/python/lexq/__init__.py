@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import mmap
 import os
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -579,20 +581,271 @@ def generate_lesson_stream(
     return json.loads(_take_str(ptr))
 
 
+_LIB.lexq_generate_episodes_jsonl.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_uint8,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_episodes_jsonl.restype = ctypes.c_void_p
+
+_LIB.lexq_write_episodes_lxep.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_uint8,
+    ctypes.c_char_p,
+]
+_LIB.lexq_write_episodes_lxep.restype = ctypes.c_void_p
+
+_LIB.lexq_decode_episode_bin_json.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_LIB.lexq_decode_episode_bin_json.restype = ctypes.c_void_p
+
+_LIB.lexq_audit_episode_json.argtypes = [ctypes.c_char_p]
+_LIB.lexq_audit_episode_json.restype = ctypes.c_void_p
+
+_LIB.lexq_verify_semantic_iso_json.argtypes = [ctypes.c_char_p]
+_LIB.lexq_verify_semantic_iso_json.restype = ctypes.c_void_p
+
+_LIB.lexq_score_twin_probe_json.argtypes = [ctypes.c_char_p]
+_LIB.lexq_score_twin_probe_json.restype = ctypes.c_void_p
+
+_LXEP_HEADER_STRUCT = struct.Struct("<4sIHHIQQQQQQ")
+_LXEP_INDEX_STRUCT = struct.Struct("<QQQQIHH")
+_LXEP_MAGIC = b"LXEP"
+_LXEP_ENDIAN_BOM = 0x01020304
+
+
+def generate_episodes(
+    count: int = 24,
+    seed: int = 2026,
+    shard_id: int = 0,
+    families: list[str] | str | None = None,
+    split: str = "all",
+    split_mode: str = "group",
+    view: str = "full",
+    include_contrasts: bool = True,
+    pack_path: str | None = None,
+) -> list[dict[str, Any]]:
+    fam_csv = ",".join(families) if isinstance(families, list) else (families or "")
+    ptr = _LIB.lexq_generate_episodes_jsonl(
+        seed,
+        shard_id,
+        count,
+        fam_csv.encode("utf-8"),
+        split.encode("utf-8"),
+        split_mode.encode("utf-8"),
+        view.encode("utf-8"),
+        1 if include_contrasts else 0,
+        _opt_bytes(pack_path),
+    )
+    return _parse_jsonl_or_error(_take_str(ptr))
+
+
+def write_episode_shard(
+    out_path: str,
+    count: int = 24,
+    seed: int = 2026,
+    shard_id: int = 0,
+    families: list[str] | str | None = None,
+    split: str = "all",
+    split_mode: str = "group",
+    view: str = "full",
+    include_contrasts: bool = True,
+    pack_path: str | None = None,
+) -> dict[str, Any]:
+    fam_csv = ",".join(families) if isinstance(families, list) else (families or "")
+    ptr = _LIB.lexq_write_episodes_lxep(
+        out_path.encode("utf-8"),
+        seed,
+        shard_id,
+        count,
+        fam_csv.encode("utf-8"),
+        split.encode("utf-8"),
+        split_mode.encode("utf-8"),
+        view.encode("utf-8"),
+        1 if include_contrasts else 0,
+        _opt_bytes(pack_path),
+    )
+    return json.loads(_take_str(ptr))
+
+
+class EpisodeShard:
+    """Zero-copy mmap reader over a `.lxep` WorldEpisode binary shard."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._file = self.path.open("rb")
+        self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        self._view = memoryview(self._mm)
+        if len(self._view) < _LXEP_HEADER_STRUCT.size:
+            self.close()
+            raise ValueError("LXEP shard smaller than 64-byte header")
+        (
+            magic,
+            fmt_ver,
+            schema_ver,
+            flags,
+            bom,
+            ep_count,
+            index_off,
+            payload_off,
+            payload_len,
+            checksum,
+            _reserved,
+        ) = _LXEP_HEADER_STRUCT.unpack_from(self._view, 0)
+        if magic != _LXEP_MAGIC:
+            self.close()
+            raise ValueError(f"bad LXEP magic: {magic!r}")
+        if fmt_ver != 1:
+            self.close()
+            raise ValueError(f"unsupported LXEP format version: {fmt_ver}")
+        if bom != _LXEP_ENDIAN_BOM:
+            self.close()
+            raise ValueError(f"unsupported LXEP endian BOM: {bom:#x}")
+        self.header: dict[str, Any] = {
+            "format_version": fmt_ver,
+            "schema_version": schema_ver,
+            "flags": flags,
+            "episode_count": ep_count,
+            "index_offset": index_off,
+            "payload_offset": payload_off,
+            "payload_len": payload_len,
+            "payload_xxh3_64": str(checksum),
+        }
+
+    def __len__(self) -> int:
+        return int(self.header["episode_count"])
+
+    def index_entry(self, idx: int) -> dict[str, Any]:
+        if idx < 0 or idx >= len(self):
+            raise IndexError(idx)
+        off = _LXEP_HEADER_STRUCT.size + idx * _LXEP_INDEX_STRUCT.size
+        ep_id, group_id, compound_sig, rec_off, rec_len, surf_cnt, ent_cnt = (
+            _LXEP_INDEX_STRUCT.unpack_from(self._view, off)
+        )
+        return {
+            "episode_id": str(ep_id),
+            "episode_group_id": str(group_id),
+            "compound_sig": str(compound_sig),
+            "record_offset": rec_off,
+            "record_len": rec_len,
+            "surface_count": surf_cnt,
+            "entity_count": ent_cnt,
+        }
+
+    def raw_record_view(self, idx: int) -> memoryview:
+        entry = self.index_entry(idx)
+        start = self.header["payload_offset"] + entry["record_offset"]
+        end = start + entry["record_len"]
+        return self._view[start:end]
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        mv = self.raw_record_view(idx)
+        try:
+            buf = (ctypes.c_char * len(mv)).from_buffer_copy(mv) if len(mv) > 0 else None
+            raw_ptr = ctypes.addressof(buf) if buf is not None else None
+            ptr = _LIB.lexq_decode_episode_bin_json(raw_ptr, len(mv))
+            return json.loads(_take_str(ptr))
+        finally:
+            mv.release()
+
+    def group_indices(self, episode_group_id: str | int) -> list[int]:
+        target = str(episode_group_id)
+        return [
+            i for i in range(len(self)) if self.index_entry(i)["episode_group_id"] == target
+        ]
+
+    def close(self) -> None:
+        if getattr(self, "_view", None) is not None:
+            self._view.release()
+            self._view = None  # type: ignore[assignment]
+        if getattr(self, "_mm", None) is not None:
+            self._mm.close()
+            self._mm = None  # type: ignore[assignment]
+        if getattr(self, "_file", None) is not None:
+            self._file.close()
+            self._file = None  # type: ignore[assignment]
+
+    def __enter__(self) -> EpisodeShard:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def open_episode_shard(path: str | Path) -> EpisodeShard:
+    return EpisodeShard(path)
+
+
+def audit_episode(episode: dict[str, Any] | str) -> dict[str, Any]:
+    raw = episode if isinstance(episode, str) else json.dumps(episode, ensure_ascii=False)
+    ptr = _LIB.lexq_audit_episode_json(raw.encode("utf-8"))
+    return json.loads(_take_str(ptr))
+
+
+def verify_semantic_state(
+    gold_entities: list[dict[str, Any]],
+    gold_facts: list[dict[str, Any]],
+    pred_entities: list[dict[str, Any]],
+    pred_facts: list[dict[str, Any]],
+    check_bitemporal: bool = True,
+    check_source_reliability: bool = True,
+    check_evidentiality: bool = True,
+) -> dict[str, Any]:
+    payload = json.dumps(
+        {
+            "gold_entities": gold_entities,
+            "gold_facts": gold_facts,
+            "pred_entities": pred_entities,
+            "pred_facts": pred_facts,
+            "check_bitemporal": check_bitemporal,
+            "check_source_reliability": check_source_reliability,
+            "check_evidentiality": check_evidentiality,
+        },
+        ensure_ascii=False,
+    )
+    ptr = _LIB.lexq_verify_semantic_iso_json(payload.encode("utf-8"))
+    return json.loads(_take_str(ptr))
+
+
+def score_twin_probe(orig_ok: bool, variants: list[dict[str, Any]]) -> dict[str, Any]:
+    payload = json.dumps({"orig_ok": orig_ok, "variants": variants}, ensure_ascii=False)
+    ptr = _LIB.lexq_score_twin_probe_json(payload.encode("utf-8"))
+    return json.loads(_take_str(ptr))
+
+
 __all__ = [
+    "EpisodeShard",
     "audit_dataset",
+    "audit_episode",
     "compute_grpo_reward",
     "diagnose_and_coach",
     "filter_dataset",
     "generate_drill",
+    "generate_episodes",
     "generate_lesson_stream",
     "generate_lessons",
     "generate_samples",
     "generate_stream",
     "mine_hard_examples",
+    "open_episode_shard",
     "pack_info",
     "prompt_fingerprint",
     "score_prm",
+    "score_twin_probe",
     "verify_batch",
     "verify_response",
+    "verify_semantic_state",
+    "write_episode_shard",
 ]

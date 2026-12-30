@@ -147,6 +147,26 @@ distill_batch = session.distill_records
 
 ---
 
+## WorldEpisode & `.lxep` (Architecture-Agnostic Semantic Universe)
+
+`WorldEpisode` (`schema_version = 1`) exports grounded worlds, orthogonal semantic/epistemic axes (`Polarity`, `Modality`, `Tense`, `Evidentiality`, `EpistemicStatus`, `SourceReliability`), bitemporal intervals (`valid_from`/`valid_until` and `recorded_from`/`recorded_until`), observer visibility/observation/belief separation (with 2nd-order nesting), exact-or-bounded `InfoGainTrace` (world + target EIG, query cost, minimal UNSAT core), bilingual EN+TR surfaces with UTF-8 byte spans, and linked contrast siblings sharing a single `episode_group_id`. It imposes no downstream opcodes, registers, or VM format.
+
+```bash
+# Generate JSONL + zero-copy .lxep binary shards across all 6 families
+lexq-cli episode-gen --out-dir ./data/episodes --count 60 --format both --seed 2026
+
+# Audit both JSONL and .lxep shards
+lexq-cli episode-audit ./data/episodes/episodes_shard_0000.jsonl
+lexq-cli episode-audit ./data/episodes/episodes_shard_0000.lxep
+
+# Evaluate predictions using anchored alpha-equivalence + strict Twin Probe
+lexq-cli episode-eval ./data/episodes/episodes_shard_0000.lxep ./preds.jsonl
+```
+
+In Python, `lexq.open_episode_shard(path)` provides zero-copy `mmap` + `memoryview` index inspection (`index_entry`, `raw_record_view`, `group_indices`) alongside `generate_episodes`, `audit_episode`, `verify_semantic_state`, and `score_twin_probe`.
+
+---
+
 ## License & Citation
 
 Dual-licensed under **MIT OR Apache-2.0**.

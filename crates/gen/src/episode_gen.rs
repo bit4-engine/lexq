@@ -2334,3 +2334,45 @@ pub fn generate_episode_stream(
     fs::write(out_dir.join("episode_manifest.json"), manifest.to_json_string())?;
     Ok(manifest)
 }
+
+/// Loads [`WorldEpisode`] records from `.lxep`, `.jsonl.zst`, or `.jsonl` files.
+#[cfg(feature = "native")]
+pub fn read_episodes_file(path: &std::path::Path) -> Result<Vec<WorldEpisode>, String> {
+    use std::io::Read as _;
+    use lexq_core::episode_bin::{LXEP_MAGIC, LxepShard};
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "lxep" || bytes.starts_with(&LXEP_MAGIC) {
+        let shard = LxepShard::from_bytes(bytes).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(shard.len());
+        for i in 0..shard.len() {
+            out.push(shard.get(i).map_err(|e| e.to_string())?);
+        }
+        return Ok(out);
+    }
+    let text = if ext == "zst" {
+        let mut dec =
+            zstd::stream::read::Decoder::new(bytes.as_slice()).map_err(|e| e.to_string())?;
+        let mut buf = String::new();
+        dec.read_to_string(&mut buf).map_err(|e| e.to_string())?;
+        buf
+    } else {
+        String::from_utf8(bytes).map_err(|e| e.to_string())?
+    };
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(
+            WorldEpisode::from_jsonl_line(t)
+                .map_err(|e| format!("line {}: {e}", idx + 1))?,
+        );
+    }
+    Ok(out)
+}

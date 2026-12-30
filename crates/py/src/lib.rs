@@ -8,23 +8,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rayon::prelude::*;
 
 use lexq_core::{
-    Compression, CurriculumProfile, DifficultyTier, Domain, FamilyId, GenMode, KnowledgePack,
-    Lang, OutputFormat, PackError, PackSplit, prompt_fingerprint,
+    Compression, ContrastKind, CurriculumProfile, DifficultyTier, Domain, EpisodeSplitMode,
+    EpisodeViewMask, FamilyId, GenMode, KnowledgePack, Lang, OutputFormat, PackError, PackSplit,
+    WorldEpisode, decode_episode_bin, prompt_fingerprint, write_lxep_file,
 };
 use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
 use lexq_gen::{
-    AuditConfig, DrillConfig, FilterConfig, GenerateConfig, LessonConfig, MineConfig, PackGenIndex,
-    audit_dataset_with_mode, audit_dataset_with_mode_lang, filter_dataset,
-    generate_batch_with_pack_and_index, generate_drill_with_index,
-    generate_lesson_batch_with_pack_and_index, generate_lesson_batch_with_packs,
-    generate_lesson_stream_with_pack_and_index, generate_lesson_stream_with_packs,
-    generate_stream_with_pack_and_index,
+    AuditConfig, DrillConfig, EpisodeFamily, EpisodeGenConfig, FilterConfig, GenerateConfig,
+    LessonConfig, MineConfig, PackGenIndex, audit_dataset_with_mode, audit_dataset_with_mode_lang,
+    filter_dataset, generate_batch_with_pack_and_index, generate_drill_with_index,
+    generate_episode_batch, generate_lesson_batch_with_pack_and_index,
+    generate_lesson_batch_with_packs, generate_lesson_stream_with_pack_and_index,
+    generate_lesson_stream_with_packs, generate_stream_with_pack_and_index,
 };
 use lexq_verify::{
-    JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, compute_grpo_reward_for_spec,
-    diagnose_and_coach, diagnose_and_coach_lang, parse_json_bytes, score_lexq_steps,
-    score_lexq_steps_lang, verify_bytes, verify_bytes_lang, verify_with_steps,
-    verify_with_steps_lang, write_json_str,
+    JsonVal, LexqErrorKind, SemanticIsoOptions, VariantEval, VerifierSpec, VerifyScratch,
+    audit_world_episode, compute_grpo_reward_for_spec, diagnose_and_coach,
+    diagnose_and_coach_lang, parse_json_bytes, score_lexq_steps, score_lexq_steps_lang,
+    score_twin_probe, verify_bytes, verify_bytes_lang, verify_semantic_state_isomorphic,
+    verify_with_steps, verify_with_steps_lang, write_json_str,
 };
 
 type PackCacheKey = (PathBuf, u64, u128, u8);
@@ -1778,6 +1780,318 @@ pub unsafe extern "C" fn lexq_prompt_fingerprint(prompt: *const c_char) -> u64 {
         Ok(Some(s)) => prompt_fingerprint(s),
         _ => 0,
     }
+}
+
+fn parse_ep_view_ffi(s: &str) -> Option<EpisodeViewMask> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "full" | "" => Some(EpisodeViewMask::FULL),
+        "surfaces_only" => Some(EpisodeViewMask::SURFACES_ONLY),
+        "surfaces_outcomes" | "surfaces_and_outcomes" => Some(EpisodeViewMask::SURFACES_AND_OUTCOMES),
+        "surfaces_spans" | "surfaces_and_spans" => Some(EpisodeViewMask::SURFACES_AND_SPANS),
+        "hide_events" | "surfaces_and_states_hide_events" => {
+            Some(EpisodeViewMask::SURFACES_AND_STATES_HIDE_EVENTS)
+        }
+        _ => None,
+    }
+}
+
+fn parse_ep_split_mode_ffi(s: &str) -> Option<EpisodeSplitMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "group" | "group_random" | "" => Some(EpisodeSplitMode::GroupRandom),
+        "compound_ood" | "mcd" => Some(EpisodeSplitMode::CompoundOod),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_episodes_ffi(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    families_csv: Option<&str>,
+    split_s: &str,
+    split_mode_s: &str,
+    view_s: &str,
+    include_contrasts: bool,
+    pack_path: Option<&str>,
+) -> Result<Vec<WorldEpisode>, String> {
+    let families = match families_csv {
+        Some(csv) => EpisodeFamily::parse_csv(csv)?,
+        None => Vec::new(),
+    };
+    let split = PackSplit::parse(split_s).ok_or_else(|| format!("invalid split: {split_s}"))?;
+    let split_mode = parse_ep_split_mode_ffi(split_mode_s)
+        .ok_or_else(|| format!("invalid split_mode: {split_mode_s}"))?;
+    let view_mask =
+        parse_ep_view_ffi(view_s).ok_or_else(|| format!("invalid view_mask: {view_s}"))?;
+    let cfg = EpisodeGenConfig {
+        seed,
+        shard_id,
+        count,
+        split,
+        split_mode,
+        families,
+        view_mask,
+        include_contrasts,
+    };
+    let cached = match pack_path {
+        Some(p) if !p.trim().is_empty() => {
+            let pb = PathBuf::from(p);
+            Some(get_cached_pack_and_index_for_split(&pb, split).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    Ok(generate_episode_batch(
+        &cfg,
+        cached.as_ref().map(|e| e.0.as_ref()),
+        cached.as_ref().map(|e| e.1.as_ref()),
+    ))
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_episodes_jsonl(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    families_csv: *const c_char,
+    split: *const c_char,
+    split_mode: *const c_char,
+    view_mask: *const c_char,
+    include_contrasts: u8,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let fam_s = match unsafe { opt_c_str(families_csv) } { Ok(v) => v, Err(e) => return err_json(&e) };
+        let sp_s = match unsafe { opt_c_str(split) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "all", Err(e) => return err_json(&e) };
+        let sm_s = match unsafe { opt_c_str(split_mode) } { Ok(Some(s)) => s, Ok(_) => "group", Err(e) => return err_json(&e) };
+        let vm_s = match unsafe { opt_c_str(view_mask) } { Ok(Some(s)) => s, Ok(_) => "full", Err(e) => return err_json(&e) };
+        let pp_s = match unsafe { opt_c_str(pack_path) } { Ok(v) => v, Err(e) => return err_json(&e) };
+        let eps = match build_episodes_ffi(seed, shard_id, count, fam_s, sp_s, sm_s, vm_s, include_contrasts != 0, pp_s) {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        };
+        let mut out = String::with_capacity(eps.len() * 512);
+        for (i, ep) in eps.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            ep.write_jsonl(&mut out);
+        }
+        out
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_write_episodes_lxep(
+    out_path: *const c_char,
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    families_csv: *const c_char,
+    split: *const c_char,
+    split_mode: *const c_char,
+    view_mask: *const c_char,
+    include_contrasts: u8,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(op) = (match unsafe { opt_c_str(out_path) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("out_path pointer is NULL");
+        };
+        let fam_s = match unsafe { opt_c_str(families_csv) } { Ok(v) => v, Err(e) => return err_json(&e) };
+        let sp_s = match unsafe { opt_c_str(split) } { Ok(Some(s)) if !s.trim().is_empty() => s, Ok(_) => "all", Err(e) => return err_json(&e) };
+        let sm_s = match unsafe { opt_c_str(split_mode) } { Ok(Some(s)) => s, Ok(_) => "group", Err(e) => return err_json(&e) };
+        let vm_s = match unsafe { opt_c_str(view_mask) } { Ok(Some(s)) => s, Ok(_) => "full", Err(e) => return err_json(&e) };
+        let pp_s = match unsafe { opt_c_str(pack_path) } { Ok(v) => v, Err(e) => return err_json(&e) };
+        let eps = match build_episodes_ffi(seed, shard_id, count, fam_s, sp_s, sm_s, vm_s, include_contrasts != 0, pp_s) {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        };
+        let pb = PathBuf::from(op);
+        if let Some(parent) = pb.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return err_json(&e.to_string());
+        }
+        if let Err(e) = write_lxep_file(&pb, &eps) {
+            return err_json(&e.to_string());
+        }
+        let mut out = String::with_capacity(128);
+        out.push_str("{\"path\":");
+        write_json_str(&mut out, op);
+        let _ = write!(out, ",\"count\":{}}}", eps.len());
+        out
+    })
+}
+
+/// # Safety
+/// Callers must pass a valid readable pointer `ptr` of length `len` and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_decode_episode_bin_json(
+    ptr: *const u8,
+    len: usize,
+) -> *mut c_char {
+    run_ffi(|| {
+        if ptr.is_null() {
+            return err_json("record pointer is NULL");
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        match decode_episode_bin(slice) {
+            Ok(ep) => ep.to_jsonl_line(),
+            Err(e) => err_json(&e.to_string()),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass a valid NUL-terminated C string and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_audit_episode_json(episode_json: *const c_char) -> *mut c_char {
+    run_ffi(|| {
+        let Some(raw) = (match unsafe { opt_c_str(episode_json) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("episode_json pointer is NULL");
+        };
+        let ep = match WorldEpisode::from_jsonl_line(raw) {
+            Ok(e) => e,
+            Err(e) => return err_json(&e),
+        };
+        let res = audit_world_episode(&ep);
+        let mut out = String::with_capacity(128);
+        let _ = write!(out, "{{\"ok\":{},\"errors\":[", if res.ok { "true" } else { "false" });
+        for (i, err) in res.errors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, err);
+        }
+        out.push_str("]}");
+        out
+    })
+}
+
+fn wrap_entities_facts_json(ent: &JsonVal, facts: &JsonVal) -> Result<WorldEpisode, String> {
+    let mut wrapped = String::from(
+        "{\"schema_version\":1,\"episode_id\":\"0\",\"episode_group_id\":\"1\",\"producer\":\"ffi\",\"domain_id\":\"ffi\",\"compound_tags\":[],\"entities\":",
+    );
+    lexq_core::write_json_val(&mut wrapped, ent);
+    wrapped.push_str(",\"facts\":");
+    lexq_core::write_json_val(&mut wrapped, facts);
+    wrapped.push_str(
+        ",\"events\":[],\"observations\":[],\"beliefs\":[],\"info_trace\":[],\"surfaces\":[],\"queries\":[],\"contrasts\":[],\"descriptive_hints\":null,\"domain_ext\":null}",
+    );
+    WorldEpisode::from_jsonl_line(&wrapped)
+}
+
+/// # Safety
+/// Callers must pass a valid NUL-terminated C string and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_verify_semantic_iso_json(payload_json: *const c_char) -> *mut c_char {
+    run_ffi(|| {
+        let Some(raw) = (match unsafe { opt_c_str(payload_json) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("payload_json pointer is NULL");
+        };
+        let v = match parse_json_bytes(raw.as_bytes()) {
+            Ok(val) => val,
+            Err(e) => return err_json(e),
+        };
+        let (Some(ge), Some(gf), Some(pe), Some(pf)) = (
+            v.get("gold_entities"),
+            v.get("gold_facts"),
+            v.get("pred_entities"),
+            v.get("pred_facts"),
+        ) else {
+            return err_json("payload requires gold_entities, gold_facts, pred_entities, pred_facts");
+        };
+        let gold = match wrap_entities_facts_json(ge, gf) { Ok(e) => e, Err(e) => return err_json(&e) };
+        let pred = match wrap_entities_facts_json(pe, pf) { Ok(e) => e, Err(e) => return err_json(&e) };
+        let opts = SemanticIsoOptions {
+            check_bitemporal: v.get("check_bitemporal").and_then(JsonVal::as_bool).unwrap_or(true),
+            check_source_reliability: v.get("check_source_reliability").and_then(JsonVal::as_bool).unwrap_or(true),
+            check_evidentiality: v.get("check_evidentiality").and_then(JsonVal::as_bool).unwrap_or(true),
+            max_backtrack_steps: 50_000,
+        };
+        let res = verify_semantic_state_isomorphic(&gold.entities, &gold.facts, &pred.entities, &pred.facts, opts);
+        let mut out = String::with_capacity(256);
+        let _ = write!(out, "{{\"matched\":{},\"entity_mapping\":[", if res.matched { "true" } else { "false" });
+        for (i, (p, g)) in res.entity_mapping.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            let _ = write!(out, "[{p},{g}]");
+        }
+        out.push_str("],\"anchored_mismatches\":[");
+        for (i, m) in res.anchored_mismatches.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            write_json_str(&mut out, m);
+        }
+        let _ = write!(out, "],\"epistemic_mismatches\":{},\"reason\":", res.epistemic_mismatches);
+        match res.reason {
+            Some(ref r) => write_json_str(&mut out, r),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
+    })
+}
+
+/// # Safety
+/// Callers must pass a valid NUL-terminated C string and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_score_twin_probe_json(payload_json: *const c_char) -> *mut c_char {
+    run_ffi(|| {
+        let Some(raw) = (match unsafe { opt_c_str(payload_json) } { Ok(v) => v, Err(e) => return err_json(&e) }) else {
+            return err_json("payload_json pointer is NULL");
+        };
+        let v = match parse_json_bytes(raw.as_bytes()) {
+            Ok(val) => val,
+            Err(e) => return err_json(e),
+        };
+        let orig_ok = match v.get("orig_ok").and_then(JsonVal::as_bool) {
+            Some(b) => b,
+            None => return err_json("missing bool orig_ok"),
+        };
+        let Some(arr) = v.get("variants").and_then(JsonVal::as_array) else {
+            return err_json("missing variants array");
+        };
+        let mut variants = Vec::with_capacity(arr.len());
+        for item in arr {
+            let ep_id = match item.get("episode_id") {
+                Some(JsonVal::Str(s)) => s.parse::<u64>().ok(),
+                Some(JsonVal::Int(n)) if *n >= 0 => Some(*n as u64),
+                _ => None,
+            }.unwrap_or(0);
+            let Some(kind_s) = item.get("kind").and_then(JsonVal::as_str) else {
+                return err_json("variant missing kind string");
+            };
+            let kind = match ContrastKind::parse(kind_s) {
+                Ok(k) => k,
+                Err(e) => return err_json(&e),
+            };
+            let matched_own_gold = item.get("matched_own_gold").and_then(JsonVal::as_bool).unwrap_or(false);
+            let matched_orig_gold = item.get("matched_orig_gold").and_then(JsonVal::as_bool).unwrap_or(false);
+            variants.push(VariantEval { episode_id: ep_id, kind, matched_own_gold, matched_orig_gold });
+        }
+        let s = score_twin_probe(orig_ok, &variants);
+        format!(
+            "{{\"orig_ok\":{},\"paraphrase_passed\":{},\"paraphrase_total\":{},\"counterfactual_passed\":{},\"counterfactual_total\":{},\"counterfactual_frozen_on_orig\":{},\"strict_twin_pass\":{}}}",
+            if s.orig_ok { "true" } else { "false" },
+            s.paraphrase_passed,
+            s.paraphrase_total,
+            s.counterfactual_passed,
+            s.counterfactual_total,
+            s.counterfactual_frozen_on_orig,
+            if s.strict_twin_pass { "true" } else { "false" },
+        )
+    })
 }
 
 /// # Safety

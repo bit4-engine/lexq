@@ -21,7 +21,7 @@ pub mod tr;
 
 pub use episode_gen::{EpisodeFamily, EpisodeGenConfig, generate_episode_batch};
 #[cfg(feature = "native")]
-pub use episode_gen::{EpisodeManifest, generate_episode_stream};
+pub use episode_gen::{EpisodeManifest, generate_episode_stream, read_episodes_file};
 
 #[cfg(feature = "native")]
 pub use filter::{
