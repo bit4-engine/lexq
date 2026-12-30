@@ -55,15 +55,17 @@ pub enum TopologyKind {
     BranchingTree,
     CycleReturn,
     NestedEpistemic,
+    ConditionalGate,
 }
 
 impl TopologyKind {
-    pub const ALL: [TopologyKind; 5] = [
+    pub const ALL: [TopologyKind; 6] = [
         TopologyKind::LinearChain,
         TopologyKind::ForkJoin,
         TopologyKind::BranchingTree,
         TopologyKind::CycleReturn,
         TopologyKind::NestedEpistemic,
+        TopologyKind::ConditionalGate,
     ];
 
     #[inline]
@@ -74,6 +76,7 @@ impl TopologyKind {
             TopologyKind::BranchingTree => "branching_tree",
             TopologyKind::CycleReturn => "cycle_return",
             TopologyKind::NestedEpistemic => "nested_epistemic",
+            TopologyKind::ConditionalGate => "conditional_gate",
         }
     }
 
@@ -84,6 +87,7 @@ impl TopologyKind {
             "branching_tree" | "tree" => Some(TopologyKind::BranchingTree),
             "cycle_return" | "cycle" => Some(TopologyKind::CycleReturn),
             "nested_epistemic" | "epistemic" | "nested" => Some(TopologyKind::NestedEpistemic),
+            "conditional_gate" | "cond_gate" | "conditional" => Some(TopologyKind::ConditionalGate),
             _ => None,
         }
     }
@@ -145,20 +149,58 @@ pub struct FailureBucket {
     pub required_phenomena: Vec<PhenomenonTag>,
     pub fail_rate: f64,
     pub prev_fail_rate: Option<f64>,
+    /// Optional explicit positive learning progress `[0, 1]` (improvement = drop in fail rate).
+    pub learning_progress: Option<f64>,
+    /// Optional explicit forgetting signal `[0, 1]` (regression = rise in fail rate).
+    pub forgetting_rate: Option<f64>,
     pub sample_count: u64,
     pub frozen_on_orig_rate: f64,
 }
 
 impl FailureBucket {
-    /// ZPD + learning-progress + staleness priority weight (strictly positive for sampling).
-    pub fn priority_score(&self) -> f64 {
+    /// Strictly positive learning-progress signal `(prev_fail - curr_fail).max(0.0)`.
+    /// Never conflates regression/forgetting with learning progress.
+    pub fn learning_progress_signal(&self) -> f64 {
+        self.learning_progress
+            .unwrap_or_else(|| {
+                self.prev_fail_rate
+                    .map(|p| (p.clamp(0.0, 1.0) - self.fail_rate.clamp(0.0, 1.0)).max(0.0))
+                    .unwrap_or(0.0)
+            })
+            .clamp(0.0, 1.0)
+    }
+
+    /// Strictly non-negative forgetting/regression signal `(curr_fail - prev_fail).max(0.0)`.
+    pub fn forgetting_signal(&self) -> f64 {
+        self.forgetting_rate
+            .unwrap_or_else(|| {
+                self.prev_fail_rate
+                    .map(|p| (self.fail_rate.clamp(0.0, 1.0) - p.clamp(0.0, 1.0)).max(0.0))
+                    .unwrap_or(0.0)
+            })
+            .clamp(0.0, 1.0)
+    }
+
+    /// Priority weight for the targeted learning arm (uses positive learning progress only).
+    pub fn targeted_priority_score(&self) -> f64 {
         let fr = self.fail_rate.clamp(0.0, 1.0);
-        let lp = self
-            .prev_fail_rate
-            .map(|p| (p.clamp(0.0, 1.0) - fr).abs())
-            .unwrap_or(0.0);
+        let lp = self.learning_progress_signal();
         let staleness = 1.0 / (1.0 + self.sample_count as f64).sqrt();
         (0.50 * fr + 0.35 * lp + 0.15 * staleness).max(0.01)
+    }
+
+    /// Priority weight for the anti-forgetting replay arm (boosts regressing skills directly).
+    pub fn replay_priority_score(&self) -> f64 {
+        let fr = self.fail_rate.clamp(0.0, 1.0);
+        let fg = self.forgetting_signal();
+        let staleness = 1.0 / (1.0 + self.sample_count as f64).sqrt();
+        (0.65 * fg + 0.20 * (1.0 - fr) + 0.15 * staleness).max(0.01)
+    }
+
+    /// Backward-compatible alias for [`Self::targeted_priority_score`].
+    #[inline]
+    pub fn priority_score(&self) -> f64 {
+        self.targeted_priority_score()
     }
 }
 
@@ -265,6 +307,8 @@ fn parse_bucket_json(v: &JsonVal) -> Result<FailureBucket, String> {
         .and_then(JsonVal::as_f64)
         .unwrap_or(0.5);
     let prev_fail_rate = v.get("prev_fail_rate").and_then(JsonVal::as_f64);
+    let learning_progress = v.get("learning_progress").and_then(JsonVal::as_f64);
+    let forgetting_rate = v.get("forgetting_rate").and_then(JsonVal::as_f64);
     let sample_count = v
         .get("sample_count")
         .and_then(JsonVal::as_i64)
@@ -281,6 +325,8 @@ fn parse_bucket_json(v: &JsonVal) -> Result<FailureBucket, String> {
         required_phenomena,
         fail_rate,
         prev_fail_rate,
+        learning_progress,
+        forgetting_rate,
         sample_count,
         frozen_on_orig_rate,
     })
@@ -385,6 +431,7 @@ pub struct CurriculumBatchReport {
     pub targeted_episodes: usize,
     pub exploration_episodes: usize,
     pub replay_episodes: usize,
+    pub replay_from_forgetting_episodes: usize,
     pub eval_rejected_attempts: usize,
     pub audit_failed: usize,
     pub unique_minimal_dep_graphs: usize,
@@ -407,6 +454,8 @@ impl CurriculumBatchReport {
         out.push_str(&self.exploration_episodes.to_string());
         out.push_str(",\"replay_episodes\":");
         out.push_str(&self.replay_episodes.to_string());
+        out.push_str(",\"replay_from_forgetting_episodes\":");
+        out.push_str(&self.replay_from_forgetting_episodes.to_string());
         out.push_str(",\"eval_rejected_attempts\":");
         out.push_str(&self.eval_rejected_attempts.to_string());
         out.push_str(",\"audit_failed\":");
@@ -455,6 +504,8 @@ impl CurriculumBatchReport {
 
 #[derive(Debug, Clone)]
 pub struct MinimalityAuditReport {
+    pub generation_depth: usize,
+    pub dependency_depth: u32,
     pub total_steps: usize,
     pub closure_steps: Vec<usize>,
     pub intervention_necessary_steps: Vec<usize>,
@@ -462,9 +513,12 @@ pub struct MinimalityAuditReport {
     pub closure_recall: f64,
     pub exact_intervention_match: bool,
     pub exhaustive_checked: bool,
-    pub exhaustive_minimal_subsets_count: usize,
-    pub min_subset_size: usize,
-    pub closure_is_exact_minimal: bool,
+    pub single_init_min_solution_depth: usize,
+    pub single_init_minimal_subsets_count: usize,
+    pub single_init_closure_exact_minimal: bool,
+    pub universal_transform_min_depth: usize,
+    pub universal_transform_minimal_subsets_count: usize,
+    pub universal_transform_closure_exact_minimal: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -483,6 +537,24 @@ pub enum DagStep {
     JoinTransfer {
         donor: u32,
         marker_obj: u32,
+    },
+    CondTransition {
+        gate_obj: u32,
+        expected_level: u32,
+        next_level: u32,
+    },
+    CondJoin {
+        gate_a: u32,
+        req_a: u32,
+        gate_b: u32,
+        req_b: u32,
+        target_obj: u32,
+        target_level: u32,
+    },
+    CondBlockedDistractor {
+        gate_obj: u32,
+        expected_level: u32,
+        next_level: u32,
     },
     DistractorSwap {
         u: u32,
@@ -513,6 +585,9 @@ impl DagStep {
             self,
             DagStep::Swap { .. }
                 | DagStep::JoinTransfer { .. }
+                | DagStep::CondTransition { .. }
+                | DagStep::CondJoin { .. }
+                | DagStep::CondBlockedDistractor { .. }
                 | DagStep::DistractorSwap { .. }
                 | DagStep::DistractorNonCommit { .. }
         )
@@ -526,6 +601,8 @@ impl DagStep {
                 non_committing: None,
                 ..
             } | DagStep::JoinTransfer { .. }
+                | DagStep::CondTransition { .. }
+                | DagStep::CondJoin { .. }
         )
     }
 }
@@ -550,11 +627,16 @@ pub struct DagSimPlan {
     pub steps: Vec<DagStep>,
 }
 
-/// Fast pure simulation of `obj0` ownership under an arbitrary boolean mask over `plan.steps`.
-pub fn simulate_obj_owner_masked(plan: &DagSimPlan, active: &[bool], target_obj: usize) -> u32 {
+/// Pure masked simulation of `obj` ownership from an arbitrary `init_owners` slice.
+pub fn simulate_obj_owner_from_init(
+    plan: &DagSimPlan,
+    active: &[bool],
+    init_owners: &[u32],
+    target_obj: usize,
+) -> u32 {
     let mut held_by_agent: Vec<Option<usize>> = vec![None; plan.n_agents];
-    let mut owner_of_obj: Vec<u32> = plan.init_owners.clone();
-    for (oi, &ag) in plan.init_owners.iter().enumerate() {
+    let mut owner_of_obj: Vec<u32> = init_owners.to_vec();
+    for (oi, &ag) in init_owners.iter().enumerate() {
         held_by_agent[ag as usize] = Some(oi);
     }
     for (idx, step) in plan.steps.iter().enumerate() {
@@ -588,25 +670,151 @@ pub fn simulate_obj_owner_masked(plan: &DagSimPlan, active: &[bool], target_obj:
                 if let Some(item) = held_by_agent[di]
                     && marker_holder != *donor
                 {
-                    // Marker holder receives donor's item; track ownership cleanly even if marker_holder already held something
                     owner_of_obj[item] = marker_holder;
                     held_by_agent[di] = None;
                     if item == *marker_obj as usize {
-                        // unreachable in valid construction
                         held_by_agent[marker_holder as usize] = Some(item);
                     }
                 }
             }
-            DagStep::Swap {
-                non_committing: Some(_),
-                ..
-            }
-            | DagStep::DistractorNonCommit { .. }
-            | DagStep::BitemporalNote { .. }
-            | DagStep::SourceClaimNote { .. } => {}
+            _ => {}
         }
     }
     owner_of_obj[target_obj]
+}
+
+/// Fast pure simulation of `obj0` ownership under an arbitrary boolean mask over `plan.steps`.
+pub fn simulate_obj_owner_masked(plan: &DagSimPlan, active: &[bool], target_obj: usize) -> u32 {
+    simulate_obj_owner_from_init(plan, active, &plan.init_owners, target_obj)
+}
+
+/// Pure masked simulation of `ConditionalGate` levels from an arbitrary `init_levels` slice.
+pub fn simulate_cond_gate_from_init(
+    plan: &DagSimPlan,
+    active: &[bool],
+    init_levels: &[u32],
+    target_obj: usize,
+) -> u32 {
+    let mut levels = init_levels.to_vec();
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if !active.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        match step {
+            DagStep::CondTransition {
+                gate_obj,
+                expected_level,
+                next_level,
+            }
+            | DagStep::CondBlockedDistractor {
+                gate_obj,
+                expected_level,
+                next_level,
+            } => {
+                let gi = *gate_obj as usize;
+                if gi < levels.len() && levels[gi] == *expected_level {
+                    levels[gi] = *next_level;
+                }
+            }
+            DagStep::CondJoin {
+                gate_a,
+                req_a,
+                gate_b,
+                req_b,
+                target_obj: tgt,
+                target_level,
+            } => {
+                let ga = *gate_a as usize;
+                let gb = *gate_b as usize;
+                let ti = *tgt as usize;
+                if ga < levels.len()
+                    && gb < levels.len()
+                    && ti < levels.len()
+                    && levels[ga] == *req_a
+                    && levels[gb] == *req_b
+                {
+                    levels[ti] = *target_level;
+                }
+            }
+            _ => {}
+        }
+    }
+    levels.get(target_obj).copied().unwrap_or(0)
+}
+
+fn simulate_primary_outcome_from_init(plan: &DagSimPlan, active: &[bool], init_state: &[u32]) -> u32 {
+    if plan.topology == TopologyKind::ConditionalGate {
+        simulate_cond_gate_from_init(plan, active, init_state, plan.primary_obj)
+    } else {
+        simulate_obj_owner_from_init(plan, active, init_state, plan.primary_obj)
+    }
+}
+
+fn valid_init_states(plan: &DagSimPlan) -> Vec<Vec<u32>> {
+    if plan.topology == TopologyKind::ConditionalGate {
+        let mut out = Vec::with_capacity(4);
+        let base = vec![0u32; plan.n_objects];
+        out.push(base.clone());
+        if plan.n_objects >= 3 {
+            let mut s1 = base.clone();
+            s1[1] = 1;
+            let mut s2 = base.clone();
+            s2[2] = 1;
+            let mut s3 = base;
+            s3[1] = 1;
+            s3[2] = 1;
+            out.push(s1);
+            out.push(s2);
+            out.push(s3);
+        }
+        return out;
+    }
+
+    let mut out = vec![plan.init_owners.clone()];
+    if matches!(plan.topology, TopologyKind::ForkJoin | TopologyKind::BranchingTree) && plan.n_agents >= 6 {
+        // Vary (obj0_holder in 0..3, obj1_holder in 3..6) while keeping all other agents bijectively assigned
+        for a0 in 0u32..3 {
+            for a1 in 3u32..6 {
+                if a0 == plan.init_owners[0] && a1 == plan.init_owners[1] {
+                    continue;
+                }
+                let mut owners = plan.init_owners.clone();
+                let mut pool_a: Vec<u32> = (0u32..3).filter(|&x| x != a0).collect();
+                let mut pool_b: Vec<u32> = (3u32..6).filter(|&x| x != a1).collect();
+                owners[0] = a0;
+                owners[1] = a1;
+                // Objects 2, 3 originally live in 0..3 / 3..6 respectively
+                if owners.len() > 2 && let Some(v) = pool_a.pop() {
+                    owners[2] = v;
+                }
+                if owners.len() > 3 && let Some(v) = pool_b.pop() {
+                    owners[3] = v;
+                }
+                if owners.len() > 4 && let Some(v) = pool_a.pop() {
+                    owners[4] = v;
+                }
+                if owners.len() > 5 && let Some(v) = pool_b.pop() {
+                    owners[5] = v;
+                }
+                out.push(owners);
+            }
+        }
+    } else {
+        // Rotate active agents' starting possessions (excluding idle distractor agents at the tail)
+        let active_n = match plan.topology {
+            TopologyKind::NestedEpistemic => 4,
+            _ => 4,
+        }
+        .min(plan.n_agents);
+        for shift in 1..active_n {
+            let mut owners = plan.init_owners.clone();
+            for o in owners.iter_mut().take(active_n) {
+                *o = (*o + shift as u32) % (active_n as u32);
+            }
+            out.push(owners);
+        }
+    }
+    out
 }
 
 fn synthetic_fact(
@@ -794,6 +1002,121 @@ pub fn build_dag_sim_plan(
         topology
     };
 
+    if eff_topo == TopologyKind::ConditionalGate {
+        let n_agents = 1usize;
+        let has_decoy = distractor_count > 0
+            || extra_phenomena.contains(&PhenomenonTag::NonCommittingGuard);
+        let n_objects = if d == 1 {
+            if has_decoy { 2 } else { 1 }
+        } else if has_decoy {
+            4
+        } else {
+            3
+        };
+        let actor_idxs = pick_distinct_indices(ACTORS_EN.len(), n_agents, rng);
+        let mut used_objs = BTreeSet::new();
+        let obj_tuples: Vec<(usize, String, String)> = (0..n_objects)
+            .map(|_| pick_object_bilingual(rng, &mut used_objs))
+            .collect();
+        let init_owners = vec![0u32; n_objects];
+
+        let mut backbone_steps: Vec<DagStep> = Vec::new();
+        let mut join_tail: Option<DagStep> = None;
+        if d == 1 {
+            backbone_steps.push(DagStep::CondTransition {
+                gate_obj: 0,
+                expected_level: 0,
+                next_level: 1,
+            });
+        } else {
+            let d_a = d - 1;
+            let d_b = ((d - 1) / 2).max(1);
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            while ia < d_a || ib < d_b {
+                let take_a = if ia >= d_a {
+                    false
+                } else if ib >= d_b {
+                    true
+                } else {
+                    rng.gen_bool()
+                };
+                if take_a {
+                    backbone_steps.push(DagStep::CondTransition {
+                        gate_obj: 1,
+                        expected_level: ia as u32,
+                        next_level: (ia + 1) as u32,
+                    });
+                    ia += 1;
+                } else {
+                    backbone_steps.push(DagStep::CondTransition {
+                        gate_obj: 2,
+                        expected_level: ib as u32,
+                        next_level: (ib + 1) as u32,
+                    });
+                    ib += 1;
+                }
+            }
+            join_tail = Some(DagStep::CondJoin {
+                gate_a: 1,
+                req_a: d_a as u32,
+                gate_b: 2,
+                req_b: d_b as u32,
+                target_obj: 0,
+                target_level: 1,
+            });
+        }
+
+        let mut extras: Vec<DagStep> = Vec::new();
+        if has_decoy {
+            let decoy_obj = (n_objects - 1) as u32;
+            let nd = distractor_count.max(if distractor_count > 0 { distractor_count } else { 1 });
+            for di in 0..nd {
+                extras.push(DagStep::CondBlockedDistractor {
+                    gate_obj: decoy_obj,
+                    expected_level: 9 + (di as u32 % 5),
+                    next_level: 15,
+                });
+            }
+        }
+        let mut steps = Vec::with_capacity(backbone_steps.len() + extras.len() + 1);
+        let mut bi = 0usize;
+        let mut ei = 0usize;
+        while bi < backbone_steps.len() || ei < extras.len() {
+            let pick_extra = if ei >= extras.len() {
+                false
+            } else if bi >= backbone_steps.len() {
+                true
+            } else {
+                rng.gen_range_usize(backbone_steps.len() + extras.len()) < extras.len()
+            };
+            if pick_extra {
+                steps.push(extras[ei].clone());
+                ei += 1;
+            } else {
+                steps.push(backbone_steps[bi].clone());
+                bi += 1;
+            }
+        }
+        if let Some(jt) = join_tail {
+            steps.push(jt);
+        }
+        return DagSimPlan {
+            topology: TopologyKind::ConditionalGate,
+            target_depth: d,
+            n_agents,
+            n_objects,
+            actor_idxs,
+            obj_tuples,
+            init_owners,
+            primary_obj: 0,
+            secondary_obj: None,
+            observer_agent: None,
+            extra_phenomena: extra_phenomena.to_vec(),
+            steps,
+        };
+    }
+
     let (active_agents, secondary_obj, observer_agent): (usize, Option<usize>, Option<u32>) =
         match eff_topo {
             TopologyKind::LinearChain => (4, None, None),
@@ -801,6 +1124,7 @@ pub fn build_dag_sim_plan(
             TopologyKind::BranchingTree => (6, Some(1), None),
             TopologyKind::CycleReturn => (4, None, None),
             TopologyKind::NestedEpistemic => (5, None, Some(4)),
+            TopologyKind::ConditionalGate => unreachable!(),
         };
     let idle_agents = if distractor_count > 0
         || extra_phenomena.contains(&PhenomenonTag::NonCommittingGuard)
@@ -870,6 +1194,7 @@ pub fn build_dag_sim_plan(
                 }
             }
         }
+        TopologyKind::ConditionalGate => unreachable!(),
         TopologyKind::ForkJoin | TopologyKind::BranchingTree => {
             let d1 = d - 1;
             let d2 = match eff_topo {
@@ -1034,6 +1359,9 @@ pub fn realize_dag_plan(
     group_id: u64,
     contrasts: Vec<ContrastLink>,
 ) -> (WorldEpisode, BTreeMap<usize, u32>) {
+    if plan.topology == TopologyKind::ConditionalGate {
+        return realize_conditional_gate_plan(plan, episode_id, group_id, contrasts);
+    }
     let mut entities: Vec<EntityNode> = Vec::with_capacity(plan.n_agents + plan.n_objects);
     for (i, &ai) in plan.actor_idxs.iter().enumerate() {
         entities.push(EntityNode {
@@ -1656,6 +1984,9 @@ pub fn realize_dag_plan(
                     sents_tr.push(format!("Bir dış rapor {ot} hakkında kayıt düştü."));
                 }
             }
+            DagStep::CondTransition { .. }
+            | DagStep::CondJoin { .. }
+            | DagStep::CondBlockedDistractor { .. } => {}
         }
     }
 
@@ -1804,6 +2135,332 @@ pub fn realize_dag_plan(
     (ep, step_to_event_id)
 }
 
+fn realize_conditional_gate_plan(
+    plan: &DagSimPlan,
+    episode_id: u64,
+    group_id: u64,
+    contrasts: Vec<ContrastLink>,
+) -> (WorldEpisode, BTreeMap<usize, u32>) {
+    let mut entities: Vec<EntityNode> = Vec::with_capacity(plan.n_objects);
+    for (i, (oidx, oe, ot)) in plan.obj_tuples.iter().enumerate() {
+        entities.push(EntityNode {
+            id: i as u32,
+            kind: "gate".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: oe.clone(),
+            aliases: vec![ot.clone()],
+            external_ref: Some(format!("gate:{oidx}")),
+        });
+    }
+
+    let mut facts: Vec<FactRec> = Vec::new();
+    let mut events: Vec<EventRec> = Vec::new();
+    let mut step_to_event_id: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut cur_level = vec![0u32; plan.n_objects];
+    let mut cur_fact = vec![0u32; plan.n_objects];
+    let mut next_fact_id = 1u32;
+    let mut next_ev_id = 1u32;
+    let mut sents_en: Vec<String> = Vec::new();
+    let mut sents_tr: Vec<String> = Vec::new();
+    let mut raw_spans_en: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+    let mut raw_spans_tr: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+
+    for oi in 0..plan.n_objects {
+        let fid = next_fact_id;
+        next_fact_id += 1;
+        facts.push(synthetic_fact(
+            fid,
+            "gate_level",
+            oi as u32,
+            vec![("level".to_owned(), SemanticValue::Int(0))],
+            BitemporalSpan {
+                valid_from: Some(TimePoint::Step(0)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(0)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        ));
+        cur_fact[oi] = fid;
+        let oe = &entities[oi].canonical;
+        let ot = &entities[oi].aliases[0];
+        sents_en.push(format!("Initially, the {oe} is at level 0."));
+        sents_tr.push(format!("Başlangıçta {ot} seviye 0 durumundadır."));
+    }
+
+    let mut tags: Vec<String> = vec![
+        "dag_controlled".to_owned(),
+        "conditional_gate".to_owned(),
+        format!("depth_{}", plan.target_depth),
+    ];
+    for p in &plan.extra_phenomena {
+        tags.push(p.as_str().to_owned());
+    }
+
+    for (s_idx, step) in plan.steps.iter().enumerate() {
+        let step_num = (s_idx + 1) as i64;
+        match step {
+            DagStep::CondTransition {
+                gate_obj,
+                expected_level,
+                next_level,
+            } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                let gi = *gate_obj as usize;
+                let fires = gi < cur_level.len() && cur_level[gi] == *expected_level;
+                let mut closed = Vec::new();
+                let mut added = Vec::new();
+                if fires {
+                    let old_fid = cur_fact[gi];
+                    if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                        old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                    }
+                    closed.push(old_fid);
+                    let nfid = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(synthetic_fact(
+                        nfid,
+                        "gate_level",
+                        *gate_obj,
+                        vec![("level".to_owned(), SemanticValue::Int(*next_level as i64))],
+                        BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(step_num)),
+                            valid_until: None,
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: Some(old_fid),
+                            revision_kind: RevisionKind::WorldUpdate,
+                        },
+                    ));
+                    cur_fact[gi] = nfid;
+                    cur_level[gi] = *next_level;
+                    added.push(nfid);
+                }
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "cond_transition".to_owned(),
+                    roles: vec![
+                        ("gate".to_owned(), SemanticValue::Entity(*gate_obj)),
+                        ("expected".to_owned(), SemanticValue::Int(*expected_level as i64)),
+                        ("next".to_owned(), SemanticValue::Int(*next_level as i64)),
+                    ],
+                    polarity: Polarity::Positive,
+                    modality: if fires { Modality::Actual } else { Modality::Hypothetical },
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: fires,
+                    added_fact_ids: added,
+                    closed_fact_ids: closed,
+                    unchanged_entity_ids: (0..plan.n_objects as u32)
+                        .filter(|&id| !fires || id != *gate_obj)
+                        .collect(),
+                });
+                let ge = &entities[gi].canonical;
+                let gt = &entities[gi].aliases[0];
+                let en_s = format!("At step {step_num}, if the {ge} is at level {expected_level}, advance it to level {next_level}; otherwise leave it unchanged.");
+                let tr_s = format!("{step_num}. adımda {gt} seviye {expected_level} durumundaysa seviye {next_level} durumuna geçir, değilse değiştirme.");
+                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                sents_en.push(en_s);
+                sents_tr.push(tr_s);
+            }
+            DagStep::CondJoin {
+                gate_a,
+                req_a,
+                gate_b,
+                req_b,
+                target_obj,
+                target_level,
+            } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                let ga = *gate_a as usize;
+                let gb = *gate_b as usize;
+                let ti = *target_obj as usize;
+                let fires = ga < cur_level.len()
+                    && gb < cur_level.len()
+                    && ti < cur_level.len()
+                    && cur_level[ga] == *req_a
+                    && cur_level[gb] == *req_b;
+                let mut closed = Vec::new();
+                let mut added = Vec::new();
+                if fires {
+                    let old_tfid = cur_fact[ti];
+                    if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_tfid) {
+                        old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                    }
+                    closed.push(old_tfid);
+                    closed.push(cur_fact[ga]);
+                    closed.push(cur_fact[gb]);
+                    let nfid = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(synthetic_fact(
+                        nfid,
+                        "gate_level",
+                        *target_obj,
+                        vec![("level".to_owned(), SemanticValue::Int(*target_level as i64))],
+                        BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(step_num)),
+                            valid_until: None,
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: Some(old_tfid),
+                            revision_kind: RevisionKind::WorldUpdate,
+                        },
+                    ));
+                    cur_fact[ti] = nfid;
+                    cur_level[ti] = *target_level;
+                    added.push(nfid);
+                }
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "cond_join".to_owned(),
+                    roles: vec![
+                        ("gate_a".to_owned(), SemanticValue::Entity(*gate_a)),
+                        ("gate_b".to_owned(), SemanticValue::Entity(*gate_b)),
+                        ("target".to_owned(), SemanticValue::Entity(*target_obj)),
+                    ],
+                    polarity: Polarity::Positive,
+                    modality: if fires { Modality::Actual } else { Modality::Hypothetical },
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: fires,
+                    added_fact_ids: added,
+                    closed_fact_ids: closed,
+                    unchanged_entity_ids: (0..plan.n_objects as u32)
+                        .filter(|&id| !fires || id != *target_obj)
+                        .collect(),
+                });
+                let gae = &entities[ga].canonical;
+                let gbe = &entities[gb].canonical;
+                let te = &entities[ti].canonical;
+                let gat = &entities[ga].aliases[0];
+                let gbt = &entities[gb].aliases[0];
+                let tt = &entities[ti].aliases[0];
+                let en_s = format!("At step {step_num}, if the {gae} is at level {req_a} and the {gbe} is at level {req_b}, unlock the {te} to level {target_level}; otherwise leave it locked.");
+                let tr_s = format!("{step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} durumundaysa {tt} kilidini seviye {target_level} olarak aç, değilse kilitli bırak.");
+                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                sents_en.push(en_s);
+                sents_tr.push(tr_s);
+            }
+            DagStep::CondBlockedDistractor {
+                gate_obj,
+                expected_level,
+                next_level,
+            } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                let gi = *gate_obj as usize;
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "cond_transition".to_owned(),
+                    roles: vec![
+                        ("gate".to_owned(), SemanticValue::Entity(*gate_obj)),
+                        ("expected".to_owned(), SemanticValue::Int(*expected_level as i64)),
+                        ("next".to_owned(), SemanticValue::Int(*next_level as i64)),
+                    ],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Hypothetical,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: false,
+                    added_fact_ids: Vec::new(),
+                    closed_fact_ids: Vec::new(),
+                    unchanged_entity_ids: (0..plan.n_objects as u32).collect(),
+                });
+                tags.push("non_committing_guard".to_owned());
+                let ge = &entities[gi].canonical;
+                let gt = &entities[gi].aliases[0];
+                sents_en.push(format!("At step {step_num}, if the {ge} is at level {expected_level}, advance it to level {next_level}; otherwise leave it unchanged."));
+                sents_tr.push(format!("{step_num}. adımda {gt} seviye {expected_level} durumundaysa seviye {next_level} durumuna geçir, değilse değiştirme."));
+            }
+            _ => {}
+        }
+    }
+
+    let text_en = sents_en.join(" ");
+    let text_tr = sents_tr.join(" ");
+    let spans_en: Vec<TextSpan> = raw_spans_en
+        .into_iter()
+        .filter_map(|(needle, target, mk)| span_for(&text_en, &needle, target, mk))
+        .collect();
+    let spans_tr: Vec<TextSpan> = raw_spans_tr
+        .into_iter()
+        .filter_map(|(needle, target, mk)| span_for(&text_tr, &needle, target, mk))
+        .collect();
+
+    tags.sort_unstable();
+    tags.dedup();
+    let p_fact = facts.iter().find(|f| f.id == cur_fact[0]).cloned().unwrap();
+    let p_en = entities[0].canonical.clone();
+    let p_tr = entities[0].aliases[0].clone();
+    let ep = WorldEpisode {
+        schema_version: WORLD_EPISODE_SCHEMA_VERSION,
+        episode_id,
+        episode_group_id: group_id,
+        producer: "lexq".to_owned(),
+        domain_id: "lexq.world.dag_controlled".to_owned(),
+        compound_tags: tags,
+        entities,
+        facts,
+        events,
+        observations: Vec::new(),
+        beliefs: Vec::new(),
+        info_trace: Vec::new(),
+        surfaces: vec![
+            SurfaceRealization {
+                surface_id: "s_en".to_owned(),
+                lang: Lang::En,
+                text: text_en,
+                style_tags: vec!["dag_controlled".to_owned(), "conditional_gate".to_owned()],
+                spans: spans_en,
+            },
+            SurfaceRealization {
+                surface_id: "s_tr".to_owned(),
+                lang: Lang::Tr,
+                text: text_tr,
+                style_tags: vec!["dag_controlled".to_owned(), "conditional_gate".to_owned()],
+                spans: spans_tr,
+            },
+        ],
+        queries: vec![EpisodeQuery {
+            query_id: "q_primary".to_owned(),
+            kind: QueryKind::FinalState,
+            question_en: format!("What is the final level of the {p_en}?"),
+            question_tr: Some(format!("Senaryo sonunda {p_tr} hangi seviyededir?")),
+            expected_facts: vec![p_fact],
+            expected_answer: Some(format!("level_{}", cur_level[0])),
+            expected_best_query_id: None,
+        }],
+        contrasts,
+        descriptive_hints: DescriptiveHints {
+            structure_hint: Some(format!("dag_conditional_gate_d{}", plan.target_depth)),
+            ambiguity_tags: Vec::new(),
+            notes: vec!["Precondition-gated conditional dependency world with exact universal minimality".to_owned()],
+        },
+        domain_ext: None,
+    };
+    (ep, step_to_event_id)
+}
+
 /// Builds a DAG-first episode group (root + optional counterfactual sibling via deterministic re-simulation).
 #[allow(clippy::too_many_arguments)]
 pub fn build_dag_first_world_group(
@@ -1824,19 +2481,44 @@ pub fn build_dag_first_world_group(
         .position(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
 
     let mut root_contrasts = Vec::new();
-    let cf_plan = if include_contrasts && let Some(si) = first_swap_idx {
-        let mut p2 = plan.clone();
-        if let DagStep::Swap { non_committing, .. } = &mut p2.steps[si] {
-            *non_committing = Some((Polarity::Negative, Modality::Actual));
+    let cf_plan = if include_contrasts {
+        if plan.topology == TopologyKind::ConditionalGate {
+            if let Some(ci) = plan
+                .steps
+                .iter()
+                .position(|s| matches!(s, DagStep::CondTransition { .. }))
+            {
+                let mut p2 = plan.clone();
+                if let DagStep::CondTransition { expected_level, .. } = &mut p2.steps[ci] {
+                    *expected_level = 99;
+                }
+                p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                root_contrasts.push(ContrastLink {
+                    target_episode_id: cf_id,
+                    kind: ContrastKind::PolarityFlip,
+                    changed_axes: vec!["precondition".to_owned()],
+                    preserves_meaning: false,
+                });
+                Some(p2)
+            } else {
+                None
+            }
+        } else if let Some(si) = first_swap_idx {
+            let mut p2 = plan.clone();
+            if let DagStep::Swap { non_committing, .. } = &mut p2.steps[si] {
+                *non_committing = Some((Polarity::Negative, Modality::Actual));
+            }
+            p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+            root_contrasts.push(ContrastLink {
+                target_episode_id: cf_id,
+                kind: ContrastKind::PolarityFlip,
+                changed_axes: vec!["polarity".to_owned()],
+                preserves_meaning: false,
+            });
+            Some(p2)
+        } else {
+            None
         }
-        p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
-        root_contrasts.push(ContrastLink {
-            target_episode_id: cf_id,
-            kind: ContrastKind::PolarityFlip,
-            changed_axes: vec!["polarity".to_owned()],
-            preserves_meaning: false,
-        });
-        Some(p2)
     } else {
         None
     };
@@ -1861,26 +2543,34 @@ pub fn build_dag_first_world_group(
 }
 
 /// Verifies that the static backward-closure slice for `q_primary` (query 0) matches true
-/// counterfactual intervention necessity — and for small plans (`<= 10` steps), runs exact
-/// exhaustive `2^n` subset removal search.
+/// counterfactual intervention necessity — and for small plans (`<= 10` event steps), runs exact
+/// exhaustive `2^n` subset removal search under BOTH single-initial-state endpoint preservation
+/// AND universal all-valid-initial-states functional equivalence.
 pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
     let n = plan.steps.len();
     let (ep, step_to_ev) = realize_dag_plan(plan, 1, 1, Vec::new());
     let ev_to_step: BTreeMap<u32, usize> =
         step_to_ev.iter().map(|(&si, &eid)| (eid, si)).collect();
 
-    let closure_set: BTreeSet<usize> = ep
+    let (dep_depth, closure_set): (u32, BTreeSet<usize>) = ep
         .minimal_slice_for_query(0)
-        .map(|(_, ev_ids, _)| {
-            ev_ids
+        .map(|(fp, ev_ids, _)| {
+            let s = ev_ids
                 .into_iter()
                 .filter_map(|eid| ev_to_step.get(&eid).copied())
-                .collect()
+                .collect();
+            (fp.causal_depth, s)
         })
         .unwrap_or_default();
 
+    let init_states = valid_init_states(plan);
+    let base_init = &init_states[0];
     let all_on = vec![true; n];
-    let gold_owner = simulate_obj_owner_masked(plan, &all_on, plan.primary_obj);
+    let gold_outcome = simulate_primary_outcome_from_init(plan, &all_on, base_init);
+    let gold_table: Vec<u32> = init_states
+        .iter()
+        .map(|st| simulate_primary_outcome_from_init(plan, &all_on, st))
+        .collect();
 
     let mut necessary_set: BTreeSet<usize> = BTreeSet::new();
     let mut mask = vec![true; n];
@@ -1889,8 +2579,8 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
             continue;
         }
         mask[i] = false;
-        let alt = simulate_obj_owner_masked(plan, &mask, plan.primary_obj);
-        if alt != gold_owner {
+        let alt = simulate_primary_outcome_from_init(plan, &mask, base_init);
+        if alt != gold_outcome {
             necessary_set.insert(i);
         }
         mask[i] = true;
@@ -1909,48 +2599,81 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
     };
     let exact_intervention_match = closure_set == necessary_set;
 
+    let filter_minimal = |valid: &[u32]| -> Vec<u32> {
+        let mut mins = Vec::new();
+        for &vm in valid {
+            if !valid.iter().any(|&other| other != vm && (other & vm) == other) {
+                mins.push(vm);
+            }
+        }
+        mins
+    };
+
     // Exact exhaustive 2^n subset removal check on small event plans
     let event_step_idxs: Vec<usize> = (0..n).filter(|&i| plan.steps[i].is_event_step()).collect();
     let m = event_step_idxs.len();
-    let (exhaustive_checked, exhaustive_minimal_subsets_count, min_subset_size, closure_is_exact_minimal) =
-        if m <= 10 {
-            let total_masks = 1usize << m;
-            let mut valid_masks: Vec<u32> = Vec::new();
-            let mut test_mask = vec![false; n];
-            for bits in 0..total_masks {
-                for (bi, &si) in event_step_idxs.iter().enumerate() {
-                    test_mask[si] = ((bits >> bi) & 1) == 1;
-                }
-                if simulate_obj_owner_masked(plan, &test_mask, plan.primary_obj) == gold_owner {
-                    valid_masks.push(bits as u32);
-                }
-            }
-            // Filter strictly to inclusion-minimal valid subsets
-            let mut min_masks: Vec<u32> = Vec::new();
-            for &vm in &valid_masks {
-                let has_strict_sub = valid_masks.iter().any(|&other| other != vm && (other & vm) == other);
-                if !has_strict_sub {
-                    min_masks.push(vm);
-                }
-            }
-            let min_sz = min_masks
-                .iter()
-                .map(|b| b.count_ones() as usize)
-                .min()
-                .unwrap_or(0);
-            let mut closure_bits = 0u32;
+    let (
+        exhaustive_checked,
+        single_init_min_solution_depth,
+        single_init_minimal_subsets_count,
+        single_init_closure_exact_minimal,
+        universal_transform_min_depth,
+        universal_transform_minimal_subsets_count,
+        universal_transform_closure_exact_minimal,
+    ) = if m <= 10 {
+        let total_masks = 1usize << m;
+        let mut single_valid: Vec<u32> = Vec::new();
+        let mut univ_valid: Vec<u32> = Vec::new();
+        let mut test_mask = vec![false; n];
+        for bits in 0..total_masks {
             for (bi, &si) in event_step_idxs.iter().enumerate() {
-                if closure_set.contains(&si) {
-                    closure_bits |= 1u32 << bi;
+                test_mask[si] = ((bits >> bi) & 1) == 1;
+            }
+            if simulate_primary_outcome_from_init(plan, &test_mask, base_init) == gold_outcome {
+                single_valid.push(bits as u32);
+                let all_match = init_states
+                    .iter()
+                    .zip(gold_table.iter())
+                    .all(|(st, &exp)| simulate_primary_outcome_from_init(plan, &test_mask, st) == exp);
+                if all_match {
+                    univ_valid.push(bits as u32);
                 }
             }
-            let closure_exact = min_masks.contains(&closure_bits);
-            (true, min_masks.len(), min_sz, closure_exact)
-        } else {
-            (false, 0, necessary_set.len(), exact_intervention_match)
-        };
+        }
+        let mut closure_bits = 0u32;
+        for (bi, &si) in event_step_idxs.iter().enumerate() {
+            if closure_set.contains(&si) {
+                closure_bits |= 1u32 << bi;
+            }
+        }
+        let s_mins = filter_minimal(&single_valid);
+        let u_mins = filter_minimal(&univ_valid);
+        let s_min_sz = s_mins.iter().map(|b| b.count_ones() as usize).min().unwrap_or(0);
+        let u_min_sz = u_mins.iter().map(|b| b.count_ones() as usize).min().unwrap_or(0);
+        (
+            true,
+            s_min_sz,
+            s_mins.len(),
+            s_mins.contains(&closure_bits),
+            u_min_sz,
+            u_mins.len(),
+            u_mins.contains(&closure_bits),
+        )
+    } else {
+        (
+            false,
+            necessary_set.len(),
+            0,
+            exact_intervention_match,
+            necessary_set.len(),
+            0,
+            exact_intervention_match,
+        )
+    };
 
     MinimalityAuditReport {
+        generation_depth: plan.target_depth,
+        dependency_depth: dep_depth,
         total_steps: n,
         closure_steps: closure_set.into_iter().collect(),
         intervention_necessary_steps: necessary_set.into_iter().collect(),
@@ -1958,9 +2681,12 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
         closure_recall: recall,
         exact_intervention_match,
         exhaustive_checked,
-        exhaustive_minimal_subsets_count,
-        min_subset_size,
-        closure_is_exact_minimal,
+        single_init_min_solution_depth,
+        single_init_minimal_subsets_count,
+        single_init_closure_exact_minimal,
+        universal_transform_min_depth,
+        universal_transform_minimal_subsets_count,
+        universal_transform_closure_exact_minimal,
     }
 }
 
@@ -1970,12 +2696,22 @@ pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
 
 fn sample_weighted_bucket<'a>(
     buckets: &'a [FailureBucket],
+    for_replay: bool,
     rng: &mut SplitMix64,
 ) -> Option<&'a FailureBucket> {
     if buckets.is_empty() {
         return None;
     }
-    let weights: Vec<f64> = buckets.iter().map(FailureBucket::priority_score).collect();
+    let weights: Vec<f64> = buckets
+        .iter()
+        .map(|b| {
+            if for_replay {
+                b.replay_priority_score()
+            } else {
+                b.targeted_priority_score()
+            }
+        })
+        .collect();
     let total: f64 = weights.iter().sum();
     if total <= 0.0 {
         return Some(&buckets[rng.gen_range_usize(buckets.len())]);
@@ -2032,6 +2768,14 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
     let mut done_e = 0usize;
     let mut done_r = 0usize;
 
+    // Effective replay pool: explicit replay_buckets + any failure_bucket showing forgetting/regression
+    let mut replay_pool: Vec<FailureBucket> = spec.replay_buckets.clone();
+    for fb in &spec.failure_buckets {
+        if fb.forgetting_signal() > 0.0 {
+            replay_pool.push(fb.clone());
+        }
+    }
+
     while out.len() < spec.count && slot < max_attempts {
         let mut rng = SplitMix64::from_coords(spec.seed, spec.shard_id, slot, 0xC077_1C01);
         let group_id = non_zero_group_id(spec.seed, spec.shard_id, slot);
@@ -2047,9 +2791,9 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             0u8
         };
 
-        let (topo, depth, phenomena, contrasts, bucket_label) = match arm {
+        let (topo, depth, phenomena, contrasts, bucket_label, is_forgetting_replay) = match arm {
             0 => {
-                if let Some(b) = sample_weighted_bucket(&spec.failure_buckets, &mut rng) {
+                if let Some(b) = sample_weighted_bucket(&spec.failure_buckets, false, &mut rng) {
                     let tp = b
                         .topology
                         .unwrap_or_else(|| active_topos[rng.gen_range_usize(active_topos.len())]);
@@ -2058,11 +2802,11 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                         .unwrap_or_else(|| d_min + rng.gen_range_usize(d_max - d_min + 1))
                         .clamp(1, 48);
                     let force_cf = spec.include_contrasts || b.frozen_on_orig_rate > 0.25;
-                    (tp, dp, b.required_phenomena.clone(), force_cf, b.bucket_id.clone())
+                    (tp, dp, b.required_phenomena.clone(), force_cf, b.bucket_id.clone(), false)
                 } else {
                     let tp = active_topos[rng.gen_range_usize(active_topos.len())];
                     let dp = d_min + rng.gen_range_usize(d_max - d_min + 1);
-                    (tp, dp, Vec::new(), spec.include_contrasts, "explore_fallback".to_owned())
+                    (tp, dp, Vec::new(), spec.include_contrasts, "explore_fallback".to_owned(), false)
                 }
             }
             1 => {
@@ -2075,10 +2819,10 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                 if rng.gen_bool() {
                     ph.push(PhenomenonTag::SourceClaim);
                 }
-                (tp, dp, ph, spec.include_contrasts, "exploration".to_owned())
+                (tp, dp, ph, spec.include_contrasts, "exploration".to_owned(), false)
             }
             _ => {
-                if let Some(b) = sample_weighted_bucket(&spec.replay_buckets, &mut rng) {
+                if let Some(b) = sample_weighted_bucket(&replay_pool, true, &mut rng) {
                     let tp = b
                         .topology
                         .unwrap_or_else(|| active_topos[rng.gen_range_usize(active_topos.len())]);
@@ -2086,11 +2830,12 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                         .target_depth
                         .unwrap_or_else(|| 2 + rng.gen_range_usize(3))
                         .clamp(1, 48);
-                    (tp, dp, b.required_phenomena.clone(), spec.include_contrasts, b.bucket_id.clone())
+                    let is_fg = b.forgetting_signal() > 0.0;
+                    (tp, dp, b.required_phenomena.clone(), spec.include_contrasts, b.bucket_id.clone(), is_fg)
                 } else {
                     let tp = active_topos[rng.gen_range_usize(active_topos.len())];
                     let dp = (2 + rng.gen_range_usize(3)).min(d_max);
-                    (tp, dp, Vec::new(), spec.include_contrasts, "replay_default".to_owned())
+                    (tp, dp, Vec::new(), spec.include_contrasts, "replay_default".to_owned(), false)
                 }
             }
         };
@@ -2160,6 +2905,9 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                 _ => {
                     done_r += 1;
                     report.replay_episodes += 1;
+                    if is_forgetting_replay {
+                        report.replay_from_forgetting_episodes += 1;
+                    }
                 }
             }
             out.push(ep.masked_view(spec.view_mask));

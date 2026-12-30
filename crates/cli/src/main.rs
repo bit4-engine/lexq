@@ -3016,12 +3016,13 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
 fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-depth-bench [--depths 2,4,8,16,32] [--per-depth N] [--distractors K] [--verify-minimality] [--seed N] [--out-dir DIR]",
+        "Usage: lexq-cli episode-depth-bench [--depths 2,4,8,16,32] [--per-depth N] [--topology NAME] [--distractors K] [--verify-minimality] [--seed N] [--out-dir DIR]",
     ) {
         return rc;
     }
     let mut depths: Vec<usize> = vec![2, 4, 8, 16, 32];
     let mut per_depth: usize = 2_000;
+    let mut only_topo: Option<TopologyKind> = None;
     let mut distractors: usize = 0;
     let mut verify_min = false;
     let mut seed: u64 = 2026;
@@ -3066,6 +3067,14 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
                 verify_min = true;
                 i += 1;
             }
+            "--topology" => {
+                let Some(v) = args.get(i + 1).and_then(|s| TopologyKind::parse(s)) else {
+                    eprintln!("invalid --topology");
+                    return ExitCode::from(2);
+                };
+                only_topo = Some(v);
+                i += 2;
+            }
             "--seed" => {
                 let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
                     eprintln!("invalid --seed");
@@ -3102,7 +3111,7 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
         let results: Vec<(Vec<WorldEpisode>, lexq_gen::curriculum::DagSimPlan)> = (0..per_depth)
             .into_par_iter()
             .map(|idx| {
-                let topo = TopologyKind::ALL[idx % TopologyKind::ALL.len()];
+                let topo = only_topo.unwrap_or(TopologyKind::ALL[idx % TopologyKind::ALL.len()]);
                 let mut rng = SplitMix64::from_coords(seed, d as u32, idx as u64, 0xD397_1100);
                 let gid = (d as u64)
                     .wrapping_mul(1_000_000)
@@ -3194,14 +3203,20 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
 
         let mut min_block = String::new();
         if verify_min && !plans.is_empty() {
+            let mut dep_sum = 0.0f64;
             let mut p_sum = 0.0f64;
             let mut r_sum = 0.0f64;
             let mut exact_cnt = 0usize;
             let mut exh_checked = 0usize;
-            let mut exh_exact = 0usize;
-            let mut exh_subs_sum = 0usize;
+            let mut s_exact = 0usize;
+            let mut s_subs_sum = 0usize;
+            let mut s_depth_sum = 0usize;
+            let mut u_exact = 0usize;
+            let mut u_subs_sum = 0usize;
+            let mut u_depth_sum = 0usize;
             for pl in &plans {
                 let mr = verify_plan_minimality(pl);
+                dep_sum += mr.dependency_depth as f64;
                 p_sum += mr.closure_precision;
                 r_sum += mr.closure_recall;
                 if mr.exact_intervention_match {
@@ -3209,30 +3224,34 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
                 }
                 if mr.exhaustive_checked {
                     exh_checked += 1;
-                    if mr.closure_is_exact_minimal {
-                        exh_exact += 1;
+                    if mr.single_init_closure_exact_minimal {
+                        s_exact += 1;
                     }
-                    exh_subs_sum += mr.exhaustive_minimal_subsets_count;
+                    s_subs_sum += mr.single_init_minimal_subsets_count;
+                    s_depth_sum += mr.single_init_min_solution_depth;
+                    if mr.universal_transform_closure_exact_minimal {
+                        u_exact += 1;
+                    }
+                    u_subs_sum += mr.universal_transform_minimal_subsets_count;
+                    u_depth_sum += mr.universal_transform_min_depth;
                 }
             }
             let pn = plans.len() as f64;
-            let exh_rate = if exh_checked > 0 {
-                (exh_exact as f64) / (exh_checked as f64)
-            } else {
-                0.0
-            };
-            let exh_avg_subs = if exh_checked > 0 {
-                (exh_subs_sum as f64) / (exh_checked as f64)
-            } else {
-                0.0
-            };
+            let ec_f = exh_checked.max(1) as f64;
             let _ = write!(
                 min_block,
-                ",\"minimality\":{{\"checked\":{},\"avg_closure_precision\":{:.4},\"avg_closure_recall\":{:.4},\"exact_intervention_match_rate\":{:.4},\"exhaustive_checked\":{exh_checked},\"exhaustive_exact_minimal_rate\":{exh_rate:.4},\"avg_exhaustive_minimal_subsets\":{exh_avg_subs:.2}}}",
+                ",\"minimality\":{{\"checked\":{},\"generation_depth\":{d},\"avg_dependency_depth\":{:.3},\"avg_closure_precision\":{:.4},\"avg_closure_recall\":{:.4},\"exact_intervention_match_rate\":{:.4},\"exhaustive_checked\":{exh_checked},\"avg_single_init_min_depth\":{:.2},\"single_init_exact_minimal_rate\":{:.4},\"avg_single_init_subsets\":{:.2},\"avg_universal_transform_min_depth\":{:.2},\"universal_transform_exact_minimal_rate\":{:.4},\"avg_universal_transform_subsets\":{:.2}}}",
                 plans.len(),
+                dep_sum / pn,
                 p_sum / pn,
                 r_sum / pn,
                 (exact_cnt as f64) / pn,
+                if exh_checked > 0 { (s_depth_sum as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (s_exact as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (s_subs_sum as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (u_depth_sum as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (u_exact as f64) / ec_f } else { 0.0 },
+                if exh_checked > 0 { (u_subs_sum as f64) / ec_f } else { 0.0 },
             );
         }
 
