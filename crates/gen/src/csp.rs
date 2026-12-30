@@ -396,3 +396,188 @@ pub fn solve_grid_count(n: usize, clues: &[GridClue], max_count: usize) -> GridS
     );
     res
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderEnumResult {
+    pub solutions: Vec<Vec<usize>>,
+    /// `true` iff the solver exhausted the full search space without hitting `max_solutions`.
+    pub exact: bool,
+}
+
+/// Enumerates up to `max_solutions` valid permutations (`n <= 8`).
+/// Sets `exact = true` strictly when `total_solutions <= max_solutions`; otherwise sets
+/// `exact = false` so callers can label counts as `CountPrecision::LowerBound`.
+pub fn enumerate_order_solutions(
+    n: usize,
+    clues: &[OrderClue],
+    max_solutions: usize,
+) -> OrderEnumResult {
+    assert!(n <= 8);
+    let mut order = [usize::MAX; 8];
+    let mut pos_of = [usize::MAX; 8];
+    let mut used_mask: u8 = 0;
+
+    let all_mask: u8 = if n == 8 { 0xFF } else { (1u8 << n) - 1 };
+    let mut domain = [all_mask; 8];
+    for clue in clues {
+        match *clue {
+            OrderClue::AtPos(e, p) => {
+                if p < n {
+                    domain[e] &= 1u8 << p;
+                } else {
+                    domain[e] = 0;
+                }
+            }
+            OrderClue::NotAtPos(e, p) => {
+                if p < n {
+                    domain[e] &= !(1u8 << p);
+                }
+            }
+            OrderClue::Before(a, b) | OrderClue::ImmediatelyBefore(a, b) => {
+                if a == b {
+                    return OrderEnumResult {
+                        solutions: Vec::new(),
+                        exact: true,
+                    };
+                }
+                domain[a] &= !(1u8 << (n - 1));
+                domain[b] &= !1u8;
+            }
+        }
+    }
+    for &d in &domain[..n] {
+        if d == 0 {
+            return OrderEnumResult {
+                solutions: Vec::new(),
+                exact: true,
+            };
+        }
+    }
+
+    let cap = max_solutions.saturating_add(1);
+    let mut solutions = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn backtrack(
+        pos: usize,
+        n: usize,
+        clues: &[OrderClue],
+        domain: &[u8; 8],
+        order: &mut [usize; 8],
+        pos_of: &mut [usize; 8],
+        used_mask: &mut u8,
+        cap: usize,
+        solutions: &mut Vec<Vec<usize>>,
+    ) {
+        if solutions.len() >= cap {
+            return;
+        }
+        if pos == n {
+            for clue in clues {
+                let ok = match *clue {
+                    OrderClue::Before(a, b) => pos_of[a] < pos_of[b],
+                    OrderClue::ImmediatelyBefore(a, b) => pos_of[a] + 1 == pos_of[b],
+                    OrderClue::AtPos(e, p) => pos_of[e] == p,
+                    OrderClue::NotAtPos(e, p) => pos_of[e] != p,
+                };
+                if !ok {
+                    return;
+                }
+            }
+            solutions.push(order[..n].to_vec());
+            return;
+        }
+
+        for e in 0..n {
+            if (*used_mask & (1u8 << e)) != 0 || (domain[e] & (1u8 << pos)) == 0 {
+                continue;
+            }
+            order[pos] = e;
+            pos_of[e] = pos;
+            let mut partial_ok = true;
+            for clue in clues {
+                match *clue {
+                    OrderClue::Before(a, b) => {
+                        if a == e && pos_of[b] != usize::MAX && pos >= pos_of[b] {
+                            partial_ok = false;
+                            break;
+                        }
+                        if b == e && pos_of[a] != usize::MAX && pos_of[a] >= pos {
+                            partial_ok = false;
+                            break;
+                        }
+                    }
+                    OrderClue::ImmediatelyBefore(a, b) => {
+                        if b == e && (pos == 0 || order[pos - 1] != a) {
+                            partial_ok = false;
+                            break;
+                        }
+                    }
+                    OrderClue::AtPos(x, p) => {
+                        if x == e && pos != p {
+                            partial_ok = false;
+                            break;
+                        }
+                    }
+                    OrderClue::NotAtPos(x, p) => {
+                        if x == e && pos == p {
+                            partial_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if partial_ok {
+                *used_mask |= 1u8 << e;
+                backtrack(pos + 1, n, clues, domain, order, pos_of, used_mask, cap, solutions);
+                *used_mask &= !(1u8 << e);
+            }
+            order[pos] = usize::MAX;
+            pos_of[e] = usize::MAX;
+            if solutions.len() >= cap {
+                return;
+            }
+        }
+    }
+
+    backtrack(
+        0,
+        n,
+        clues,
+        &domain,
+        &mut order,
+        &mut pos_of,
+        &mut used_mask,
+        cap,
+        &mut solutions,
+    );
+    let exact = solutions.len() <= max_solutions;
+    if !exact {
+        solutions.truncate(max_solutions);
+    }
+    OrderEnumResult { solutions, exact }
+}
+
+/// Computes an exact minimal unsatisfiable core of clue indices when `clues` admits 0 solutions.
+/// Returns an empty vector if `clues` is satisfiable.
+pub fn compute_minimal_unsat_core_order(n: usize, clues: &[OrderClue]) -> Vec<usize> {
+    if solve_order_count(n, clues, 1).count > 0 {
+        return Vec::new();
+    }
+    let mut keep = vec![true; clues.len()];
+    for i in 0..clues.len() {
+        keep[i] = false;
+        let sub: Vec<OrderClue> = clues
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &c)| keep[j].then_some(c))
+            .collect();
+        if solve_order_count(n, &sub, 1).count > 0 {
+            keep[i] = true;
+        }
+    }
+    keep.into_iter()
+        .enumerate()
+        .filter_map(|(i, k)| k.then_some(i))
+        .collect()
+}

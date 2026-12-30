@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod csp;
+pub mod episode_gen;
 #[cfg(feature = "native")]
 pub mod filter;
 pub mod index;
@@ -17,6 +18,10 @@ pub mod skins;
 #[cfg(feature = "native")]
 pub mod stream;
 pub mod tr;
+
+pub use episode_gen::{EpisodeFamily, EpisodeGenConfig, generate_episode_batch};
+#[cfg(feature = "native")]
+pub use episode_gen::{EpisodeManifest, generate_episode_stream};
 
 #[cfg(feature = "native")]
 pub use filter::{

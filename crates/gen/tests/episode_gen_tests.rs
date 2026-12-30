@@ -1,0 +1,295 @@
+use std::collections::BTreeSet;
+
+use lexq_core::episode::{
+    ContrastKind, EpistemicStatus, EpisodeSplitMode, InfoStepRole, QueryKind, WorldEpisode,
+};
+use lexq_core::episode_bin::{LxepShard, write_lxep_shard};
+use lexq_core::types::PackSplit;
+use lexq_gen::episode_gen::{EpisodeFamily, EpisodeGenConfig, generate_episode_batch};
+use lexq_verify::episode::{
+    SemanticIsoOptions, VariantEval, audit_world_episode, score_twin_probe,
+    verify_semantic_state_isomorphic,
+};
+
+#[test]
+fn all_six_families_audit_and_round_trip_jsonl_lxep() {
+    let cfg = EpisodeGenConfig {
+        seed: 2026,
+        shard_id: 0,
+        count: 60,
+        include_contrasts: true,
+        ..EpisodeGenConfig::default()
+    };
+    let eps = generate_episode_batch(&cfg, None, None);
+    assert_eq!(eps.len(), 60);
+
+    // Every episode passes strict audit and round-trips through JSONL and .lxep identically
+    let shard_bytes = write_lxep_shard(&eps);
+    let shard = LxepShard::from_bytes(shard_bytes).expect("valid .lxep shard");
+    assert_eq!(shard.len(), eps.len());
+
+    let mut seen_domains = BTreeSet::new();
+    for (i, ep) in eps.iter().enumerate() {
+        let audit = audit_world_episode(ep);
+        assert!(
+            audit.ok,
+            "episode {} ({}) failed audit: {:?}",
+            ep.episode_id, ep.domain_id, audit.errors
+        );
+        let j = WorldEpisode::from_jsonl_line(&ep.to_jsonl_line()).unwrap();
+        let b = shard.get(i).unwrap();
+        assert_eq!(&j, ep);
+        assert_eq!(&b, ep);
+        seen_domains.insert(ep.domain_id.clone());
+    }
+    for fam in EpisodeFamily::ALL {
+        assert!(
+            seen_domains.contains(fam.domain_id()),
+            "missing domain {}",
+            fam.domain_id()
+        );
+    }
+}
+
+#[test]
+fn csp_info_gain_redundant_eig_and_unsat_core() {
+    let eps = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 7,
+            count: 6,
+            families: vec![EpisodeFamily::CspInfoGain],
+            include_contrasts: true,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let root = &eps[0];
+    assert!(
+        root.info_trace
+            .iter()
+            .any(|s| s.world_count_before > s.world_count_after)
+    );
+    assert!(
+        root.info_trace
+            .iter()
+            .any(|s| s.role == InfoStepRole::Redundant
+                && s.world_ig_bits.is_some_and(|g| g.abs() < 1e-9))
+    );
+    let eig_step = root
+        .info_trace
+        .iter()
+        .find(|s| !s.optimal_next_queries.is_empty())
+        .expect("must include EIG candidate queries");
+    let best_q = &eig_step.optimal_next_queries[0];
+    let q_missing = root
+        .queries
+        .iter()
+        .find(|q| q.kind == QueryKind::MissingInfoBestQuery)
+        .expect("must emit MissingInfoBestQuery");
+    assert_eq!(
+        q_missing.expected_best_query_id.as_deref(),
+        Some(best_q.query_id.as_str())
+    );
+
+    let contra = eps
+        .iter()
+        .find(|e| e.info_trace.iter().any(|s| s.role == InfoStepRole::Contradiction))
+        .expect("must emit contradiction sibling");
+    assert!(
+        contra
+            .info_trace
+            .iter()
+            .any(|s| !s.unsat_core_steps.is_empty())
+    );
+}
+
+#[test]
+fn state_transfer_counterfactuals_twin_probe_strict() {
+    let eps = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 19,
+            count: 4,
+            families: vec![EpisodeFamily::StateTransferCounterfactual],
+            include_contrasts: true,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let root = &eps[0];
+    let opts = SemanticIsoOptions::default();
+    let root_gold = &root.queries[0].expected_facts;
+    assert_eq!(root_gold.len(), 1);
+
+    let mut variants = Vec::new();
+    let mut frozen_variants = Vec::new();
+    for link in &root.contrasts {
+        let sib = eps.iter().find(|e| e.episode_id == link.target_episode_id).unwrap();
+        let sib_gold = &sib.queries[0].expected_facts;
+        let own_ok = verify_semantic_state_isomorphic(
+            &sib.entities,
+            sib_gold,
+            &sib.entities,
+            sib_gold,
+            opts,
+        )
+        .matched;
+        let orig_match = verify_semantic_state_isomorphic(
+            &root.entities,
+            root_gold,
+            &sib.entities,
+            sib_gold,
+            opts,
+        )
+        .matched;
+        variants.push(VariantEval {
+            episode_id: sib.episode_id,
+            kind: link.kind,
+            matched_own_gold: own_ok,
+            matched_orig_gold: orig_match,
+        });
+        if link.kind == ContrastKind::RoleSwap {
+            frozen_variants.push(VariantEval {
+                episode_id: sib.episode_id,
+                kind: link.kind,
+                matched_own_gold: false,
+                matched_orig_gold: true,
+            });
+        }
+    }
+    assert!(score_twin_probe(true, &variants).strict_twin_pass);
+    let frozen_res = score_twin_probe(true, &frozen_variants);
+    assert!(!frozen_res.strict_twin_pass);
+    assert_eq!(frozen_res.counterfactual_frozen_on_orig, 1);
+}
+
+#[test]
+fn bitemporal_observer_and_wiki_epistemic_invariants() {
+    let bt = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 5,
+            count: 2,
+            families: vec![EpisodeFamily::BitemporalRevision],
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    for q in &bt[0].queries {
+        if let QueryKind::BitemporalAsOf {
+            valid_at,
+            recorded_at,
+        } = &q.kind
+        {
+            let got: Vec<u32> = bt[0]
+                .facts_as_of(valid_at, recorded_at)
+                .into_iter()
+                .map(|f| f.id)
+                .collect();
+            let exp: Vec<u32> = q.expected_facts.iter().map(|f| f.id).collect();
+            assert_eq!(got, exp);
+        }
+    }
+
+    let obs = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 6,
+            count: 1,
+            families: vec![EpisodeFamily::MultiAgentObserver],
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    assert!(obs[0].beliefs.iter().any(|b| b.about_belief_id.is_some()));
+    assert_ne!(
+        obs[0].queries[0].expected_answer,
+        obs[0].queries[1].expected_answer
+    );
+
+    let wiki = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 8,
+            count: 6,
+            families: vec![EpisodeFamily::WikiSourceEpistemic],
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    for ep in &wiki {
+        for f in &ep.facts {
+            assert_ne!(
+                f.epistemic,
+                EpistemicStatus::SyntheticWorldTruth,
+                "wiki claims must never be labeled SyntheticWorldTruth"
+            );
+        }
+    }
+}
+
+#[test]
+fn episode_split_isolation_group_and_compound_ood() {
+    let tr_g = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 99,
+            count: 40,
+            split: PackSplit::Train,
+            split_mode: EpisodeSplitMode::GroupRandom,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let ev_g = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 99,
+            count: 20,
+            split: PackSplit::Eval,
+            split_mode: EpisodeSplitMode::GroupRandom,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let tr_ids: BTreeSet<u64> = tr_g.iter().map(|e| e.episode_group_id).collect();
+    let ev_ids: BTreeSet<u64> = ev_g.iter().map(|e| e.episode_group_id).collect();
+    assert!(tr_ids.is_disjoint(&ev_ids));
+
+    let tr_c = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 100,
+            count: 40,
+            split: PackSplit::Train,
+            split_mode: EpisodeSplitMode::CompoundOod,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let ev_c = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 100,
+            count: 10,
+            split: PackSplit::Eval,
+            split_mode: EpisodeSplitMode::CompoundOod,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    let root_sigs = |eps: &[WorldEpisode]| -> BTreeSet<u64> {
+        let mut seen_groups = BTreeSet::new();
+        let mut sigs = BTreeSet::new();
+        for e in eps {
+            if seen_groups.insert(e.episode_group_id) {
+                sigs.insert(e.compound_signature());
+            }
+        }
+        sigs
+    };
+    let tr_sigs = root_sigs(&tr_c);
+    let ev_sigs = root_sigs(&ev_c);
+    assert!(tr_sigs.is_disjoint(&ev_sigs));
+}
