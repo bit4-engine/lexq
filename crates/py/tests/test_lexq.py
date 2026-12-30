@@ -444,6 +444,37 @@ def test_world_episode_fixture_pack_integrity() -> None:
     assert ev_t.issubset(tr_t), f"unseen atomic tags in eval_ood: {ev_t - tr_t}"
 
 
+def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
+    spec = {
+        "seed": 77,
+        "count": 40,
+        "target_depth_min": 2,
+        "target_depth_max": 8,
+        "distractor_count": 2,
+        "mix": {"targeted_ratio": 0.6, "exploration_ratio": 0.2, "replay_ratio": 0.2},
+        "failure_buckets": [
+            {
+                "bucket_id": "d8_fj",
+                "target_depth": 8,
+                "topology": "fork_join",
+                "required_phenomena": ["state_relay_swap"],
+                "fail_rate": 0.85,
+                "prev_fail_rate": 0.95,
+                "sample_count": 20,
+                "frozen_on_orig_rate": 0.4,
+            }
+        ],
+    }
+    eps, rep = lexq.generate_curriculum_episodes(spec)
+    assert len(eps) == 40
+    assert rep["total_episodes"] == 40
+    assert rep["audit_failed"] == 0
+    assert rep["targeted_episodes"] > 0 and rep["exploration_episodes"] > 0 and rep["replay_episodes"] > 0
+    for ep in eps:
+        assert ep["domain_id"] == "lexq.world.dag_controlled"
+        assert lexq.audit_episode(ep)["ok"] is True
+
+
 if __name__ == "__main__":
     os.environ.setdefault(
         "LEXQ_LIB_PATH",
@@ -458,6 +489,7 @@ if __name__ == "__main__":
         test_multilingual_tr_and_bilingual_bridge,
         test_world_episodes_lxep_mmap_audit_iso_and_twin_probe,
         test_world_episode_fixture_pack_integrity,
+        test_curriculum_api_controlled_depth_and_eval_isolation,
     ):
         fn()
         print(f"PASS {fn.__name__}")

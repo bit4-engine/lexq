@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod csp;
+pub mod curriculum;
 pub mod episode_gen;
 #[cfg(feature = "native")]
 pub mod filter;

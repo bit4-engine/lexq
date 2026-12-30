@@ -12,6 +12,7 @@ use lexq_core::{
     EpisodeViewMask, FamilyId, GenMode, KnowledgePack, Lang, OutputFormat, PackError, PackSplit,
     WorldEpisode, decode_episode_bin, prompt_fingerprint, write_lxep_file,
 };
+use lexq_gen::curriculum::{CurriculumSpec, generate_curriculum_episodes};
 use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
 use lexq_gen::{
     AuditConfig, DrillConfig, EpisodeFamily, EpisodeGenConfig, FilterConfig, GenerateConfig,
@@ -2093,6 +2094,40 @@ pub unsafe extern "C" fn lexq_score_twin_probe_json(payload_json: *const c_char)
             s.counterfactual_frozen_on_orig,
             if s.strict_twin_pass { "true" } else { "false" },
         )
+    })
+}
+
+/// # Safety
+/// Callers must pass a valid NUL-terminated JSON string and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_curriculum_episodes_jsonl(
+    spec_json: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(raw) = (match unsafe { opt_c_str(spec_json) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("spec_json pointer is NULL");
+        };
+        let spec = match CurriculumSpec::from_json_bytes(raw.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e),
+        };
+        let (eps, report) = generate_curriculum_episodes(&spec);
+        let mut jsonl = String::with_capacity(eps.len().saturating_mul(512));
+        for ep in &eps {
+            jsonl.push_str(&ep.to_jsonl_line());
+            jsonl.push('\n');
+        }
+        let mut out = String::with_capacity(jsonl.len() + 512);
+        out.push_str("{\"episodes_jsonl\":");
+        write_json_str(&mut out, &jsonl);
+        out.push_str(",\"report\":");
+        out.push_str(&report.to_json_string());
+        out.push('}');
+        out
     })
 }
 

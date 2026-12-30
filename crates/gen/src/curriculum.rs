@@ -1,0 +1,2182 @@
+//! DAG-first controlled-depth `WorldEpisode` generator, counterfactual-intervention & exhaustive
+//! removal minimality verifier, and architecture-agnostic Parametric Curriculum API.
+//!
+//! Strictly MAYA-independent: emits only standard `WorldEpisode` v1 records (`schema_version = 1`)
+//! and never references MAYA opcodes, registers, or VM formats.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use lexq_core::episode::{
+    AnchorMode, BeliefRec, BitemporalSpan, ContrastKind, ContrastLink, DescriptiveHints,
+    EntityNode, EpistemicStatus, EpisodeQuery, EpisodeSplitMode, EpisodeViewMask, EventRec,
+    Evidentiality, FactRec, MentionKind, Modality, ObservationMode, ObservationRec, Polarity,
+    QueryKind, RevisionKind, SemanticValue, SourceReliability, SpanTarget, SurfaceRealization,
+    Tense, TextSpan, TimePoint, VisibilitySpec, WORLD_EPISODE_SCHEMA_VERSION, WorldEpisode,
+    allows_episode_split,
+};
+use lexq_core::json::{JsonVal, parse_json_bytes, write_json_str};
+use lexq_core::types::{Lang, PackSplit};
+use lexq_core::SplitMix64;
+use lexq_verify::audit_world_episode;
+
+const ACTORS_EN: &[&str] = &[
+    "Ahmet", "Mehmet", "Ayse", "Zeynep", "Can", "Elif", "Emre", "Deniz", "Arda", "Defne", "Kaan",
+    "Selin", "Mert", "Ece", "Burak", "Derya", "Kerem", "Nisa", "Omer", "Sena", "Tarik", "Melis",
+    "Yusuf", "Irem", "Alice", "Bruno", "Clara", "David", "Elena", "Felix", "Grace", "Hector",
+];
+const ACTORS_TR: &[&str] = &[
+    "Ahmet", "Mehmet", "Ayşe", "Zeynep", "Can", "Elif", "Emre", "Deniz", "Arda", "Defne", "Kaan",
+    "Selin", "Mert", "Ece", "Burak", "Derya", "Kerem", "Nisa", "Ömer", "Sena", "Tarık", "Melis",
+    "Yusuf", "İrem", "Alice", "Bruno", "Clara", "David", "Elena", "Felix", "Grace", "Hector",
+];
+const OBJECTS_BILINGUAL: &[(&str, &str)] = &[
+    ("red book", "kırmızı kitap"),
+    ("brass key", "pirinç anahtar"),
+    ("glass vial", "cam şişe"),
+    ("silver coin", "gümüş sikke"),
+    ("sealed letter", "mühürlü mektup"),
+    ("wooden compass", "ahşap pusula"),
+    ("copper ring", "bakır yüzük"),
+    ("folded map", "katlanmış harita"),
+    ("blue notebook", "mavi defter"),
+    ("steel watch", "çelik saat"),
+    ("amber lens", "kehribar mercek"),
+    ("clay lamp", "toprak lamba"),
+    ("jade token", "yeşim jeton"),
+    ("iron lantern", "demir fener"),
+    ("silk pouch", "ipek kese"),
+    ("oak flute", "meşe flüt"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TopologyKind {
+    LinearChain,
+    ForkJoin,
+    BranchingTree,
+    CycleReturn,
+    NestedEpistemic,
+}
+
+impl TopologyKind {
+    pub const ALL: [TopologyKind; 5] = [
+        TopologyKind::LinearChain,
+        TopologyKind::ForkJoin,
+        TopologyKind::BranchingTree,
+        TopologyKind::CycleReturn,
+        TopologyKind::NestedEpistemic,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TopologyKind::LinearChain => "linear_chain",
+            TopologyKind::ForkJoin => "fork_join",
+            TopologyKind::BranchingTree => "branching_tree",
+            TopologyKind::CycleReturn => "cycle_return",
+            TopologyKind::NestedEpistemic => "nested_epistemic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear_chain" | "linear" | "chain" => Some(TopologyKind::LinearChain),
+            "fork_join" | "forkjoin" | "diamond" => Some(TopologyKind::ForkJoin),
+            "branching_tree" | "tree" => Some(TopologyKind::BranchingTree),
+            "cycle_return" | "cycle" => Some(TopologyKind::CycleReturn),
+            "nested_epistemic" | "epistemic" | "nested" => Some(TopologyKind::NestedEpistemic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhenomenonTag {
+    StateRelaySwap,
+    NonCommittingGuard,
+    AsymmetricObserver,
+    NestedBelief,
+    BitemporalCorrection,
+    BitemporalRetraction,
+    SourceClaim,
+    SourceConflict,
+    Coreference,
+    CounterfactualSibling,
+}
+
+impl PhenomenonTag {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PhenomenonTag::StateRelaySwap => "state_relay_swap",
+            PhenomenonTag::NonCommittingGuard => "non_committing_guard",
+            PhenomenonTag::AsymmetricObserver => "asymmetric_observer",
+            PhenomenonTag::NestedBelief => "nested_belief",
+            PhenomenonTag::BitemporalCorrection => "bitemporal_correction",
+            PhenomenonTag::BitemporalRetraction => "bitemporal_retraction",
+            PhenomenonTag::SourceClaim => "source_claim",
+            PhenomenonTag::SourceConflict => "source_conflict",
+            PhenomenonTag::Coreference => "coreference",
+            PhenomenonTag::CounterfactualSibling => "counterfactual_sibling",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "state_relay_swap" | "swap" => Some(PhenomenonTag::StateRelaySwap),
+            "non_committing_guard" | "guard" => Some(PhenomenonTag::NonCommittingGuard),
+            "asymmetric_observer" | "observer" => Some(PhenomenonTag::AsymmetricObserver),
+            "nested_belief" | "nested" => Some(PhenomenonTag::NestedBelief),
+            "bitemporal_correction" | "correction" => Some(PhenomenonTag::BitemporalCorrection),
+            "bitemporal_retraction" | "retraction" => Some(PhenomenonTag::BitemporalRetraction),
+            "source_claim" => Some(PhenomenonTag::SourceClaim),
+            "source_conflict" => Some(PhenomenonTag::SourceConflict),
+            "coreference" | "coref" => Some(PhenomenonTag::Coreference),
+            "counterfactual_sibling" | "counterfactual" => Some(PhenomenonTag::CounterfactualSibling),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FailureBucket {
+    pub bucket_id: String,
+    pub target_depth: Option<usize>,
+    pub topology: Option<TopologyKind>,
+    pub required_phenomena: Vec<PhenomenonTag>,
+    pub fail_rate: f64,
+    pub prev_fail_rate: Option<f64>,
+    pub sample_count: u64,
+    pub frozen_on_orig_rate: f64,
+}
+
+impl FailureBucket {
+    /// ZPD + learning-progress + staleness priority weight (strictly positive for sampling).
+    pub fn priority_score(&self) -> f64 {
+        let fr = self.fail_rate.clamp(0.0, 1.0);
+        let lp = self
+            .prev_fail_rate
+            .map(|p| (p.clamp(0.0, 1.0) - fr).abs())
+            .unwrap_or(0.0);
+        let staleness = 1.0 / (1.0 + self.sample_count as f64).sqrt();
+        (0.50 * fr + 0.35 * lp + 0.15 * staleness).max(0.01)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CurriculumMixRatios {
+    pub targeted_ratio: f64,
+    pub exploration_ratio: f64,
+    pub replay_ratio: f64,
+}
+
+impl Default for CurriculumMixRatios {
+    fn default() -> Self {
+        Self {
+            targeted_ratio: 0.60,
+            exploration_ratio: 0.20,
+            replay_ratio: 0.20,
+        }
+    }
+}
+
+impl CurriculumMixRatios {
+    pub fn normalized(self) -> (f64, f64, f64) {
+        let t = self.targeted_ratio.max(0.0);
+        let e = self.exploration_ratio.max(0.0);
+        let r = self.replay_ratio.max(0.0);
+        let sum = t + e + r;
+        if sum <= 1e-12 {
+            (0.60, 0.20, 0.20)
+        } else {
+            (t / sum, e / sum, r / sum)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CurriculumSpec {
+    pub seed: u64,
+    pub shard_id: u32,
+    pub count: usize,
+    pub target_depth_min: usize,
+    pub target_depth_max: usize,
+    pub topologies: Vec<TopologyKind>,
+    pub distractor_count: usize,
+    pub mix: CurriculumMixRatios,
+    pub failure_buckets: Vec<FailureBucket>,
+    pub replay_buckets: Vec<FailureBucket>,
+    pub include_contrasts: bool,
+    pub view_mask: EpisodeViewMask,
+    pub split_mode: EpisodeSplitMode,
+    pub excluded_eval_group_ids: BTreeSet<u64>,
+    pub excluded_eval_compound_sigs: BTreeSet<u64>,
+}
+
+impl Default for CurriculumSpec {
+    fn default() -> Self {
+        Self {
+            seed: 2026,
+            shard_id: 0,
+            count: 64,
+            target_depth_min: 2,
+            target_depth_max: 8,
+            topologies: Vec::new(),
+            distractor_count: 0,
+            mix: CurriculumMixRatios::default(),
+            failure_buckets: Vec::new(),
+            replay_buckets: Vec::new(),
+            include_contrasts: true,
+            view_mask: EpisodeViewMask::FULL,
+            split_mode: EpisodeSplitMode::GroupRandom,
+            excluded_eval_group_ids: BTreeSet::new(),
+            excluded_eval_compound_sigs: BTreeSet::new(),
+        }
+    }
+}
+
+fn parse_bucket_json(v: &JsonVal) -> Result<FailureBucket, String> {
+    let bucket_id = v
+        .get("bucket_id")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("bucket")
+        .to_owned();
+    let target_depth = v
+        .get("target_depth")
+        .and_then(JsonVal::as_i64)
+        .and_then(|n| if n > 0 { Some(n as usize) } else { None });
+    let topology = match v.get("topology").and_then(JsonVal::as_str) {
+        Some(s) if !s.is_empty() => {
+            Some(TopologyKind::parse(s).ok_or_else(|| format!("unknown topology: {s}"))?)
+        }
+        _ => None,
+    };
+    let mut required_phenomena = Vec::new();
+    if let Some(arr) = v.get("required_phenomena").and_then(JsonVal::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let p = PhenomenonTag::parse(s)
+                    .ok_or_else(|| format!("unknown phenomenon tag: {s}"))?;
+                required_phenomena.push(p);
+            }
+        }
+    }
+    let fail_rate = v
+        .get("fail_rate")
+        .and_then(JsonVal::as_f64)
+        .unwrap_or(0.5);
+    let prev_fail_rate = v.get("prev_fail_rate").and_then(JsonVal::as_f64);
+    let sample_count = v
+        .get("sample_count")
+        .and_then(JsonVal::as_i64)
+        .unwrap_or(0)
+        .max(0) as u64;
+    let frozen_on_orig_rate = v
+        .get("frozen_on_orig_rate")
+        .and_then(JsonVal::as_f64)
+        .unwrap_or(0.0);
+    Ok(FailureBucket {
+        bucket_id,
+        target_depth,
+        topology,
+        required_phenomena,
+        fail_rate,
+        prev_fail_rate,
+        sample_count,
+        frozen_on_orig_rate,
+    })
+}
+
+fn parse_u64_set(v: &JsonVal, key: &str) -> BTreeSet<u64> {
+    let mut set = BTreeSet::new();
+    if let Some(arr) = v.get(key).and_then(JsonVal::as_array) {
+        for item in arr {
+            match item {
+                JsonVal::Int(n) if *n >= 0 => {
+                    set.insert(*n as u64);
+                }
+                JsonVal::Str(s) => {
+                    if let Ok(x) = s.parse::<u64>() {
+                        set.insert(x);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    set
+}
+
+impl CurriculumSpec {
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let v = parse_json_bytes(bytes)?;
+        let mut spec = Self::default();
+        if let Some(n) = v.get("seed").and_then(JsonVal::as_i64) {
+            spec.seed = n as u64;
+        }
+        if let Some(n) = v.get("shard_id").and_then(JsonVal::as_i64) {
+            spec.shard_id = n.max(0) as u32;
+        }
+        if let Some(n) = v.get("count").and_then(JsonVal::as_i64) {
+            spec.count = n.max(0) as usize;
+        }
+        if let Some(n) = v.get("target_depth_min").and_then(JsonVal::as_i64) {
+            spec.target_depth_min = (n.max(1) as usize).clamp(1, 48);
+        }
+        if let Some(n) = v.get("target_depth_max").and_then(JsonVal::as_i64) {
+            spec.target_depth_max = (n.max(1) as usize).clamp(1, 48);
+        }
+        if spec.target_depth_max < spec.target_depth_min {
+            spec.target_depth_max = spec.target_depth_min;
+        }
+        if let Some(arr) = v.get("topologies").and_then(JsonVal::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let t = TopologyKind::parse(s)
+                        .ok_or_else(|| format!("unknown topology: {s}"))?;
+                    if !spec.topologies.contains(&t) {
+                        spec.topologies.push(t);
+                    }
+                }
+            }
+        }
+        if let Some(n) = v.get("distractor_count").and_then(JsonVal::as_i64) {
+            spec.distractor_count = n.max(0) as usize;
+        }
+        if let Some(mix_v) = v.get("mix") {
+            if let Some(x) = mix_v.get("targeted_ratio").and_then(JsonVal::as_f64) {
+                spec.mix.targeted_ratio = x;
+            }
+            if let Some(x) = mix_v.get("exploration_ratio").and_then(JsonVal::as_f64) {
+                spec.mix.exploration_ratio = x;
+            }
+            if let Some(x) = mix_v.get("replay_ratio").and_then(JsonVal::as_f64) {
+                spec.mix.replay_ratio = x;
+            }
+        }
+        if let Some(arr) = v.get("failure_buckets").and_then(JsonVal::as_array) {
+            for item in arr {
+                spec.failure_buckets.push(parse_bucket_json(item)?);
+            }
+        }
+        if let Some(arr) = v.get("replay_buckets").and_then(JsonVal::as_array) {
+            for item in arr {
+                spec.replay_buckets.push(parse_bucket_json(item)?);
+            }
+        }
+        if let Some(b) = v.get("include_contrasts").and_then(JsonVal::as_bool) {
+            spec.include_contrasts = b;
+        }
+        if let Some(s) = v.get("split_mode").and_then(JsonVal::as_str) {
+            spec.split_mode = match s.trim().to_ascii_lowercase().as_str() {
+                "group" | "group_random" => EpisodeSplitMode::GroupRandom,
+                "compound_ood" | "compound" => EpisodeSplitMode::CompoundOod,
+                other => return Err(format!("unknown split_mode: {other}")),
+            };
+        }
+        spec.excluded_eval_group_ids = parse_u64_set(&v, "excluded_eval_group_ids");
+        spec.excluded_eval_compound_sigs = parse_u64_set(&v, "excluded_eval_compound_sigs");
+        Ok(spec)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CurriculumBatchReport {
+    pub total_episodes: usize,
+    pub targeted_episodes: usize,
+    pub exploration_episodes: usize,
+    pub replay_episodes: usize,
+    pub eval_rejected_attempts: usize,
+    pub audit_failed: usize,
+    pub unique_minimal_dep_graphs: usize,
+    pub unique_solution_strategies: usize,
+    pub unique_ordered_strategies: usize,
+    pub avg_per_query_causal_depth: f64,
+    pub by_topology: BTreeMap<String, usize>,
+    pub by_bucket: BTreeMap<String, usize>,
+    pub by_depth: BTreeMap<usize, usize>,
+}
+
+impl CurriculumBatchReport {
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"total_episodes\":");
+        out.push_str(&self.total_episodes.to_string());
+        out.push_str(",\"targeted_episodes\":");
+        out.push_str(&self.targeted_episodes.to_string());
+        out.push_str(",\"exploration_episodes\":");
+        out.push_str(&self.exploration_episodes.to_string());
+        out.push_str(",\"replay_episodes\":");
+        out.push_str(&self.replay_episodes.to_string());
+        out.push_str(",\"eval_rejected_attempts\":");
+        out.push_str(&self.eval_rejected_attempts.to_string());
+        out.push_str(",\"audit_failed\":");
+        out.push_str(&self.audit_failed.to_string());
+        out.push_str(",\"unique_minimal_dep_graphs\":");
+        out.push_str(&self.unique_minimal_dep_graphs.to_string());
+        out.push_str(",\"unique_solution_strategies\":");
+        out.push_str(&self.unique_solution_strategies.to_string());
+        out.push_str(",\"unique_ordered_strategies\":");
+        out.push_str(&self.unique_ordered_strategies.to_string());
+        out.push_str(&format!(
+            ",\"avg_per_query_causal_depth\":{:.3}",
+            self.avg_per_query_causal_depth
+        ));
+        out.push_str(",\"by_topology\":{");
+        for (i, (k, v)) in self.by_topology.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, k);
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str("},\"by_bucket\":{");
+        for (i, (k, v)) in self.by_bucket.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, k);
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str("},\"by_depth\":{");
+        for (i, (k, v)) in self.by_depth.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, &k.to_string());
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str("}}");
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MinimalityAuditReport {
+    pub total_steps: usize,
+    pub closure_steps: Vec<usize>,
+    pub intervention_necessary_steps: Vec<usize>,
+    pub closure_precision: f64,
+    pub closure_recall: f64,
+    pub exact_intervention_match: bool,
+    pub exhaustive_checked: bool,
+    pub exhaustive_minimal_subsets_count: usize,
+    pub min_subset_size: usize,
+    pub closure_is_exact_minimal: bool,
+}
+
+// -----------------------------------------------------------------------------
+// DAG-First Controlled-Depth Plan & Deterministic Simulator
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum DagStep {
+    Swap {
+        u: u32,
+        v: u32,
+        asymmetric_viewers: Option<Vec<u32>>,
+        nested_for: Option<(u32, u32)>,
+        non_committing: Option<(Polarity, Modality)>,
+    },
+    JoinTransfer {
+        donor: u32,
+        marker_obj: u32,
+    },
+    DistractorSwap {
+        u: u32,
+        v: u32,
+    },
+    DistractorNonCommit {
+        u: u32,
+        v: u32,
+        pol: Polarity,
+        modality: Modality,
+    },
+    BitemporalNote {
+        obj: u32,
+        wrong_val: i64,
+        right_val: i64,
+        is_retraction: bool,
+    },
+    SourceClaimNote {
+        obj: u32,
+        conflicting: bool,
+    },
+}
+
+impl DagStep {
+    #[inline]
+    pub fn is_event_step(&self) -> bool {
+        matches!(
+            self,
+            DagStep::Swap { .. }
+                | DagStep::JoinTransfer { .. }
+                | DagStep::DistractorSwap { .. }
+                | DagStep::DistractorNonCommit { .. }
+        )
+    }
+
+    #[inline]
+    pub fn is_backbone_candidate(&self) -> bool {
+        matches!(
+            self,
+            DagStep::Swap {
+                non_committing: None,
+                ..
+            } | DagStep::JoinTransfer { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DagSimPlan {
+    pub topology: TopologyKind,
+    pub target_depth: usize,
+    pub n_agents: usize,
+    pub n_objects: usize,
+    pub actor_idxs: Vec<usize>,
+    pub obj_tuples: Vec<(usize, String, String)>,
+    /// Initial owner agent index for each object index `0..n_objects`.
+    pub init_owners: Vec<u32>,
+    /// Primary queried object index (always `0`).
+    pub primary_obj: usize,
+    /// Optional secondary branch object index (for `BranchingTree`).
+    pub secondary_obj: Option<usize>,
+    /// Optional outside observer entity index (for `NestedEpistemic`).
+    pub observer_agent: Option<u32>,
+    pub extra_phenomena: Vec<PhenomenonTag>,
+    pub steps: Vec<DagStep>,
+}
+
+/// Fast pure simulation of `obj0` ownership under an arbitrary boolean mask over `plan.steps`.
+pub fn simulate_obj_owner_masked(plan: &DagSimPlan, active: &[bool], target_obj: usize) -> u32 {
+    let mut held_by_agent: Vec<Option<usize>> = vec![None; plan.n_agents];
+    let mut owner_of_obj: Vec<u32> = plan.init_owners.clone();
+    for (oi, &ag) in plan.init_owners.iter().enumerate() {
+        held_by_agent[ag as usize] = Some(oi);
+    }
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if !active.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        match step {
+            DagStep::Swap {
+                u,
+                v,
+                non_committing: None,
+                ..
+            }
+            | DagStep::DistractorSwap { u, v } => {
+                let ui = *u as usize;
+                let vi = *v as usize;
+                let ou = held_by_agent[ui];
+                let ov = held_by_agent[vi];
+                held_by_agent[ui] = ov;
+                held_by_agent[vi] = ou;
+                if let Some(oi) = ov {
+                    owner_of_obj[oi] = *u;
+                }
+                if let Some(oi) = ou {
+                    owner_of_obj[oi] = *v;
+                }
+            }
+            DagStep::JoinTransfer { donor, marker_obj } => {
+                let di = *donor as usize;
+                let marker_holder = owner_of_obj[*marker_obj as usize];
+                if let Some(item) = held_by_agent[di]
+                    && marker_holder != *donor
+                {
+                    // Marker holder receives donor's item; track ownership cleanly even if marker_holder already held something
+                    owner_of_obj[item] = marker_holder;
+                    held_by_agent[di] = None;
+                    if item == *marker_obj as usize {
+                        // unreachable in valid construction
+                        held_by_agent[marker_holder as usize] = Some(item);
+                    }
+                }
+            }
+            DagStep::Swap {
+                non_committing: Some(_),
+                ..
+            }
+            | DagStep::DistractorNonCommit { .. }
+            | DagStep::BitemporalNote { .. }
+            | DagStep::SourceClaimNote { .. } => {}
+        }
+    }
+    owner_of_obj[target_obj]
+}
+
+fn synthetic_fact(
+    id: u32,
+    predicate: &str,
+    subject: u32,
+    args: Vec<(String, SemanticValue)>,
+    bitemporal: BitemporalSpan,
+) -> FactRec {
+    FactRec {
+        id,
+        predicate: predicate.to_owned(),
+        subject,
+        args,
+        polarity: Polarity::Positive,
+        modality: Modality::Actual,
+        tense: Tense::Past,
+        evidentiality: Evidentiality::Direct,
+        epistemic: EpistemicStatus::SyntheticWorldTruth,
+        source_reliability: SourceReliability::SyntheticOracle,
+        source_id: None,
+        bitemporal,
+    }
+}
+
+fn non_zero_group_id(seed: u64, shard_id: u32, slot: u64) -> u64 {
+    let mut rng = SplitMix64::from_coords(seed, shard_id, slot, 0xDA9F_1571);
+    let id = rng.next_u64();
+    if id == 0 { 1 } else { id }
+}
+
+fn pick_distinct_indices(len: usize, k: usize, rng: &mut SplitMix64) -> Vec<usize> {
+    let mut pool: Vec<usize> = (0..len).collect();
+    let take = k.min(len);
+    for i in 0..take {
+        let j = i + rng.gen_range_usize(len - i);
+        pool.swap(i, j);
+    }
+    pool.truncate(take);
+    pool
+}
+
+fn pick_object_bilingual(rng: &mut SplitMix64, used: &mut BTreeSet<usize>) -> (usize, String, String) {
+    let idx = if used.len() < OBJECTS_BILINGUAL.len() {
+        let mut pick = rng.gen_range_usize(OBJECTS_BILINGUAL.len());
+        while used.contains(&pick) {
+            pick = (pick + 1) % OBJECTS_BILINGUAL.len();
+        }
+        used.insert(pick);
+        pick
+    } else {
+        rng.gen_range_usize(OBJECTS_BILINGUAL.len())
+    };
+    let (en, tr) = OBJECTS_BILINGUAL[idx];
+    (idx, en.to_owned(), tr.to_owned())
+}
+
+fn span_for(text: &str, needle: &str, target: SpanTarget, mention_kind: MentionKind) -> Option<TextSpan> {
+    if needle.is_empty() {
+        return None;
+    }
+    let start = text.find(needle)?;
+    let end = start + needle.len();
+    if text.is_char_boundary(start) && text.is_char_boundary(end) {
+        Some(TextSpan {
+            byte_start: start,
+            byte_end: end,
+            target,
+            mention_kind,
+        })
+    } else {
+        None
+    }
+}
+
+/// Builds a `Vec<DagStep>` of exact length `depth` tracking `obj` on agent slice `[agent_lo..agent_hi)`.
+/// Guarantees every single swap in the chain is strictly leave-one-out necessary!
+fn build_verified_swap_chain(
+    depth: usize,
+    init_carrier: u32,
+    agent_lo: u32,
+    agent_hi: u32,
+    revisit_mid: bool,
+    rng: &mut SplitMix64,
+) -> (Vec<(u32, u32)>, u32) {
+    let pool_len = (agent_hi - agent_lo) as usize;
+    let mut swaps: Vec<(u32, u32)> = Vec::with_capacity(depth);
+    let mut carrier = init_carrier;
+    let mut prev_partner: Option<u32> = None;
+
+    for i in 0..depth {
+        let partner = if revisit_mid && depth >= 3 && i == depth / 2 && carrier != init_carrier {
+            init_carrier
+        } else {
+            // Avoid immediately undoing the previous swap (u, v) -> (v, u)
+            let mut candidates: Vec<u32> = (agent_lo..agent_hi)
+                .filter(|&a| a != carrier && Some(a) != prev_partner)
+                .collect();
+            if candidates.is_empty() {
+                candidates = (agent_lo..agent_hi).filter(|&a| a != carrier).collect();
+            }
+            candidates[rng.gen_range_usize(candidates.len())]
+        };
+        swaps.push((carrier, partner));
+        prev_partner = Some(carrier);
+        carrier = partner;
+    }
+
+    // Verify every single step `i` is strictly necessary via leave-one-out simulation.
+    // Because each swap pairs the current carrier with a new agent, skipping step `i` strands
+    // `obj` at `swaps[i].0` unless a later step happens to revisit `swaps[i].0` and redirect it.
+    let sim_chain = |seq: &[(u32, u32)], skip: Option<usize>| -> u32 {
+        let mut cur = init_carrier;
+        for (idx, &(u, v)) in seq.iter().enumerate() {
+            if skip == Some(idx) {
+                continue;
+            }
+            if cur == u {
+                cur = v;
+            } else if cur == v {
+                cur = u;
+            }
+        }
+        cur
+    };
+
+    if pool_len >= 3 {
+        for _attempt in 0..24 {
+            let full = sim_chain(&swaps, None);
+            let mut bad_idx = None;
+            for i in 0..swaps.len() {
+                if sim_chain(&swaps, Some(i)) == full {
+                    bad_idx = Some(i);
+                    break;
+                }
+            }
+            let Some(bi) = bad_idx else {
+                break;
+            };
+            // Re-roll partner at `bi` (or the final step if `bi` is trapped) and re-track suffix
+            let target_i = bi;
+            let cur_at_t = if target_i == 0 {
+                init_carrier
+            } else {
+                sim_chain(&swaps[..target_i], None)
+            };
+            let avoid = swaps[target_i].1;
+            let alts: Vec<u32> = (agent_lo..agent_hi)
+                .filter(|&a| a != cur_at_t && a != avoid)
+                .collect();
+            let mut c = alts[rng.gen_range_usize(alts.len())];
+            swaps[target_i] = (cur_at_t, c);
+            let mut prev = cur_at_t;
+            for step in &mut swaps[(target_i + 1)..] {
+                let mut opts: Vec<u32> = (agent_lo..agent_hi)
+                    .filter(|&a| a != c && a != prev)
+                    .collect();
+                if opts.is_empty() {
+                    opts = (agent_lo..agent_hi).filter(|&a| a != c).collect();
+                }
+                let np = opts[rng.gen_range_usize(opts.len())];
+                *step = (c, np);
+                prev = c;
+                c = np;
+            }
+        }
+    }
+
+    let final_carrier = swaps.last().map(|&(_, v)| v).unwrap_or(init_carrier);
+    (swaps, final_carrier)
+}
+
+/// Builds a DAG-first plan whose primary query `q_primary` targets exact causal depth `depth`.
+pub fn build_dag_sim_plan(
+    topology: TopologyKind,
+    target_depth: usize,
+    distractor_count: usize,
+    extra_phenomena: &[PhenomenonTag],
+    rng: &mut SplitMix64,
+) -> DagSimPlan {
+    let d = target_depth.clamp(1, 48);
+    let eff_topo = if d == 1 && matches!(topology, TopologyKind::ForkJoin | TopologyKind::BranchingTree) {
+        TopologyKind::LinearChain
+    } else {
+        topology
+    };
+
+    let (active_agents, secondary_obj, observer_agent): (usize, Option<usize>, Option<u32>) =
+        match eff_topo {
+            TopologyKind::LinearChain => (4, None, None),
+            TopologyKind::ForkJoin => (6, Some(1), None),
+            TopologyKind::BranchingTree => (6, Some(1), None),
+            TopologyKind::CycleReturn => (4, None, None),
+            TopologyKind::NestedEpistemic => (5, None, Some(4)),
+        };
+    let idle_agents = if distractor_count > 0
+        || extra_phenomena.contains(&PhenomenonTag::NonCommittingGuard)
+    {
+        2
+    } else {
+        0
+    };
+    let n_agents = active_agents + idle_agents;
+    let n_objects = n_agents;
+
+    let actor_idxs = pick_distinct_indices(ACTORS_EN.len(), n_agents, rng);
+    let mut used_objs = BTreeSet::new();
+    let obj_tuples: Vec<(usize, String, String)> = (0..n_objects)
+        .map(|_| pick_object_bilingual(rng, &mut used_objs))
+        .collect();
+    let init_owners: Vec<u32> = (0..n_agents as u32).collect();
+
+    let mut backbone_steps: Vec<DagStep> = Vec::new();
+
+    match eff_topo {
+        TopologyKind::LinearChain => {
+            let (swaps, _) = build_verified_swap_chain(d, 0, 0, active_agents as u32, false, rng);
+            for (u, v) in swaps {
+                backbone_steps.push(DagStep::Swap {
+                    u,
+                    v,
+                    asymmetric_viewers: None,
+                    nested_for: None,
+                    non_committing: None,
+                });
+            }
+        }
+        TopologyKind::CycleReturn => {
+            let (swaps, _) = build_verified_swap_chain(d, 0, 0, active_agents as u32, true, rng);
+            for (u, v) in swaps {
+                backbone_steps.push(DagStep::Swap {
+                    u,
+                    v,
+                    asymmetric_viewers: None,
+                    nested_for: None,
+                    non_committing: None,
+                });
+            }
+        }
+        TopologyKind::NestedEpistemic => {
+            let obs = observer_agent.unwrap();
+            let (swaps, _) = build_verified_swap_chain(d, 0, 0, obs, false, rng);
+            let last_idx = swaps.len().saturating_sub(1);
+            for (i, (u, v)) in swaps.into_iter().enumerate() {
+                if i == last_idx {
+                    backbone_steps.push(DagStep::Swap {
+                        u,
+                        v,
+                        asymmetric_viewers: Some(vec![u, v]),
+                        nested_for: Some((u, obs)),
+                        non_committing: None,
+                    });
+                } else {
+                    backbone_steps.push(DagStep::Swap {
+                        u,
+                        v,
+                        asymmetric_viewers: None,
+                        nested_for: None,
+                        non_committing: None,
+                    });
+                }
+            }
+        }
+        TopologyKind::ForkJoin | TopologyKind::BranchingTree => {
+            let d1 = d - 1;
+            let d2 = match eff_topo {
+                TopologyKind::ForkJoin => ((d - 1) / 2).max(1),
+                TopologyKind::BranchingTree => ((d - 1) / 3).max(1),
+                _ => 1,
+            };
+            // Note: init_owners[0] = 0 (Branch 1: agents 0..3), init_owners[1] = 1?
+            // We put obj1 on agent 3 so Branch 2 runs cleanly on disjoint agents 3..6!
+            let (swaps1, h0) = build_verified_swap_chain(d1, 0, 0, 3, false, rng);
+            let (swaps2, _h1) = build_verified_swap_chain(d2, 3, 3, 6, false, rng);
+            // Interleave Branch 1 and Branch 2 preserving internal order of both branches
+            let mut i1 = 0usize;
+            let mut i2 = 0usize;
+            while i1 < swaps1.len() || i2 < swaps2.len() {
+                let take_b1 = if i1 >= swaps1.len() {
+                    false
+                } else if i2 >= swaps2.len() {
+                    true
+                } else {
+                    rng.gen_bool()
+                };
+                let (u, v) = if take_b1 {
+                    let s = swaps1[i1];
+                    i1 += 1;
+                    s
+                } else {
+                    let s = swaps2[i2];
+                    i2 += 1;
+                    s
+                };
+                backbone_steps.push(DagStep::Swap {
+                    u,
+                    v,
+                    asymmetric_viewers: None,
+                    nested_for: None,
+                    non_committing: None,
+                });
+            }
+            backbone_steps.push(DagStep::JoinTransfer {
+                donor: h0,
+                marker_obj: 1,
+            });
+        }
+    }
+
+    // Reassign init_owners[1] = 3 when ForkJoin/BranchingTree so branches start completely disjoint
+    let mut final_init_owners = init_owners;
+    if matches!(eff_topo, TopologyKind::ForkJoin | TopologyKind::BranchingTree) {
+        final_init_owners.swap(1, 3);
+    }
+
+    // Collect distractors & secondary phenomenon notes (kept disjoint from active objects)
+    let mut extras: Vec<DagStep> = Vec::new();
+    if idle_agents >= 2 {
+        let d_u = active_agents as u32;
+        let d_v = d_u + 1;
+        for di in 0..distractor_count {
+            if di % 3 == 2 {
+                let (pol, modality) = if di % 2 == 0 {
+                    (Polarity::Negative, Modality::Actual)
+                } else {
+                    (Polarity::Positive, Modality::Planned)
+                };
+                extras.push(DagStep::DistractorNonCommit {
+                    u: d_u,
+                    v: d_v,
+                    pol,
+                    modality,
+                });
+            } else {
+                extras.push(DagStep::DistractorSwap { u: d_u, v: d_v });
+            }
+        }
+        if extra_phenomena.contains(&PhenomenonTag::NonCommittingGuard) && distractor_count == 0 {
+            extras.push(DagStep::DistractorNonCommit {
+                u: d_u,
+                v: d_v,
+                pol: Polarity::Negative,
+                modality: Modality::Actual,
+            });
+        }
+    }
+    if extra_phenomena.contains(&PhenomenonTag::BitemporalCorrection) {
+        let wrong = 10 + rng.gen_range_usize(20) as i64;
+        extras.push(DagStep::BitemporalNote {
+            obj: 0,
+            wrong_val: wrong,
+            right_val: wrong + 1 + rng.gen_range_usize(10) as i64,
+            is_retraction: false,
+        });
+    }
+    if extra_phenomena.contains(&PhenomenonTag::BitemporalRetraction) {
+        extras.push(DagStep::BitemporalNote {
+            obj: 0,
+            wrong_val: 0,
+            right_val: 0,
+            is_retraction: true,
+        });
+    }
+    if extra_phenomena.contains(&PhenomenonTag::SourceConflict) {
+        extras.push(DagStep::SourceClaimNote {
+            obj: 0,
+            conflicting: true,
+        });
+    } else if extra_phenomena.contains(&PhenomenonTag::SourceClaim) {
+        extras.push(DagStep::SourceClaimNote {
+            obj: 0,
+            conflicting: false,
+        });
+    }
+
+    // Interleave distractors across backbone steps (always keep JoinTransfer last for ForkJoin/Tree)
+    let mut steps = Vec::with_capacity(backbone_steps.len() + extras.len());
+    let join_tail = if matches!(eff_topo, TopologyKind::ForkJoin | TopologyKind::BranchingTree) {
+        backbone_steps.pop()
+    } else {
+        None
+    };
+    let mut bi = 0usize;
+    let mut ei = 0usize;
+    while bi < backbone_steps.len() || ei < extras.len() {
+        let pick_extra = if ei >= extras.len() {
+            false
+        } else if bi >= backbone_steps.len() {
+            true
+        } else {
+            rng.gen_range_usize(backbone_steps.len() + extras.len()) < extras.len()
+        };
+        if pick_extra {
+            steps.push(extras[ei].clone());
+            ei += 1;
+        } else {
+            steps.push(backbone_steps[bi].clone());
+            bi += 1;
+        }
+    }
+    if let Some(jt) = join_tail {
+        steps.push(jt);
+    }
+
+    DagSimPlan {
+        topology: eff_topo,
+        target_depth: d,
+        n_agents,
+        n_objects,
+        actor_idxs,
+        obj_tuples,
+        init_owners: final_init_owners,
+        primary_obj: 0,
+        secondary_obj,
+        observer_agent,
+        extra_phenomena: extra_phenomena.to_vec(),
+        steps,
+    }
+}
+
+/// Realizes a [`DagSimPlan`] into a standard `WorldEpisode` v1 record and returns `(episode, step_to_event_id)`.
+pub fn realize_dag_plan(
+    plan: &DagSimPlan,
+    episode_id: u64,
+    group_id: u64,
+    contrasts: Vec<ContrastLink>,
+) -> (WorldEpisode, BTreeMap<usize, u32>) {
+    let mut entities: Vec<EntityNode> = Vec::with_capacity(plan.n_agents + plan.n_objects);
+    for (i, &ai) in plan.actor_idxs.iter().enumerate() {
+        entities.push(EntityNode {
+            id: i as u32,
+            kind: "person".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: ACTORS_EN[ai].to_owned(),
+            aliases: vec![ACTORS_TR[ai].to_owned()],
+            external_ref: Some(format!("agent:{ai}")),
+        });
+    }
+    let obj_base = plan.n_agents as u32;
+    for (i, (oidx, oe, ot)) in plan.obj_tuples.iter().enumerate() {
+        entities.push(EntityNode {
+            id: obj_base + i as u32,
+            kind: "object".to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: oe.clone(),
+            aliases: vec![ot.clone()],
+            external_ref: Some(format!("obj:{oidx}")),
+        });
+    }
+
+    let mut facts: Vec<FactRec> = Vec::new();
+    let mut events: Vec<EventRec> = Vec::new();
+    let mut observations: Vec<ObservationRec> = Vec::new();
+    let mut beliefs: Vec<BeliefRec> = Vec::new();
+    let mut step_to_event_id: BTreeMap<usize, u32> = BTreeMap::new();
+
+    let mut next_fact_id = 1u32;
+    let mut next_ev_id = 1u32;
+    let mut next_obs_id = 1u32;
+    let mut next_belief_id = 1u32;
+
+    let mut held_by_agent: Vec<Option<usize>> = vec![None; plan.n_agents];
+    let mut owner_of_obj: Vec<u32> = plan.init_owners.clone();
+    let mut cur_owner_fact: Vec<u32> = vec![0u32; plan.n_objects];
+    let mut obs_belief_fact: Option<u32> = None;
+    let mut obs_belief_id: Option<u32> = None;
+
+    let mut sents_en: Vec<String> = Vec::new();
+    let mut sents_tr: Vec<String> = Vec::new();
+    let mut raw_spans_en: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+    let mut raw_spans_tr: Vec<(String, SpanTarget, MentionKind)> = Vec::new();
+
+    // Initial state at step 0
+    for (oi, &ag) in plan.init_owners.iter().enumerate() {
+        held_by_agent[ag as usize] = Some(oi);
+        let fid = next_fact_id;
+        next_fact_id += 1;
+        let oid = obj_base + oi as u32;
+        facts.push(synthetic_fact(
+            fid,
+            "owner",
+            oid,
+            vec![("holder".to_owned(), SemanticValue::Entity(ag))],
+            BitemporalSpan {
+                valid_from: Some(TimePoint::Step(0)),
+                valid_until: None,
+                recorded_from: Some(TimePoint::Step(0)),
+                recorded_until: None,
+                supersedes_fact_id: None,
+                revision_kind: RevisionKind::Initial,
+            },
+        ));
+        cur_owner_fact[oi] = fid;
+        if oi == plan.primary_obj
+            && let Some(obs_ag) = plan.observer_agent
+        {
+            observations.push(ObservationRec {
+                id: next_obs_id,
+                step: 0,
+                observer_entity_id: obs_ag,
+                target_event_id: None,
+                target_fact_id: Some(fid),
+                observed_at: TimePoint::Step(0),
+                mode: ObservationMode::Direct,
+            });
+            next_obs_id += 1;
+            let bid = next_belief_id;
+            next_belief_id += 1;
+            beliefs.push(BeliefRec {
+                id: bid,
+                holder_entity_id: obs_ag,
+                about_holder_entity_id: None,
+                about_belief_id: None,
+                fact_id: fid,
+                epistemic: EpistemicStatus::AgentBelief,
+                source_reliability: SourceReliability::VerifiedReference,
+                bitemporal: BitemporalSpan {
+                    valid_from: Some(TimePoint::Step(0)),
+                    valid_until: None,
+                    recorded_from: Some(TimePoint::Step(0)),
+                    recorded_until: None,
+                    supersedes_fact_id: None,
+                    revision_kind: RevisionKind::Initial,
+                },
+            });
+            obs_belief_fact = Some(fid);
+            obs_belief_id = Some(bid);
+        }
+        let ae = &entities[ag as usize].canonical;
+        let at = &entities[ag as usize].aliases[0];
+        let oe = &entities[oid as usize].canonical;
+        let ot = &entities[oid as usize].aliases[0];
+        sents_en.push(format!("Initially, {ae} held the {oe}."));
+        sents_tr.push(format!("Başlangıçta {at} {ot}'ı tutuyordu."));
+    }
+
+    let mut has_bitemporal = false;
+    let mut last_bitemp_step = 0i64;
+    let mut source_claim_fids: Vec<u32> = Vec::new();
+    let mut tags: Vec<String> = vec![
+        "dag_controlled".to_owned(),
+        plan.topology.as_str().to_owned(),
+        format!("depth_{}", plan.target_depth),
+    ];
+    for p in &plan.extra_phenomena {
+        tags.push(p.as_str().to_owned());
+    }
+
+    for (s_idx, step) in plan.steps.iter().enumerate() {
+        let step_num = (s_idx + 1) as i64;
+        match step {
+            DagStep::Swap {
+                u,
+                v,
+                asymmetric_viewers,
+                nested_for,
+                non_committing,
+            } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                let (pol, modality, commits) = match non_committing {
+                    Some((p, m)) => (*p, *m, false),
+                    None => (Polarity::Positive, Modality::Actual, true),
+                };
+                let mut closed = Vec::new();
+                let mut added = Vec::new();
+                let mut primary_new_fid: Option<u32> = None;
+
+                if commits {
+                    let ui = *u as usize;
+                    let vi = *v as usize;
+                    let ou = held_by_agent[ui];
+                    let ov = held_by_agent[vi];
+                    held_by_agent[ui] = ov;
+                    held_by_agent[vi] = ou;
+                    for (item_opt, new_holder) in [(ou, *v), (ov, *u)] {
+                        if let Some(oi) = item_opt {
+                            let old_fid = cur_owner_fact[oi];
+                            if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                                old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                            }
+                            closed.push(old_fid);
+                            let nfid = next_fact_id;
+                            next_fact_id += 1;
+                            facts.push(synthetic_fact(
+                                nfid,
+                                "owner",
+                                obj_base + oi as u32,
+                                vec![("holder".to_owned(), SemanticValue::Entity(new_holder))],
+                                BitemporalSpan {
+                                    valid_from: Some(TimePoint::Step(step_num)),
+                                    valid_until: None,
+                                    recorded_from: Some(TimePoint::Step(step_num)),
+                                    recorded_until: None,
+                                    supersedes_fact_id: Some(old_fid),
+                                    revision_kind: RevisionKind::WorldUpdate,
+                                },
+                            ));
+                            cur_owner_fact[oi] = nfid;
+                            owner_of_obj[oi] = new_holder;
+                            added.push(nfid);
+                            if oi == plan.primary_obj {
+                                primary_new_fid = Some(nfid);
+                            }
+                        }
+                    }
+                }
+
+                let vis = match asymmetric_viewers {
+                    Some(ids) => {
+                        tags.push("asymmetric_observer".to_owned());
+                        VisibilitySpec::Agents(ids.clone())
+                    }
+                    None => VisibilitySpec::Global,
+                };
+                let unchanged: Vec<u32> = (0..plan.n_agents as u32)
+                    .filter(|id| !commits || (*id != *u && *id != *v))
+                    .collect();
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "swap".to_owned(),
+                    roles: vec![
+                        ("agent_a".to_owned(), SemanticValue::Entity(*u)),
+                        ("agent_b".to_owned(), SemanticValue::Entity(*v)),
+                    ],
+                    polarity: pol,
+                    modality,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: vis,
+                    commits_world_state: commits,
+                    added_fact_ids: added,
+                    closed_fact_ids: closed,
+                    unchanged_entity_ids: unchanged,
+                });
+
+                // Update outside observer's belief when this swap is globally visible
+                if commits
+                    && let (Some(obs_ag), Some(pnf)) = (plan.observer_agent, primary_new_fid)
+                {
+                    let obs_saw = match asymmetric_viewers {
+                        None => true,
+                        Some(ids) => ids.contains(&obs_ag),
+                    };
+                    if obs_saw {
+                        observations.push(ObservationRec {
+                            id: next_obs_id,
+                            step: step_num,
+                            observer_entity_id: obs_ag,
+                            target_event_id: Some(ev_id),
+                            target_fact_id: Some(pnf),
+                            observed_at: TimePoint::Step(step_num),
+                            mode: ObservationMode::Direct,
+                        });
+                        next_obs_id += 1;
+                        let bid = next_belief_id;
+                        next_belief_id += 1;
+                        beliefs.push(BeliefRec {
+                            id: bid,
+                            holder_entity_id: obs_ag,
+                            about_holder_entity_id: None,
+                            about_belief_id: None,
+                            fact_id: pnf,
+                            epistemic: EpistemicStatus::AgentBelief,
+                            source_reliability: SourceReliability::VerifiedReference,
+                            bitemporal: BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: obs_belief_id,
+                                revision_kind: RevisionKind::WorldUpdate,
+                            },
+                        });
+                        obs_belief_fact = Some(pnf);
+                        obs_belief_id = Some(bid);
+                    } else if let Some((holder, about)) = *nested_for
+                        && let (Some(bfid), Some(bid)) = (obs_belief_fact, obs_belief_id)
+                    {
+                        tags.push("nested_belief".to_owned());
+                        let nbid = next_belief_id;
+                        next_belief_id += 1;
+                        beliefs.push(BeliefRec {
+                            id: nbid,
+                            holder_entity_id: holder,
+                            about_holder_entity_id: Some(about),
+                            about_belief_id: Some(bid),
+                            fact_id: bfid,
+                            epistemic: EpistemicStatus::AgentBelief,
+                            source_reliability: SourceReliability::VerifiedReference,
+                            bitemporal: BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: None,
+                                revision_kind: RevisionKind::Initial,
+                            },
+                        });
+                    }
+                }
+
+                let ue = &entities[*u as usize].canonical;
+                let ve = &entities[*v as usize].canonical;
+                let ut = &entities[*u as usize].aliases[0];
+                let vt = &entities[*v as usize].aliases[0];
+                let (en_s, tr_s) = if let Some(viewers) = asymmetric_viewers {
+                    let vn_en = viewers
+                        .iter()
+                        .map(|&id| entities[id as usize].canonical.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    let vn_tr = viewers
+                        .iter()
+                        .map(|&id| entities[id as usize].aliases[0].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ve ");
+                    (
+                        format!("At step {step_num}, privately seen only by {vn_en}, {ue} and {ve} swapped the items they were holding."),
+                        format!("{step_num}. adımda yalnızca {vn_tr} görürken {ut} ile {vt} ellerindeki nesneleri takas etti."),
+                    )
+                } else {
+                    (
+                        format!("At step {step_num}, {ue} and {ve} swapped the items they were holding."),
+                        format!("{step_num}. adımda {ut} ile {vt} ellerindeki nesneleri takas etti."),
+                    )
+                };
+                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                sents_en.push(en_s);
+                sents_tr.push(tr_s);
+            }
+            DagStep::JoinTransfer { donor, marker_obj } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                let di = *donor as usize;
+                let mi = *marker_obj as usize;
+                let marker_holder = owner_of_obj[mi];
+                let marker_fact_id = cur_owner_fact[mi];
+                let mut closed = Vec::new();
+                let mut added = Vec::new();
+                if let Some(item) = held_by_agent[di]
+                    && marker_holder != *donor
+                {
+                    let old_item_fid = cur_owner_fact[item];
+                    if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_item_fid) {
+                        old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                    }
+                    closed.push(old_item_fid);
+                    if marker_fact_id != old_item_fid {
+                        closed.push(marker_fact_id);
+                    }
+                    let nfid = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(synthetic_fact(
+                        nfid,
+                        "owner",
+                        obj_base + item as u32,
+                        vec![("holder".to_owned(), SemanticValue::Entity(marker_holder))],
+                        BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(step_num)),
+                            valid_until: None,
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: Some(old_item_fid),
+                            revision_kind: RevisionKind::WorldUpdate,
+                        },
+                    ));
+                    cur_owner_fact[item] = nfid;
+                    owner_of_obj[item] = marker_holder;
+                    held_by_agent[di] = None;
+                    added.push(nfid);
+                }
+                let unchanged: Vec<u32> = (0..plan.n_agents as u32)
+                    .filter(|&id| id != *donor && id != marker_holder)
+                    .collect();
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "join_transfer".to_owned(),
+                    roles: vec![
+                        ("donor".to_owned(), SemanticValue::Entity(*donor)),
+                        ("marker_obj".to_owned(), SemanticValue::Entity(obj_base + *marker_obj)),
+                    ],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: true,
+                    added_fact_ids: added,
+                    closed_fact_ids: closed,
+                    unchanged_entity_ids: unchanged,
+                });
+                let de = &entities[*donor as usize].canonical;
+                let dt = &entities[*donor as usize].aliases[0];
+                let me = &entities[(obj_base + *marker_obj) as usize].canonical;
+                let mt = &entities[(obj_base + *marker_obj) as usize].aliases[0];
+                let en_s = format!("At step {step_num}, {de} handed their current item to whoever was holding the {me}.");
+                let tr_s = format!("{step_num}. adımda {dt} elindeki nesneyi o anda {mt}'ı tutan kişiye verdi.");
+                raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                sents_en.push(en_s);
+                sents_tr.push(tr_s);
+            }
+            DagStep::DistractorSwap { u, v } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                let ui = *u as usize;
+                let vi = *v as usize;
+                let ou = held_by_agent[ui];
+                let ov = held_by_agent[vi];
+                held_by_agent[ui] = ov;
+                held_by_agent[vi] = ou;
+                let mut closed = Vec::new();
+                let mut added = Vec::new();
+                for (item_opt, new_holder) in [(ou, *v), (ov, *u)] {
+                    if let Some(oi) = item_opt {
+                        let old_fid = cur_owner_fact[oi];
+                        if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                            old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                        }
+                        closed.push(old_fid);
+                        let nfid = next_fact_id;
+                        next_fact_id += 1;
+                        facts.push(synthetic_fact(
+                            nfid,
+                            "owner",
+                            obj_base + oi as u32,
+                            vec![("holder".to_owned(), SemanticValue::Entity(new_holder))],
+                            BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: Some(old_fid),
+                                revision_kind: RevisionKind::WorldUpdate,
+                            },
+                        ));
+                        cur_owner_fact[oi] = nfid;
+                        owner_of_obj[oi] = new_holder;
+                        added.push(nfid);
+                    }
+                }
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "swap".to_owned(),
+                    roles: vec![
+                        ("agent_a".to_owned(), SemanticValue::Entity(*u)),
+                        ("agent_b".to_owned(), SemanticValue::Entity(*v)),
+                    ],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: true,
+                    added_fact_ids: added,
+                    closed_fact_ids: closed,
+                    unchanged_entity_ids: Vec::new(),
+                });
+                tags.push("distractor_swap".to_owned());
+                let ue = &entities[*u as usize].canonical;
+                let ve = &entities[*v as usize].canonical;
+                let ut = &entities[*u as usize].aliases[0];
+                let vt = &entities[*v as usize].aliases[0];
+                sents_en.push(format!("At step {step_num}, {ue} and {ve} swapped the items they were holding."));
+                sents_tr.push(format!("{step_num}. adımda {ut} ile {vt} ellerindeki nesneleri takas etti."));
+            }
+            DagStep::DistractorNonCommit { u, v, pol, modality } => {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                step_to_event_id.insert(s_idx, ev_id);
+                events.push(EventRec {
+                    id: ev_id,
+                    step: step_num,
+                    relation: "transfer".to_owned(),
+                    roles: vec![
+                        ("agent".to_owned(), SemanticValue::Entity(*u)),
+                        ("recipient".to_owned(), SemanticValue::Entity(*v)),
+                    ],
+                    polarity: *pol,
+                    modality: *modality,
+                    tense: Tense::Past,
+                    evidentiality: Evidentiality::Direct,
+                    epistemic: EpistemicStatus::SyntheticWorldTruth,
+                    source_reliability: SourceReliability::SyntheticOracle,
+                    visibility: VisibilitySpec::Global,
+                    commits_world_state: false,
+                    added_fact_ids: Vec::new(),
+                    closed_fact_ids: Vec::new(),
+                    unchanged_entity_ids: vec![*u, *v],
+                });
+                tags.push("non_committing_guard".to_owned());
+                let ue = &entities[*u as usize].canonical;
+                let ve = &entities[*v as usize].canonical;
+                let ut = &entities[*u as usize].aliases[0];
+                let vt = &entities[*v as usize].aliases[0];
+                if *pol == Polarity::Negative {
+                    sents_en.push(format!("At step {step_num}, {ue} did not hand anything to {ve}."));
+                    sents_tr.push(format!("{step_num}. adımda {ut} {vt}'e bir şey vermedi."));
+                } else {
+                    sents_en.push(format!("At step {step_num}, {ue} planned to pass their item to {ve}."));
+                    sents_tr.push(format!("{step_num}. adımda {ut} nesnesini {vt}'e vermeyi planladı."));
+                }
+            }
+            DagStep::BitemporalNote {
+                obj,
+                wrong_val,
+                right_val,
+                is_retraction,
+            } => {
+                has_bitemporal = true;
+                last_bitemp_step = step_num;
+                let oid = obj_base + *obj;
+                if *is_retraction {
+                    let fid = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(FactRec {
+                        id: fid,
+                        predicate: "tentative_alert".to_owned(),
+                        subject: oid,
+                        args: vec![("active".to_owned(), SemanticValue::Bool(true))],
+                        polarity: Polarity::Positive,
+                        modality: Modality::Possible,
+                        tense: Tense::Past,
+                        evidentiality: Evidentiality::Reported,
+                        epistemic: EpistemicStatus::AgentBelief,
+                        source_reliability: SourceReliability::UnverifiedReport,
+                        source_id: Some("memo:temp".to_owned()),
+                        bitemporal: BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(0)),
+                            valid_until: Some(TimePoint::Step(step_num + 5)),
+                            recorded_from: Some(TimePoint::Step(step_num - 1)),
+                            recorded_until: Some(TimePoint::Step(step_num)),
+                            supersedes_fact_id: None,
+                            revision_kind: RevisionKind::Retraction,
+                        },
+                    });
+                    let oe = &entities[oid as usize].canonical;
+                    let ot = &entities[oid as usize].aliases[0];
+                    sents_en.push(format!("At step {step_num}, a tentative note about the {oe} was retracted."));
+                    sents_tr.push(format!("{step_num}. adımda {ot} hakkındaki geçici not geri çekildi."));
+                } else {
+                    let f_err = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(FactRec {
+                        id: f_err,
+                        predicate: "reading_val".to_owned(),
+                        subject: oid,
+                        args: vec![("val".to_owned(), SemanticValue::Int(*wrong_val))],
+                        polarity: Polarity::Positive,
+                        modality: Modality::Actual,
+                        tense: Tense::Past,
+                        evidentiality: Evidentiality::Reported,
+                        epistemic: EpistemicStatus::SourceSupportedClaim,
+                        source_reliability: SourceReliability::UnverifiedReport,
+                        source_id: Some("log:early".to_owned()),
+                        bitemporal: BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(0)),
+                            valid_until: Some(TimePoint::Step(step_num + 5)),
+                            recorded_from: Some(TimePoint::Step(0)),
+                            recorded_until: Some(TimePoint::Step(step_num)),
+                            supersedes_fact_id: None,
+                            revision_kind: RevisionKind::Initial,
+                        },
+                    });
+                    let f_corr = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(FactRec {
+                        id: f_corr,
+                        predicate: "reading_val".to_owned(),
+                        subject: oid,
+                        args: vec![("val".to_owned(), SemanticValue::Int(*right_val))],
+                        polarity: Polarity::Positive,
+                        modality: Modality::Actual,
+                        tense: Tense::Past,
+                        evidentiality: Evidentiality::Direct,
+                        epistemic: EpistemicStatus::SourceSupportedClaim,
+                        source_reliability: SourceReliability::VerifiedReference,
+                        source_id: Some("log:calibrated".to_owned()),
+                        bitemporal: BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(0)),
+                            valid_until: Some(TimePoint::Step(step_num + 5)),
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: Some(f_err),
+                            revision_kind: RevisionKind::Correction,
+                        },
+                    });
+                    let oe = &entities[oid as usize].canonical;
+                    let ot = &entities[oid as usize].aliases[0];
+                    sents_en.push(format!("At step {step_num}, the reading for the {oe} was corrected from {wrong_val} to {right_val}."));
+                    sents_tr.push(format!("{step_num}. adımda {ot} ölçümü {wrong_val} değerinden {right_val} değerine düzeltildi."));
+                }
+            }
+            DagStep::SourceClaimNote { obj, conflicting } => {
+                let oid = obj_base + *obj;
+                let fid = next_fact_id;
+                next_fact_id += 1;
+                let (ep_s, rel, src) = if *conflicting {
+                    (
+                        EpistemicStatus::ConflictingClaims,
+                        SourceReliability::Conflicting,
+                        "source:conflict",
+                    )
+                } else {
+                    (
+                        EpistemicStatus::SourceSupportedClaim,
+                        SourceReliability::VerifiedReference,
+                        "source:report_a",
+                    )
+                };
+                facts.push(FactRec {
+                    id: fid,
+                    predicate: "reported_tag".to_owned(),
+                    subject: oid,
+                    args: vec![("label".to_owned(), SemanticValue::Str(src.to_owned()))],
+                    polarity: Polarity::Positive,
+                    modality: Modality::Actual,
+                    tense: Tense::Present,
+                    evidentiality: Evidentiality::Reported,
+                    epistemic: ep_s,
+                    source_reliability: rel,
+                    source_id: Some(src.to_owned()),
+                    bitemporal: BitemporalSpan::unbounded(RevisionKind::Initial),
+                });
+                source_claim_fids.push(fid);
+                let oe = &entities[oid as usize].canonical;
+                let ot = &entities[oid as usize].aliases[0];
+                if *conflicting {
+                    sents_en.push(format!("Two external reports conflicted on the {oe}."));
+                    sents_tr.push(format!("İki dış rapor {ot} hakkında çelişti."));
+                } else {
+                    sents_en.push(format!("An external report tagged the {oe}."));
+                    sents_tr.push(format!("Bir dış rapor {ot} hakkında kayıt düştü."));
+                }
+            }
+        }
+    }
+
+    let text_en = sents_en.join(" ");
+    let text_tr = sents_tr.join(" ");
+    let spans_en: Vec<TextSpan> = raw_spans_en
+        .into_iter()
+        .filter_map(|(needle, target, mk)| span_for(&text_en, &needle, target, mk))
+        .collect();
+    let spans_tr: Vec<TextSpan> = raw_spans_tr
+        .into_iter()
+        .filter_map(|(needle, target, mk)| span_for(&text_tr, &needle, target, mk))
+        .collect();
+
+    tags.sort_unstable();
+    tags.dedup();
+
+    let p_fid = cur_owner_fact[plan.primary_obj];
+    let p_fact = facts.iter().find(|f| f.id == p_fid).cloned().unwrap();
+    let p_owner_name = entities[owner_of_obj[plan.primary_obj] as usize].canonical.clone();
+    let p_obj_en = &entities[(obj_base + plan.primary_obj as u32) as usize].canonical;
+    let p_obj_tr = &entities[(obj_base + plan.primary_obj as u32) as usize].aliases[0];
+
+    let mut queries = vec![EpisodeQuery {
+        query_id: "q_primary".to_owned(),
+        kind: QueryKind::FinalState,
+        question_en: format!("Who holds the {p_obj_en} at the end?"),
+        question_tr: Some(format!("Senaryo sonunda {p_obj_tr} kimdedir?")),
+        expected_facts: vec![p_fact],
+        expected_answer: Some(p_owner_name),
+        expected_best_query_id: None,
+    }];
+
+    if let Some(sec_oi) = plan.secondary_obj {
+        let sfid = cur_owner_fact[sec_oi];
+        if let Some(sf) = facts.iter().find(|f| f.id == sfid).cloned() {
+            let so_en = &entities[(obj_base + sec_oi as u32) as usize].canonical;
+            let so_tr = &entities[(obj_base + sec_oi as u32) as usize].aliases[0];
+            queries.push(EpisodeQuery {
+                query_id: "q_branch_marker".to_owned(),
+                kind: QueryKind::FinalState,
+                question_en: format!("Who holds the {so_en} at the end?"),
+                question_tr: Some(format!("Senaryo sonunda {so_tr} kimdedir?")),
+                expected_facts: vec![sf],
+                expected_answer: Some(entities[owner_of_obj[sec_oi] as usize].canonical.clone()),
+                expected_best_query_id: None,
+            });
+        }
+    }
+
+    if let (Some(obs_ag), Some(bfid)) = (plan.observer_agent, obs_belief_fact)
+        && let Some(bf) = facts.iter().find(|f| f.id == bfid).cloned()
+    {
+        queries.push(EpisodeQuery {
+            query_id: "q_agent_belief".to_owned(),
+            kind: QueryKind::AgentBelief {
+                holder_entity_id: obs_ag,
+                valid_at: TimePoint::Step(plan.steps.len() as i64),
+                recorded_at: TimePoint::Step(plan.steps.len() as i64),
+            },
+            question_en: format!(
+                "Who does {} believe holds the {p_obj_en}?",
+                entities[obs_ag as usize].canonical
+            ),
+            question_tr: None,
+            expected_facts: vec![bf],
+            expected_answer: None,
+            expected_best_query_id: None,
+        });
+    }
+
+    let mut ep = WorldEpisode {
+        schema_version: WORLD_EPISODE_SCHEMA_VERSION,
+        episode_id,
+        episode_group_id: group_id,
+        producer: "lexq".to_owned(),
+        domain_id: "lexq.world.dag_controlled".to_owned(),
+        compound_tags: tags,
+        entities,
+        facts,
+        events,
+        observations,
+        beliefs,
+        info_trace: Vec::new(),
+        surfaces: vec![
+            SurfaceRealization {
+                surface_id: "s_en".to_owned(),
+                lang: Lang::En,
+                text: text_en,
+                style_tags: vec!["dag_controlled".to_owned(), "non_shortcuttable".to_owned()],
+                spans: spans_en,
+            },
+            SurfaceRealization {
+                surface_id: "s_tr".to_owned(),
+                lang: Lang::Tr,
+                text: text_tr,
+                style_tags: vec!["dag_controlled".to_owned(), "non_shortcuttable".to_owned()],
+                spans: spans_tr,
+            },
+        ],
+        queries: Vec::new(),
+        contrasts,
+        descriptive_hints: DescriptiveHints {
+            structure_hint: Some(format!("dag_{}_d{}", plan.topology.as_str(), plan.target_depth)),
+            ambiguity_tags: Vec::new(),
+            notes: vec!["DAG-first controlled-depth episode with verified minimal dependency".to_owned()],
+        },
+        domain_ext: None,
+    };
+
+    if has_bitemporal {
+        let bt_facts: Vec<FactRec> = ep
+            .facts_as_of(&TimePoint::Step(0), &TimePoint::Step(last_bitemp_step))
+            .into_iter()
+            .cloned()
+            .collect();
+        queries.push(EpisodeQuery {
+            query_id: "q_bitemporal".to_owned(),
+            kind: QueryKind::BitemporalAsOf {
+                valid_at: TimePoint::Step(0),
+                recorded_at: TimePoint::Step(last_bitemp_step),
+            },
+            question_en: format!("Which facts were active for valid=0 as recorded at step {last_bitemp_step}?"),
+            question_tr: None,
+            expected_facts: bt_facts,
+            expected_answer: None,
+            expected_best_query_id: None,
+        });
+    }
+    if !source_claim_fids.is_empty() {
+        let claim_facts: Vec<FactRec> = source_claim_fids
+            .iter()
+            .filter_map(|&fid| ep.facts.iter().find(|f| f.id == fid).cloned())
+            .collect();
+        queries.push(EpisodeQuery {
+            query_id: "q_source_epistemic".to_owned(),
+            kind: QueryKind::EpistemicStatus,
+            question_en: "What is the epistemic status of the external reports?".to_owned(),
+            question_tr: None,
+            expected_facts: claim_facts,
+            expected_answer: None,
+            expected_best_query_id: None,
+        });
+    }
+    ep.queries = queries;
+    (ep, step_to_event_id)
+}
+
+/// Builds a DAG-first episode group (root + optional counterfactual sibling via deterministic re-simulation).
+#[allow(clippy::too_many_arguments)]
+pub fn build_dag_first_world_group(
+    topology: TopologyKind,
+    target_depth: usize,
+    distractor_count: usize,
+    extra_phenomena: &[PhenomenonTag],
+    include_contrasts: bool,
+    group_id: u64,
+    base_ep_id: u64,
+    rng: &mut SplitMix64,
+) -> (Vec<WorldEpisode>, DagSimPlan) {
+    let plan = build_dag_sim_plan(topology, target_depth, distractor_count, extra_phenomena, rng);
+    let cf_id = base_ep_id.wrapping_add(1);
+    let first_swap_idx = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
+
+    let mut root_contrasts = Vec::new();
+    let cf_plan = if include_contrasts && let Some(si) = first_swap_idx {
+        let mut p2 = plan.clone();
+        if let DagStep::Swap { non_committing, .. } = &mut p2.steps[si] {
+            *non_committing = Some((Polarity::Negative, Modality::Actual));
+        }
+        p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+        root_contrasts.push(ContrastLink {
+            target_episode_id: cf_id,
+            kind: ContrastKind::PolarityFlip,
+            changed_axes: vec!["polarity".to_owned()],
+            preserves_meaning: false,
+        });
+        Some(p2)
+    } else {
+        None
+    };
+
+    let (root, _) = realize_dag_plan(&plan, base_ep_id, group_id, root_contrasts);
+    let mut out = vec![root];
+    if let Some(p2) = cf_plan {
+        let (sib, _) = realize_dag_plan(
+            &p2,
+            cf_id,
+            group_id,
+            vec![ContrastLink {
+                target_episode_id: base_ep_id,
+                kind: ContrastKind::PolarityFlip,
+                changed_axes: vec!["polarity".to_owned()],
+                preserves_meaning: false,
+            }],
+        );
+        out.push(sib);
+    }
+    (out, plan)
+}
+
+/// Verifies that the static backward-closure slice for `q_primary` (query 0) matches true
+/// counterfactual intervention necessity — and for small plans (`<= 10` steps), runs exact
+/// exhaustive `2^n` subset removal search.
+pub fn verify_plan_minimality(plan: &DagSimPlan) -> MinimalityAuditReport {
+    let n = plan.steps.len();
+    let (ep, step_to_ev) = realize_dag_plan(plan, 1, 1, Vec::new());
+    let ev_to_step: BTreeMap<u32, usize> =
+        step_to_ev.iter().map(|(&si, &eid)| (eid, si)).collect();
+
+    let closure_set: BTreeSet<usize> = ep
+        .minimal_slice_for_query(0)
+        .map(|(_, ev_ids, _)| {
+            ev_ids
+                .into_iter()
+                .filter_map(|eid| ev_to_step.get(&eid).copied())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let all_on = vec![true; n];
+    let gold_owner = simulate_obj_owner_masked(plan, &all_on, plan.primary_obj);
+
+    let mut necessary_set: BTreeSet<usize> = BTreeSet::new();
+    let mut mask = vec![true; n];
+    for i in 0..n {
+        if !plan.steps[i].is_backbone_candidate() {
+            continue;
+        }
+        mask[i] = false;
+        let alt = simulate_obj_owner_masked(plan, &mask, plan.primary_obj);
+        if alt != gold_owner {
+            necessary_set.insert(i);
+        }
+        mask[i] = true;
+    }
+
+    let inter = closure_set.intersection(&necessary_set).count();
+    let precision = if closure_set.is_empty() {
+        if necessary_set.is_empty() { 1.0 } else { 0.0 }
+    } else {
+        inter as f64 / closure_set.len() as f64
+    };
+    let recall = if necessary_set.is_empty() {
+        1.0
+    } else {
+        inter as f64 / necessary_set.len() as f64
+    };
+    let exact_intervention_match = closure_set == necessary_set;
+
+    // Exact exhaustive 2^n subset removal check on small event plans
+    let event_step_idxs: Vec<usize> = (0..n).filter(|&i| plan.steps[i].is_event_step()).collect();
+    let m = event_step_idxs.len();
+    let (exhaustive_checked, exhaustive_minimal_subsets_count, min_subset_size, closure_is_exact_minimal) =
+        if m <= 10 {
+            let total_masks = 1usize << m;
+            let mut valid_masks: Vec<u32> = Vec::new();
+            let mut test_mask = vec![false; n];
+            for bits in 0..total_masks {
+                for (bi, &si) in event_step_idxs.iter().enumerate() {
+                    test_mask[si] = ((bits >> bi) & 1) == 1;
+                }
+                if simulate_obj_owner_masked(plan, &test_mask, plan.primary_obj) == gold_owner {
+                    valid_masks.push(bits as u32);
+                }
+            }
+            // Filter strictly to inclusion-minimal valid subsets
+            let mut min_masks: Vec<u32> = Vec::new();
+            for &vm in &valid_masks {
+                let has_strict_sub = valid_masks.iter().any(|&other| other != vm && (other & vm) == other);
+                if !has_strict_sub {
+                    min_masks.push(vm);
+                }
+            }
+            let min_sz = min_masks
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .min()
+                .unwrap_or(0);
+            let mut closure_bits = 0u32;
+            for (bi, &si) in event_step_idxs.iter().enumerate() {
+                if closure_set.contains(&si) {
+                    closure_bits |= 1u32 << bi;
+                }
+            }
+            let closure_exact = min_masks.contains(&closure_bits);
+            (true, min_masks.len(), min_sz, closure_exact)
+        } else {
+            (false, 0, necessary_set.len(), exact_intervention_match)
+        };
+
+    MinimalityAuditReport {
+        total_steps: n,
+        closure_steps: closure_set.into_iter().collect(),
+        intervention_necessary_steps: necessary_set.into_iter().collect(),
+        closure_precision: precision,
+        closure_recall: recall,
+        exact_intervention_match,
+        exhaustive_checked,
+        exhaustive_minimal_subsets_count,
+        min_subset_size,
+        closure_is_exact_minimal,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Parametric Curriculum API (Targeted + Exploration + Replay, Hard Eval Isolation)
+// -----------------------------------------------------------------------------
+
+fn sample_weighted_bucket<'a>(
+    buckets: &'a [FailureBucket],
+    rng: &mut SplitMix64,
+) -> Option<&'a FailureBucket> {
+    if buckets.is_empty() {
+        return None;
+    }
+    let weights: Vec<f64> = buckets.iter().map(FailureBucket::priority_score).collect();
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return Some(&buckets[rng.gen_range_usize(buckets.len())]);
+    }
+    let r = (rng.next_u64() as f64) / (u64::MAX as f64) * total;
+    let mut acc = 0.0;
+    for (b, w) in buckets.iter().zip(weights.iter()) {
+        acc += *w;
+        if r <= acc {
+            return Some(b);
+        }
+    }
+    buckets.last()
+}
+
+/// Generates a deterministic, audited batch of `WorldEpisode` records mixing targeted
+/// failure-driven generation, independent random exploration, and anti-forgetting replay.
+///
+/// **Hard eval-set isolation:** ALWAYS enforces `PackSplit::Train` split routing AND rejects
+/// any group whose `group_id` or `compound_signature` appears in `spec.excluded_eval_*`.
+pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>, CurriculumBatchReport) {
+    let mut report = CurriculumBatchReport::default();
+    if spec.count == 0 {
+        return (Vec::new(), report);
+    }
+
+    let (t_ratio, e_ratio, _r_ratio) = spec.mix.normalized();
+    let target_targeted = ((spec.count as f64) * t_ratio).round() as usize;
+    let target_explore = ((spec.count as f64) * e_ratio).round() as usize;
+    let target_replay = spec.count.saturating_sub(target_targeted + target_explore);
+
+    let active_topos: &[TopologyKind] = if spec.topologies.is_empty() {
+        &TopologyKind::ALL
+    } else {
+        &spec.topologies
+    };
+    let d_min = spec.target_depth_min.clamp(1, 48);
+    let d_max = spec.target_depth_max.clamp(d_min, 48);
+
+    let mut out = Vec::with_capacity(spec.count);
+    let mut min_dg_set = BTreeSet::new();
+    let mut strat_set = BTreeSet::new();
+    let mut ord_strat_set = BTreeSet::new();
+    let mut depth_sum = 0u64;
+    let mut pq_cnt = 0u64;
+
+    let mut slot = 0u64;
+    let max_attempts = (spec.count as u64).saturating_mul(24).max(256);
+    let mut next_ep_id = (spec.shard_id as u64)
+        .wrapping_mul(1_000_000)
+        .wrapping_add(1);
+
+    let mut done_t = 0usize;
+    let mut done_e = 0usize;
+    let mut done_r = 0usize;
+
+    while out.len() < spec.count && slot < max_attempts {
+        let mut rng = SplitMix64::from_coords(spec.seed, spec.shard_id, slot, 0xC077_1C01);
+        let group_id = non_zero_group_id(spec.seed, spec.shard_id, slot);
+        slot += 1;
+
+        let arm = if done_t < target_targeted {
+            0u8
+        } else if done_e < target_explore {
+            1u8
+        } else if done_r < target_replay {
+            2u8
+        } else {
+            0u8
+        };
+
+        let (topo, depth, phenomena, contrasts, bucket_label) = match arm {
+            0 => {
+                if let Some(b) = sample_weighted_bucket(&spec.failure_buckets, &mut rng) {
+                    let tp = b
+                        .topology
+                        .unwrap_or_else(|| active_topos[rng.gen_range_usize(active_topos.len())]);
+                    let dp = b
+                        .target_depth
+                        .unwrap_or_else(|| d_min + rng.gen_range_usize(d_max - d_min + 1))
+                        .clamp(1, 48);
+                    let force_cf = spec.include_contrasts || b.frozen_on_orig_rate > 0.25;
+                    (tp, dp, b.required_phenomena.clone(), force_cf, b.bucket_id.clone())
+                } else {
+                    let tp = active_topos[rng.gen_range_usize(active_topos.len())];
+                    let dp = d_min + rng.gen_range_usize(d_max - d_min + 1);
+                    (tp, dp, Vec::new(), spec.include_contrasts, "explore_fallback".to_owned())
+                }
+            }
+            1 => {
+                let tp = active_topos[rng.gen_range_usize(active_topos.len())];
+                let dp = d_min + rng.gen_range_usize(d_max - d_min + 1);
+                let mut ph = Vec::new();
+                if rng.gen_bool() {
+                    ph.push(PhenomenonTag::BitemporalCorrection);
+                }
+                if rng.gen_bool() {
+                    ph.push(PhenomenonTag::SourceClaim);
+                }
+                (tp, dp, ph, spec.include_contrasts, "exploration".to_owned())
+            }
+            _ => {
+                if let Some(b) = sample_weighted_bucket(&spec.replay_buckets, &mut rng) {
+                    let tp = b
+                        .topology
+                        .unwrap_or_else(|| active_topos[rng.gen_range_usize(active_topos.len())]);
+                    let dp = b
+                        .target_depth
+                        .unwrap_or_else(|| 2 + rng.gen_range_usize(3))
+                        .clamp(1, 48);
+                    (tp, dp, b.required_phenomena.clone(), spec.include_contrasts, b.bucket_id.clone())
+                } else {
+                    let tp = active_topos[rng.gen_range_usize(active_topos.len())];
+                    let dp = (2 + rng.gen_range_usize(3)).min(d_max);
+                    (tp, dp, Vec::new(), spec.include_contrasts, "replay_default".to_owned())
+                }
+            }
+        };
+
+        let d_count = if arm == 1 && spec.distractor_count > 0 {
+            rng.gen_range_usize(spec.distractor_count + 1)
+        } else {
+            spec.distractor_count
+        };
+
+        let (group, _plan) = build_dag_first_world_group(
+            topo,
+            depth,
+            d_count,
+            &phenomena,
+            contrasts,
+            group_id,
+            next_ep_id,
+            &mut rng,
+        );
+        if group.is_empty() {
+            continue;
+        }
+
+        // Hard eval-set isolation guard: ALWAYS verify Train split routing and exclusion lists
+        // across EVERY episode in the group (root + counterfactual sibling) so sibling compound
+        // tags cannot leak into Eval under `EpisodeSplitMode::CompoundOod`.
+        let group_isolated = !spec.excluded_eval_group_ids.contains(&group_id)
+            && group.iter().all(|ep| {
+                let sig = ep.compound_signature();
+                !spec.excluded_eval_compound_sigs.contains(&sig)
+                    && allows_episode_split(PackSplit::Train, group_id, sig, spec.split_mode)
+            });
+        if !group_isolated {
+            report.eval_rejected_attempts += 1;
+            continue;
+        }
+
+        let all_ok = group.iter().all(|ep| audit_world_episode(ep).ok);
+        if !all_ok {
+            report.audit_failed += 1;
+            continue;
+        }
+
+        next_ep_id = next_ep_id.wrapping_add(group.len() as u64 + 1);
+        for ep in group {
+            let mr = ep.minimal_reasoning_fingerprints();
+            min_dg_set.insert(mr.minimal_dep_graph_hash);
+            strat_set.insert(mr.solution_strategy_hash);
+            ord_strat_set.insert(mr.ordered_strategy_hash);
+            if let Some(pq0) = ep.per_query_reasoning_metrics().into_iter().next() {
+                depth_sum += pq0.query_causal_depth as u64;
+                pq_cnt += 1;
+            }
+            *report.by_topology.entry(topo.as_str().to_owned()).or_default() += 1;
+            *report.by_bucket.entry(bucket_label.clone()).or_default() += 1;
+            *report.by_depth.entry(depth).or_default() += 1;
+            match arm {
+                0 => {
+                    done_t += 1;
+                    report.targeted_episodes += 1;
+                }
+                1 => {
+                    done_e += 1;
+                    report.exploration_episodes += 1;
+                }
+                _ => {
+                    done_r += 1;
+                    report.replay_episodes += 1;
+                }
+            }
+            out.push(ep.masked_view(spec.view_mask));
+            if out.len() >= spec.count {
+                break;
+            }
+        }
+    }
+
+    report.total_episodes = out.len();
+    report.unique_minimal_dep_graphs = min_dg_set.len();
+    report.unique_solution_strategies = strat_set.len();
+    report.unique_ordered_strategies = ord_strat_set.len();
+    report.avg_per_query_causal_depth = if pq_cnt > 0 {
+        depth_sum as f64 / pq_cnt as f64
+    } else {
+        0.0
+    };
+    (out, report)
+}

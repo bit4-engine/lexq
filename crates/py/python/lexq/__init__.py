@@ -208,6 +208,9 @@ _LIB.lexq_generate_lesson_stream_json.argtypes = [
 ]
 _LIB.lexq_generate_lesson_stream_json.restype = ctypes.c_void_p
 
+_LIB.lexq_generate_curriculum_episodes_jsonl.argtypes = [ctypes.c_char_p]
+_LIB.lexq_generate_curriculum_episodes_jsonl.restype = ctypes.c_void_p
+
 _LIB.lexq_verify_response_lang.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
 _LIB.lexq_verify_response_lang.restype = ctypes.c_void_p
 
@@ -825,6 +828,17 @@ def score_twin_probe(orig_ok: bool, variants: list[dict[str, Any]]) -> dict[str,
     return json.loads(_take_str(ptr))
 
 
+def generate_curriculum_episodes(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    payload = json.dumps(spec, ensure_ascii=False)
+    ptr = _LIB.lexq_generate_curriculum_episodes_jsonl(payload.encode("utf-8"))
+    data = json.loads(_take_str(ptr))
+    if "error" in data:
+        raise ValueError(data["error"])
+    raw_jsonl = data["episodes_jsonl"]
+    episodes = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
+    return episodes, data["report"]
+
+
 __all__ = [
     "EpisodeShard",
     "audit_dataset",
@@ -832,6 +846,7 @@ __all__ = [
     "compute_grpo_reward",
     "diagnose_and_coach",
     "filter_dataset",
+    "generate_curriculum_episodes",
     "generate_drill",
     "generate_episodes",
     "generate_lesson_stream",

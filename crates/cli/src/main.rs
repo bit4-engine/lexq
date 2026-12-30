@@ -24,6 +24,10 @@ use lexq_gen::{
     generate_lesson_stream_with_pack_and_index, generate_stream_with_pack, read_episodes_file,
     write_episodes_jsonl_file,
 };
+use lexq_gen::curriculum::{
+    CurriculumMixRatios, CurriculumSpec, TopologyKind, build_dag_first_world_group,
+    generate_curriculum_episodes, verify_plan_minimality,
+};
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
     LexqErrorKind, NliLabel, SemanticIsoOptions, VariantEval, VerifierSpec, VerifyScratch,
@@ -57,6 +61,8 @@ fn main() -> ExitCode {
         "episode-audit" => cmd_episode_audit(&args[1..]),
         "episode-eval" => cmd_episode_eval(&args[1..]),
         "episode-bench" => cmd_episode_bench(&args[1..]),
+        "episode-depth-bench" => cmd_episode_depth_bench(&args[1..]),
+        "episode-curriculum" => cmd_episode_curriculum(&args[1..]),
         "episode-fixture-pack" => cmd_episode_fixture_pack(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -87,6 +93,8 @@ fn print_usage() {
            episode-audit Audit WorldEpisode .jsonl, .jsonl.zst, or .lxep integrity\n  \
            episode-eval  Evaluate semantic state predictions via anchored isomorphism & Twin Probe\n  \
            episode-bench Stress-test WorldEpisode throughput, size, mmap, verify & adversarial matrix\n  \
+           episode-depth-bench Benchmark DAG-first controlled depths (2,4,8,16,32) & minimality verifier\n  \
+           episode-curriculum  Generate failure-driven targeted/exploration/replay curriculum episodes\n  \
            episode-fixture-pack Generate deterministic CompoundOOD & integration fixture pack"
     );
 }
@@ -2537,6 +2545,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut unique_min_dep_graphs: HashSet<u64> = HashSet::new();
     let mut unique_min_support_facts: HashSet<u64> = HashSet::new();
     let mut unique_solution_strategies: HashSet<u64> = HashSet::new();
+    let mut unique_ordered_strategies: HashSet<u64> = HashSet::new();
     let mut sum_total_events = 0u64;
     let mut sum_minimal_events = 0u64;
     let mut sum_irrelevant_events = 0u64;
@@ -2545,6 +2554,14 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut sum_minimal_support_facts = 0u64;
     let mut sum_causal_depth = 0u64;
     let mut max_causal_depth = 0u32;
+    let mut pq_total_queries = 0u64;
+    let mut pq_sum_total_events = 0u64;
+    let mut pq_sum_min_events = 0u64;
+    let mut pq_sum_irrel_events = 0u64;
+    let mut pq_sum_depth = 0u64;
+    let mut pq_sum_nec_facts = 0u64;
+    let mut pq_sum_paths = 0u64;
+    let mut pq_multi_path_queries = 0u64;
     let mut by_domain: BTreeMap<String, u64> = BTreeMap::new();
 
     struct CurvePoint {
@@ -2559,6 +2576,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         unique_min_dep_graphs: usize,
         unique_min_support_facts: usize,
         unique_solution_strategies: usize,
+        unique_ordered_strategies: usize,
         marginal_structural_novelty: f64,
         marginal_min_dep_novelty: f64,
     }
@@ -2609,6 +2627,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             unique_min_dep_graphs.insert(mr.minimal_dep_graph_hash);
             unique_min_support_facts.insert(mr.minimal_supporting_facts_hash);
             unique_solution_strategies.insert(mr.solution_strategy_hash);
+            unique_ordered_strategies.insert(mr.ordered_strategy_hash);
             sum_total_events += mr.total_events as u64;
             sum_minimal_events += mr.minimal_events as u64;
             sum_irrelevant_events += mr.irrelevant_events as u64;
@@ -2618,6 +2637,18 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             sum_causal_depth += mr.causal_depth as u64;
             if mr.causal_depth > max_causal_depth {
                 max_causal_depth = mr.causal_depth;
+            }
+            for pq in ep.per_query_reasoning_metrics() {
+                pq_total_queries += 1;
+                pq_sum_total_events += pq.total_events as u64;
+                pq_sum_min_events += pq.query_minimal_events as u64;
+                pq_sum_irrel_events += pq.query_irrelevant_events as u64;
+                pq_sum_depth += pq.query_causal_depth as u64;
+                pq_sum_nec_facts += pq.necessary_evidence_facts as u64;
+                pq_sum_paths += pq.derivation_path_count as u64;
+                if pq.derivation_path_count >= 2 {
+                    pq_multi_path_queries += 1;
+                }
             }
             for surf in &ep.surfaces {
                 total_surfaces += 1;
@@ -2647,6 +2678,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                     unique_min_dep_graphs: unique_min_dep_graphs.len(),
                     unique_min_support_facts: unique_min_support_facts.len(),
                     unique_solution_strategies: unique_solution_strategies.len(),
+                    unique_ordered_strategies: unique_ordered_strategies.len(),
                     marginal_structural_novelty: d_full / d_ep,
                     marginal_min_dep_novelty: d_min_dg / d_ep,
                 });
@@ -2783,9 +2815,15 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     } else {
         0.0
     };
+    let pq_f = pq_total_queries.max(1) as f64;
+    let pq_rel_ratio = if pq_sum_total_events > 0 {
+        (pq_sum_min_events as f64) / (pq_sum_total_events as f64)
+    } else {
+        0.0
+    };
     let _ = write!(
         out,
-        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }},\n  \"reasoning_diversity\": {{\n    \"unique_minimal_dep_graphs\": {},\n    \"unique_minimal_supporting_facts\": {},\n    \"unique_solution_strategies\": {},\n    \"avg_total_events\": {:.3},\n    \"avg_minimal_events\": {:.3},\n    \"avg_irrelevant_events\": {:.3},\n    \"relevant_event_ratio\": {:.4},\n    \"avg_total_facts\": {:.3},\n    \"avg_minimal_facts\": {:.3},\n    \"avg_minimal_supporting_facts\": {:.3},\n    \"avg_causal_depth\": {:.3},\n    \"max_causal_depth\": {}\n  }}",
+        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }},\n  \"reasoning_diversity\": {{\n    \"unique_minimal_dep_graphs\": {},\n    \"unique_minimal_supporting_facts\": {},\n    \"unique_solution_strategies\": {},\n    \"unique_ordered_strategies\": {},\n    \"avg_total_events\": {:.3},\n    \"avg_minimal_events\": {:.3},\n    \"avg_irrelevant_events\": {:.3},\n    \"relevant_event_ratio\": {:.4},\n    \"avg_total_facts\": {:.3},\n    \"avg_minimal_facts\": {:.3},\n    \"avg_minimal_supporting_facts\": {:.3},\n    \"avg_causal_depth\": {:.3},\n    \"max_causal_depth\": {}\n  }},\n  \"per_query_diversity\": {{\n    \"total_queries\": {pq_total_queries},\n    \"avg_per_query_minimal_events\": {:.3},\n    \"avg_per_query_irrelevant_events\": {:.3},\n    \"per_query_relevant_event_ratio\": {:.4},\n    \"avg_per_query_causal_depth\": {:.3},\n    \"avg_necessary_evidence_facts\": {:.3},\n    \"avg_derivation_paths\": {:.3},\n    \"multi_path_query_ratio\": {:.4}\n  }}",
         unique_event_graphs.len(),
         unique_state_trans.len(),
         unique_causal_chains.len(),
@@ -2794,6 +2832,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         unique_min_dep_graphs.len(),
         unique_min_support_facts.len(),
         unique_solution_strategies.len(),
+        unique_ordered_strategies.len(),
         (sum_total_events as f64) / tot_f,
         (sum_minimal_events as f64) / tot_f,
         (sum_irrelevant_events as f64) / tot_f,
@@ -2803,6 +2842,13 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         (sum_minimal_support_facts as f64) / tot_f,
         (sum_causal_depth as f64) / tot_f,
         max_causal_depth,
+        (pq_sum_min_events as f64) / pq_f,
+        (pq_sum_irrel_events as f64) / pq_f,
+        pq_rel_ratio,
+        (pq_sum_depth as f64) / pq_f,
+        (pq_sum_nec_facts as f64) / pq_f,
+        (pq_sum_paths as f64) / pq_f,
+        (pq_multi_path_queries as f64) / pq_f,
     );
     if novelty_curve {
         out.push_str(",\n  \"novelty_curve\": [");
@@ -2812,7 +2858,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             }
             let _ = write!(
                 out,
-                "{{\"episodes\":{},\"unique_event_graphs\":{},\"unique_state_transitions\":{},\"unique_causal_chains\":{},\"unique_epistemic_configs\":{},\"unique_full_structural\":{},\"unique_compound_sigs\":{},\"unique_surfaces\":{},\"unique_minimal_dep_graphs\":{},\"unique_minimal_supporting_facts\":{},\"unique_solution_strategies\":{},\"marginal_structural_novelty\":{:.6},\"marginal_min_dep_novelty\":{:.6}}}",
+                "{{\"episodes\":{},\"unique_event_graphs\":{},\"unique_state_transitions\":{},\"unique_causal_chains\":{},\"unique_epistemic_configs\":{},\"unique_full_structural\":{},\"unique_compound_sigs\":{},\"unique_surfaces\":{},\"unique_minimal_dep_graphs\":{},\"unique_minimal_supporting_facts\":{},\"unique_solution_strategies\":{},\"unique_ordered_strategies\":{},\"marginal_structural_novelty\":{:.6},\"marginal_min_dep_novelty\":{:.6}}}",
                 cp.episodes,
                 cp.unique_event_graphs,
                 cp.unique_state_transitions,
@@ -2824,6 +2870,7 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                 cp.unique_min_dep_graphs,
                 cp.unique_min_support_facts,
                 cp.unique_solution_strategies,
+                cp.unique_ordered_strategies,
                 cp.marginal_structural_novelty,
                 cp.marginal_min_dep_novelty,
             );
@@ -2963,5 +3010,388 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
     );
     let _ = fs::write(out_dir.join("manifest.json"), manifest);
     print!("{split_audit}");
+    ExitCode::from(0)
+}
+
+fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli episode-depth-bench [--depths 2,4,8,16,32] [--per-depth N] [--distractors K] [--verify-minimality] [--seed N] [--out-dir DIR]",
+    ) {
+        return rc;
+    }
+    let mut depths: Vec<usize> = vec![2, 4, 8, 16, 32];
+    let mut per_depth: usize = 2_000;
+    let mut distractors: usize = 0;
+    let mut verify_min = false;
+    let mut seed: u64 = 2026;
+    let mut out_dir: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--depths" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --depths");
+                    return ExitCode::from(2);
+                };
+                depths = raw
+                    .split(',')
+                    .filter_map(|t| t.trim().parse::<usize>().ok())
+                    .filter(|&d| (1..=48).contains(&d))
+                    .collect();
+                if depths.is_empty() {
+                    eprintln!("invalid --depths");
+                    return ExitCode::from(2);
+                }
+                i += 2;
+            }
+            "--per-depth" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --per-depth");
+                    return ExitCode::from(2);
+                };
+                per_depth = v.max(1);
+                i += 2;
+            }
+            "--distractors" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --distractors");
+                    return ExitCode::from(2);
+                };
+                distractors = v;
+                i += 2;
+            }
+            "--verify-minimality" => {
+                verify_min = true;
+                i += 1;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                seed = v;
+                i += 2;
+            }
+            "--out-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --out-dir");
+                    return ExitCode::from(2);
+                };
+                out_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown episode-depth-bench flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let Some(od) = &out_dir
+        && let Err(e) = fs::create_dir_all(od)
+    {
+        eprintln!("mkdir failed: {e}");
+        return ExitCode::from(3);
+    }
+
+    let mut rows_json = Vec::with_capacity(depths.len());
+    for &d in &depths {
+        let t0 = Instant::now();
+        let results: Vec<(Vec<WorldEpisode>, lexq_gen::curriculum::DagSimPlan)> = (0..per_depth)
+            .into_par_iter()
+            .map(|idx| {
+                let topo = TopologyKind::ALL[idx % TopologyKind::ALL.len()];
+                let mut rng = SplitMix64::from_coords(seed, d as u32, idx as u64, 0xD397_1100);
+                let gid = (d as u64)
+                    .wrapping_mul(1_000_000)
+                    .wrapping_add(idx as u64 + 1);
+                build_dag_first_world_group(
+                    topo,
+                    d,
+                    distractors,
+                    &[],
+                    false,
+                    gid,
+                    gid,
+                    &mut rng,
+                )
+            })
+            .collect();
+        let gen_secs = t0.elapsed().as_secs_f64();
+
+        let mut eps = Vec::with_capacity(per_depth);
+        let mut plans = Vec::with_capacity(if verify_min { per_depth.min(200) } else { 0 });
+        for (idx, (grp, pl)) in results.into_iter().enumerate() {
+            if let Some(ep) = grp.into_iter().next() {
+                eps.push(ep);
+                if verify_min && idx < 200 {
+                    plans.push(pl);
+                }
+            }
+        }
+        let n_ep = eps.len().max(1);
+        let lxep_bytes = if let Some(od) = &out_dir {
+            let p = od.join(format!("dag_depth_{d}.lxep"));
+            let _ = write_lxep_file(&p, &eps);
+            fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+        } else {
+            lexq_core::write_lxep_shard(&eps).len() as u64
+        };
+
+        let mut min_dg = HashSet::new();
+        let mut strat_s = HashSet::new();
+        let mut ord_strat_s = HashSet::new();
+        let mut depth_sum = 0u64;
+        let mut depth_min = u32::MAX;
+        let mut depth_max = 0u32;
+        let mut pq_min_ev_sum = 0u64;
+        let mut pq_tot_ev_sum = 0u64;
+        let mut audit_failed = 0u64;
+        let mut audit_times = Vec::with_capacity(eps.len().min(500));
+        let mut iso_times = Vec::with_capacity(eps.len().min(500));
+        let opts = SemanticIsoOptions::default();
+
+        for (idx, ep) in eps.iter().enumerate() {
+            let mr = ep.minimal_reasoning_fingerprints();
+            min_dg.insert(mr.minimal_dep_graph_hash);
+            strat_s.insert(mr.solution_strategy_hash);
+            ord_strat_s.insert(mr.ordered_strategy_hash);
+            if let Some(pq0) = ep.per_query_reasoning_metrics().into_iter().next() {
+                depth_sum += pq0.query_causal_depth as u64;
+                if pq0.query_causal_depth < depth_min {
+                    depth_min = pq0.query_causal_depth;
+                }
+                if pq0.query_causal_depth > depth_max {
+                    depth_max = pq0.query_causal_depth;
+                }
+                pq_min_ev_sum += pq0.query_minimal_events as u64;
+                pq_tot_ev_sum += pq0.total_events as u64;
+            }
+            if idx < 500 {
+                let ta = Instant::now();
+                if !audit_world_episode(ep).ok {
+                    audit_failed += 1;
+                }
+                audit_times.push(ta.elapsed().as_secs_f64() * 1_000_000.0);
+                let ti = Instant::now();
+                let _ = verify_episode_state_isomorphic(
+                    &ep.entities,
+                    &ep.facts,
+                    &ep.beliefs,
+                    &ep.entities,
+                    &ep.facts,
+                    &ep.beliefs,
+                    opts,
+                );
+                iso_times.push(ti.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+        }
+        if depth_min == u32::MAX {
+            depth_min = 0;
+        }
+
+        let mut min_block = String::new();
+        if verify_min && !plans.is_empty() {
+            let mut p_sum = 0.0f64;
+            let mut r_sum = 0.0f64;
+            let mut exact_cnt = 0usize;
+            let mut exh_checked = 0usize;
+            let mut exh_exact = 0usize;
+            let mut exh_subs_sum = 0usize;
+            for pl in &plans {
+                let mr = verify_plan_minimality(pl);
+                p_sum += mr.closure_precision;
+                r_sum += mr.closure_recall;
+                if mr.exact_intervention_match {
+                    exact_cnt += 1;
+                }
+                if mr.exhaustive_checked {
+                    exh_checked += 1;
+                    if mr.closure_is_exact_minimal {
+                        exh_exact += 1;
+                    }
+                    exh_subs_sum += mr.exhaustive_minimal_subsets_count;
+                }
+            }
+            let pn = plans.len() as f64;
+            let exh_rate = if exh_checked > 0 {
+                (exh_exact as f64) / (exh_checked as f64)
+            } else {
+                0.0
+            };
+            let exh_avg_subs = if exh_checked > 0 {
+                (exh_subs_sum as f64) / (exh_checked as f64)
+            } else {
+                0.0
+            };
+            let _ = write!(
+                min_block,
+                ",\"minimality\":{{\"checked\":{},\"avg_closure_precision\":{:.4},\"avg_closure_recall\":{:.4},\"exact_intervention_match_rate\":{:.4},\"exhaustive_checked\":{exh_checked},\"exhaustive_exact_minimal_rate\":{exh_rate:.4},\"avg_exhaustive_minimal_subsets\":{exh_avg_subs:.2}}}",
+                plans.len(),
+                p_sum / pn,
+                r_sum / pn,
+                (exact_cnt as f64) / pn,
+            );
+        }
+
+        let rel_ratio = if pq_tot_ev_sum > 0 {
+            (pq_min_ev_sum as f64) / (pq_tot_ev_sum as f64)
+        } else {
+            0.0
+        };
+        let eps_per_sec = if gen_secs > 0.0 {
+            (eps.len() as f64) / gen_secs
+        } else {
+            0.0
+        };
+        rows_json.push(format!(
+            "{{\"target_depth\":{d},\"episodes\":{},\"distractors\":{distractors},\"gen_eps_per_sec\":{eps_per_sec:.2},\"lxep_bytes_per_ep\":{:.2},\"audit_failed_in_sample\":{audit_failed},\"audit_p50_us\":{:.3},\"audit_p99_us\":{:.3},\"iso_verify_p50_us\":{:.3},\"iso_verify_p99_us\":{:.3},\"avg_per_query_causal_depth\":{:.3},\"min_per_query_causal_depth\":{depth_min},\"max_per_query_causal_depth\":{depth_max},\"per_query_relevant_event_ratio\":{rel_ratio:.4},\"unique_minimal_dep_graphs\":{},\"unique_solution_strategies\":{},\"unique_ordered_strategies\":{}{min_block}}}",
+            eps.len(),
+            (lxep_bytes as f64) / (n_ep as f64),
+            percentile_us(&mut audit_times, 0.50),
+            percentile_us(&mut audit_times, 0.99),
+            percentile_us(&mut iso_times, 0.50),
+            percentile_us(&mut iso_times, 0.99),
+            (depth_sum as f64) / (n_ep as f64),
+            min_dg.len(),
+            strat_s.len(),
+            ord_strat_s.len(),
+        ));
+    }
+
+    println!("[{}]", rows_json.join(",\n"));
+    ExitCode::from(0)
+}
+
+fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
+    if let Some(rc) = check_subcommand_help(
+        args,
+        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--seed N]",
+    ) {
+        return rc;
+    }
+    let mut spec = CurriculumSpec::default();
+    let mut out_dir: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec-json" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --spec-json");
+                    return ExitCode::from(2);
+                };
+                match CurriculumSpec::from_json_bytes(raw.as_bytes()) {
+                    Ok(s) => spec = s,
+                    Err(e) => {
+                        eprintln!("invalid --spec-json: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--count" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --count");
+                    return ExitCode::from(2);
+                };
+                spec.count = v;
+                i += 2;
+            }
+            "--seed" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --seed");
+                    return ExitCode::from(2);
+                };
+                spec.seed = v;
+                i += 2;
+            }
+            "--depths" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --depths");
+                    return ExitCode::from(2);
+                };
+                let vals: Vec<usize> = raw
+                    .split(',')
+                    .filter_map(|t| t.trim().parse::<usize>().ok())
+                    .filter(|&d| (1..=48).contains(&d))
+                    .collect();
+                if let (Some(&lo), Some(&hi)) = (vals.iter().min(), vals.iter().max()) {
+                    spec.target_depth_min = lo;
+                    spec.target_depth_max = hi;
+                }
+                i += 2;
+            }
+            "--distractors" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --distractors");
+                    return ExitCode::from(2);
+                };
+                spec.distractor_count = v;
+                i += 2;
+            }
+            "--targeted-ratio" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --targeted-ratio");
+                    return ExitCode::from(2);
+                };
+                spec.mix.targeted_ratio = v;
+                i += 2;
+            }
+            "--explore-ratio" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --explore-ratio");
+                    return ExitCode::from(2);
+                };
+                spec.mix.exploration_ratio = v;
+                i += 2;
+            }
+            "--replay-ratio" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --replay-ratio");
+                    return ExitCode::from(2);
+                };
+                spec.mix.replay_ratio = v;
+                i += 2;
+            }
+            "--split-mode" => {
+                let Some(v) = args.get(i + 1).and_then(|s| parse_episode_split_mode(s)) else {
+                    eprintln!("invalid --split-mode");
+                    return ExitCode::from(2);
+                };
+                spec.split_mode = v;
+                i += 2;
+            }
+            "--out-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing --out-dir");
+                    return ExitCode::from(2);
+                };
+                out_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown episode-curriculum flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let _ = CurriculumMixRatios::default();
+    let (eps, report) = generate_curriculum_episodes(&spec);
+    if let Some(od) = out_dir {
+        if let Err(e) = fs::create_dir_all(&od) {
+            eprintln!("mkdir failed: {e}");
+            return ExitCode::from(3);
+        }
+        let _ = write_episodes_jsonl_file(&od.join("curriculum.jsonl"), &eps, Compression::None);
+        if let Err(e) = write_lxep_file(&od.join("curriculum.lxep"), &eps) {
+            eprintln!("write curriculum.lxep failed: {e}");
+            return ExitCode::from(3);
+        }
+    }
+    println!("{}", report.to_json_string());
     ExitCode::from(0)
 }
