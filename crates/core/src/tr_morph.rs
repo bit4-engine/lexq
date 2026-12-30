@@ -219,8 +219,31 @@ pub fn tr_genitive(word: &str, proper: bool) -> String {
     out
 }
 
-/// Locative (`-da/-de/-ta/-te`).
-/// Examples: `Ankara -> Ankara'da`, `Paris -> Paris'te`, `1923 -> 1923'te`, `1920 -> 1920'de`.
+/// Returns `true` when a multi-word common noun ends in a 3rd-person possessive suffix
+/// (e.g. `kasa odası`, `toplantı salonu`, `ana bina` excluded) requiring buffer `n` before
+/// locative/dative/ablative suffixes (`kasa odasında`, `kasa odasına`, `kasa odasından`).
+#[inline]
+fn needs_possessive_n_buffer(word: &str, proper: bool) -> bool {
+    if proper {
+        return false;
+    }
+    let lower = tr_to_lowercase(word);
+    let mut parts = lower.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    let _ = first;
+    matches!(
+        last,
+        "odası" | "salonu" | "binası" | "alanı" | "bölümü" | "kapısı" | "deposu" | "merkezi"
+    )
+}
+
+/// Locative (`-da/-de/-ta/-te`, or `-nda/-nde` after 3rd-person possessive compounds).
+/// Examples: `Ankara -> Ankara'da`, `Paris -> Paris'te`, `1923 -> 1923'te`, `kasa odası -> kasa odasında`.
 pub fn tr_locative(word: &str, proper: bool) -> String {
     let base = word.trim();
     if base.is_empty() {
@@ -229,7 +252,12 @@ pub fn tr_locative(word: &str, proper: bool) -> String {
     let (vc, _, ends_voiceless) = classify_final_phonology(base);
     let mut out = base.to_owned();
     append_sep(&mut out, proper);
-    out.push(if ends_voiceless { 't' } else { 'd' });
+    if needs_possessive_n_buffer(base, proper) {
+        out.push('n');
+        out.push('d');
+    } else {
+        out.push(if ends_voiceless { 't' } else { 'd' });
+    }
     out.push(vc.low_vowel());
     out
 }
@@ -244,8 +272,8 @@ pub fn tr_ablative(word: &str, proper: bool) -> String {
     out
 }
 
-/// Dative (`-ya/-ye` or `-a/-e`).
-/// Examples: `Ankara -> Ankara'ya`, `İstanbul -> İstanbul'a`, `İzmir -> İzmir'e`.
+/// Dative (`-ya/-ye`, `-a/-e`, or `-na/-ne` after 3rd-person possessive compounds).
+/// Examples: `Ankara -> Ankara'ya`, `İstanbul -> İstanbul'a`, `kasa odası -> kasa odasına`.
 pub fn tr_dative(word: &str, proper: bool) -> String {
     let base = word.trim();
     if base.is_empty() {
@@ -258,7 +286,9 @@ pub fn tr_dative(word: &str, proper: bool) -> String {
         base.to_owned()
     };
     append_sep(&mut out, proper);
-    if ends_vowel {
+    if needs_possessive_n_buffer(base, proper) {
+        out.push('n');
+    } else if ends_vowel {
         out.push('y');
     }
     out.push(vc.low_vowel());

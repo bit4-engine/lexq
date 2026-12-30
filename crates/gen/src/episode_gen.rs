@@ -40,7 +40,7 @@ use lexq_core::pack::schema::{FLAG_LANG_TR, KAIKKI_ACTION_TRANSITIVE, KAIKKI_COU
 #[cfg(feature = "native")]
 use lexq_core::types::{Compression, PackError};
 use lexq_core::types::{Lang, PackSplit};
-use lexq_core::tr_morph::{tr_ablative, tr_accusative, tr_dative, tr_genitive};
+use lexq_core::tr_morph::{tr_ablative, tr_accusative, tr_dative, tr_genitive, tr_locative};
 use lexq_core::{KnowledgePack, SplitMix64};
 use lexq_verify::audit_world_episode;
 #[cfg(feature = "native")]
@@ -1177,18 +1177,27 @@ fn build_state_transfer_group(
             observations: Vec::new(),
             beliefs: Vec::new(),
             info_trace: Vec::new(),
-            surfaces: vec![SurfaceRealization {
-                surface_id: "s_en_converse".to_owned(),
-                lang: Lang::En,
-                text: text_en_converse,
-                style_tags: vec!["converse".to_owned()],
-                spans: Vec::new(),
-            }],
+            surfaces: vec![
+                SurfaceRealization {
+                    surface_id: "s_en_converse".to_owned(),
+                    lang: Lang::En,
+                    text: text_en_converse,
+                    style_tags: vec!["converse".to_owned()],
+                    spans: Vec::new(),
+                },
+                SurfaceRealization {
+                    surface_id: "s_tr_converse".to_owned(),
+                    lang: Lang::Tr,
+                    text: format!("{b_tr} {obj_tr_acc} {} aldı. {ev2_tr}", tr_ablative(a_tr, true)),
+                    style_tags: vec!["converse".to_owned()],
+                    spans: Vec::new(),
+                },
+            ],
             queries: vec![EpisodeQuery {
                 query_id: "q_final_owner".to_owned(),
                 kind: QueryKind::FinalState,
                 question_en: format!("Who owns the {obj_en} at the end?"),
-                question_tr: None,
+                question_tr: Some(format!("Sonunda {obj_tr} kimin elindedir?")),
                 expected_facts: vec![synthetic_fact(
                     2,
                     "owner",
@@ -1257,18 +1266,27 @@ fn build_state_transfer_group(
             observations: Vec::new(),
             beliefs: Vec::new(),
             info_trace: Vec::new(),
-            surfaces: vec![SurfaceRealization {
-                surface_id: "s_en_swap".to_owned(),
-                lang: Lang::En,
-                text: format!("{a_en} gave the {obj_en} to {c_en}."),
-                style_tags: vec!["role_swap".to_owned()],
-                spans: Vec::new(),
-            }],
+            surfaces: vec![
+                SurfaceRealization {
+                    surface_id: "s_en_swap".to_owned(),
+                    lang: Lang::En,
+                    text: format!("{a_en} gave the {obj_en} to {c_en}."),
+                    style_tags: vec!["role_swap".to_owned()],
+                    spans: Vec::new(),
+                },
+                SurfaceRealization {
+                    surface_id: "s_tr_swap".to_owned(),
+                    lang: Lang::Tr,
+                    text: format!("{a_tr} {obj_tr_acc} {c_tr_dat} verdi."),
+                    style_tags: vec!["role_swap".to_owned()],
+                    spans: Vec::new(),
+                },
+            ],
             queries: vec![EpisodeQuery {
                 query_id: "q_final_owner".to_owned(),
                 kind: QueryKind::FinalState,
                 question_en: format!("Who owns the {obj_en} at the end?"),
-                question_tr: None,
+                question_tr: Some(format!("Sonunda {obj_tr} kimin elindedir?")),
                 expected_facts: vec![f_swap],
                 expected_answer: Some(c_en.to_owned()),
                 expected_best_query_id: None,
@@ -1343,18 +1361,27 @@ fn build_state_transfer_group(
             observations: Vec::new(),
             beliefs: Vec::new(),
             info_trace: Vec::new(),
-            surfaces: vec![SurfaceRealization {
-                surface_id: "s_en_neg".to_owned(),
-                lang: Lang::En,
-                text: format!("{a_en} did not give the {obj_en} to {b_en}."),
-                style_tags: vec!["negated".to_owned()],
-                spans: Vec::new(),
-            }],
+            surfaces: vec![
+                SurfaceRealization {
+                    surface_id: "s_en_neg".to_owned(),
+                    lang: Lang::En,
+                    text: format!("{a_en} did not give the {obj_en} to {b_en}."),
+                    style_tags: vec!["negated".to_owned()],
+                    spans: Vec::new(),
+                },
+                SurfaceRealization {
+                    surface_id: "s_tr_neg".to_owned(),
+                    lang: Lang::Tr,
+                    text: format!("{a_tr} {obj_tr_acc} {b_tr_dat} vermedi."),
+                    style_tags: vec!["negated".to_owned()],
+                    spans: Vec::new(),
+                },
+            ],
             queries: vec![EpisodeQuery {
                 query_id: "q_final_owner".to_owned(),
                 kind: QueryKind::FinalState,
                 question_en: format!("Who owns the {obj_en} at the end?"),
-                question_tr: None,
+                question_tr: Some(format!("Sonunda {obj_tr} kimin elindedir?")),
                 expected_facts: vec![f_stay],
                 expected_answer: Some(a_en.to_owned()),
                 expected_best_query_id: None,
@@ -1835,16 +1862,18 @@ fn build_multi_agent_observer_group(
 
     let obj_tr_acc = tr_accusative(obj_tr, false);
     let obj_tr_gen = tr_genitive(obj_tr, false);
+    let l1_tr_loc = tr_locative(l1_tr, false);
+    let l2_tr_dat = tr_dative(l2_tr, false);
     let text_en = format!(
         "At step 0 both {a} and {b} saw the {obj_en} in the {l1_en}. \
          After {a} left, {b} moved the {obj_en} to the {l2_en}."
     );
     let text_tr = format!(
-        "0. adımda hem {a} hem {b} {obj_tr_acc} {l1_tr} içinde gördü. \
-         {a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr} içine taşıdı."
+        "0. adımda hem {a} hem {b} {obj_tr_acc} {l1_tr_loc} gördü. \
+         {a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr_dat} taşıdı."
     );
     let ev_move_en = format!("After {a} left, {b} moved the {obj_en} to the {l2_en}.");
-    let ev_move_tr = format!("{a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr} içine taşıdı.");
+    let ev_move_tr = format!("{a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr_dat} taşıdı.");
     let mut spans_en = Vec::new();
     for (nm, eid) in [(a, 0u32), (b, 1), (obj_en, 2), (l1_en, 3), (l2_en, 4)] {
         if let Some(sp) = span_for(&text_en, nm, SpanTarget::Entity(eid), MentionKind::Canonical) {
@@ -2089,13 +2118,30 @@ fn build_polysemy_group(
             observations: Vec::new(),
             beliefs: Vec::new(),
             info_trace: Vec::new(),
-            surfaces: vec![SurfaceRealization {
-                surface_id: format!("s_{}_{sense_idx}", lang.as_str()),
-                lang,
-                text: text.to_owned(),
-                style_tags: vec!["polysemy".to_owned()],
-                spans,
-            }],
+            surfaces: {
+                let alt_lang = if lang == Lang::En { Lang::Tr } else { Lang::En };
+                let alt_text = if lang == Lang::En {
+                    format!("İngilizce '{word}' sözcüğünün bu bağlamdaki anlamı: {sense_tag}.")
+                } else {
+                    format!("The meaning of Turkish '{word}' in this context is: {sense_tag}.")
+                };
+                vec![
+                    SurfaceRealization {
+                        surface_id: format!("s_{}_{sense_idx}", lang.as_str()),
+                        lang,
+                        text: text.to_owned(),
+                        style_tags: vec!["polysemy".to_owned()],
+                        spans,
+                    },
+                    SurfaceRealization {
+                        surface_id: format!("s_{}_{sense_idx}_gloss", alt_lang.as_str()),
+                        lang: alt_lang,
+                        text: alt_text,
+                        style_tags: vec!["polysemy_gloss".to_owned()],
+                        spans: Vec::new(),
+                    },
+                ]
+            },
             queries: vec![EpisodeQuery {
                 query_id: "q_sense".to_owned(),
                 kind: QueryKind::ExactFact,
@@ -2126,19 +2172,19 @@ fn build_polysemy_group(
 // Family 6: Wiki Source Epistemic (SourceSupportedClaim ≠ SyntheticWorldTruth)
 // -----------------------------------------------------------------------------
 
-const WIKI_FALLBACK_CLAIMS: &[(&str, &str, &str, &str, &str)] = &[
-    ("Ankara", "capital_of", "Turkey", "Ankara is the capital city of Turkey.", "Istanbul is the capital city of Turkey."),
-    ("Paris", "river", "Seine", "Paris lies along the Seine river in northern France.", "Paris lies along the Danube river in northern France."),
-    ("Tokyo", "country", "Japan", "Tokyo serves as the capital metropolis of Japan.", "Tokyo serves as the capital metropolis of China."),
-    ("Cairo", "river", "Nile", "Cairo sits near the Nile delta in Egypt.", "Cairo sits near the Rhine valley in Egypt."),
-    ("Vienna", "river", "Danube", "Vienna is located on the Danube river in Austria.", "Vienna is located on the Thames river in Austria."),
-    ("Lisbon", "country", "Portugal", "Lisbon is the largest city and capital of Portugal.", "Lisbon is the largest city and capital of Spain."),
-    ("Oslo", "country", "Norway", "Oslo is the capital and economic center of Norway.", "Oslo is the capital and economic center of Sweden."),
-    ("Rome", "river", "Tiber", "Rome developed historically along the Tiber river.", "Rome developed historically along the Volga river."),
-    ("Prague", "river", "Vltava", "Prague spans both banks of the Vltava river.", "Prague spans both banks of the Seine river."),
-    ("Athens", "country", "Greece", "Athens is the historic capital city of Greece.", "Athens is the historic capital city of Italy."),
-    ("Dublin", "river", "Liffey", "Dublin is divided by the Liffey river.", "Dublin is divided by the Loire river."),
-    ("Warsaw", "river", "Vistula", "Warsaw stands along the Vistula river in Poland.", "Warsaw stands along the Elbe river in Poland."),
+const WIKI_FALLBACK_CLAIMS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
+    ("Ankara", "capital_of", "Turkey", "Ankara is the capital city of Turkey.", "Istanbul is the capital city of Turkey.", "Ankara, Türkiye'nin başkentidir.", "İstanbul, Türkiye'nin başkentidir."),
+    ("Paris", "river", "Seine", "Paris lies along the Seine river in northern France.", "Paris lies along the Danube river in northern France.", "Paris, kuzey Fransa'da Seine Nehri kıyısında yer alır.", "Paris, kuzey Fransa'da Tuna Nehri kıyısında yer alır."),
+    ("Tokyo", "country", "Japan", "Tokyo serves as the capital metropolis of Japan.", "Tokyo serves as the capital metropolis of China.", "Tokyo, Japonya'nın başkent metropolüdür.", "Tokyo, Çin'in başkent metropolüdür."),
+    ("Cairo", "river", "Nile", "Cairo sits near the Nile delta in Egypt.", "Cairo sits near the Rhine valley in Egypt.", "Kahire, Mısır'da Nil deltası yakınında yer alır.", "Kahire, Mısır'da Ren vadisi yakınında yer alır."),
+    ("Vienna", "river", "Danube", "Vienna is located on the Danube river in Austria.", "Vienna is located on the Thames river in Austria.", "Viyana, Avusturya'da Tuna Nehri üzerinde bulunur.", "Viyana, Avusturya'da Thames Nehri üzerinde bulunur."),
+    ("Lisbon", "country", "Portugal", "Lisbon is the largest city and capital of Portugal.", "Lisbon is the largest city and capital of Spain.", "Lizbon, Portekiz'in en büyük şehri ve başkentidir.", "Lizbon, İspanya'nın en büyük şehri ve başkentidir."),
+    ("Oslo", "country", "Norway", "Oslo is the capital and economic center of Norway.", "Oslo is the capital and economic center of Sweden.", "Oslo, Norveç'in başkenti ve ekonomik merkezidir.", "Oslo, İsveç'in başkenti ve ekonomik merkezidir."),
+    ("Rome", "river", "Tiber", "Rome developed historically along the Tiber river.", "Rome developed historically along the Volga river.", "Roma tarihsel olarak Tiber Nehri boyunca gelişmiştir.", "Roma tarihsel olarak Volga Nehri boyunca gelişmiştir."),
+    ("Prague", "river", "Vltava", "Prague spans both banks of the Vltava river.", "Prague spans both banks of the Seine river.", "Prag, Vltava Nehri'nin iki yakasına yayılır.", "Prag, Seine Nehri'nin iki yakasına yayılır."),
+    ("Athens", "country", "Greece", "Athens is the historic capital city of Greece.", "Athens is the historic capital city of Italy.", "Atina, Yunanistan'ın tarihi başkentidir.", "Atina, İtalya'nın tarihi başkentidir."),
+    ("Dublin", "river", "Liffey", "Dublin is divided by the Liffey river.", "Dublin is divided by the Loire river.", "Dublin, Liffey Nehri tarafından ikiye ayrılır.", "Dublin, Loire Nehri tarafından ikiye ayrılır."),
+    ("Warsaw", "river", "Vistula", "Warsaw stands along the Vistula river in Poland.", "Warsaw stands along the Elbe river in Poland.", "Varşova, Polonya'da Vistül Nehri kıyısında bulunur.", "Varşova, Polonya'da Elbe Nehri kıyısında bulunur."),
 ];
 
 fn build_wiki_epistemic_group(
@@ -2183,23 +2229,28 @@ fn build_wiki_epistemic_group(
             sent_text.to_owned(),
             mut_text,
             format!("wiki:page:{}", doc.page_id),
+            format!("Kaynak '{title}' (P{}) iddiası: {sent_text}", claim.prop_pid),
+            format!("Değiştirilmiş kaynak '{title}' (P{}) iddiası: UNKNOWN_REGION", claim.prop_pid),
         ))
     });
 
-    let (subj, pred, obj, src_text, mut_text, src_id) = if let Some(pc) = pack_claim {
-        pc
-    } else {
-        let &(s, p, o, t, m) =
-            &WIKI_FALLBACK_CLAIMS[rng.gen_range_usize(WIKI_FALLBACK_CLAIMS.len())];
-        (
-            s.to_owned(),
-            p.to_owned(),
-            o.to_owned(),
-            t.to_owned(),
-            m.to_owned(),
-            "wiki:demo_source_a".to_owned(),
-        )
-    };
+    let (subj, pred, obj, src_text, mut_text, src_id, tr_text, tr_mut_text) =
+        if let Some(pc) = pack_claim {
+            pc
+        } else {
+            let &(s, p, o, t, m, tt, tm) =
+                &WIKI_FALLBACK_CLAIMS[rng.gen_range_usize(WIKI_FALLBACK_CLAIMS.len())];
+            (
+                s.to_owned(),
+                p.to_owned(),
+                o.to_owned(),
+                t.to_owned(),
+                m.to_owned(),
+                "wiki:demo_source_a".to_owned(),
+                tt.to_owned(),
+                tm.to_owned(),
+            )
+        };
 
     let mut_ep_id = base_ep_id.wrapping_add(1);
     let entities = vec![
@@ -2279,18 +2330,27 @@ fn build_wiki_epistemic_group(
         observations: Vec::new(),
         beliefs: Vec::new(),
         info_trace: Vec::new(),
-        surfaces: vec![SurfaceRealization {
-            surface_id: "s_wiki_a".to_owned(),
-            lang: Lang::En,
-            text: src_text,
-            style_tags: vec!["encyclopedic".to_owned()],
-            spans,
-        }],
+        surfaces: vec![
+            SurfaceRealization {
+                surface_id: "s_wiki_a".to_owned(),
+                lang: Lang::En,
+                text: src_text,
+                style_tags: vec!["encyclopedic".to_owned()],
+                spans,
+            },
+            SurfaceRealization {
+                surface_id: "s_wiki_a_tr".to_owned(),
+                lang: Lang::Tr,
+                text: tr_text,
+                style_tags: vec!["encyclopedic".to_owned()],
+                spans: Vec::new(),
+            },
+        ],
         queries: vec![EpisodeQuery {
             query_id: "q_epistemic".to_owned(),
             kind: QueryKind::EpistemicStatus,
             question_en: format!("According to source '{src_id}', what is '{pred}' of {subj}?"),
-            question_tr: None,
+            question_tr: Some(format!("'{src_id}' kaynağına göre {subj} için '{pred}' değeri nedir?")),
             expected_facts: vec![supported_fact],
             expected_answer: Some(format!("SourceSupportedClaim: {obj}")),
             expected_best_query_id: None,
@@ -2338,18 +2398,27 @@ fn build_wiki_epistemic_group(
             observations: Vec::new(),
             beliefs: Vec::new(),
             info_trace: Vec::new(),
-            surfaces: vec![SurfaceRealization {
-                surface_id: "s_wiki_mutated".to_owned(),
-                lang: Lang::En,
-                text: mut_text,
-                style_tags: vec!["mutated".to_owned()],
-                spans: Vec::new(),
-            }],
+            surfaces: vec![
+                SurfaceRealization {
+                    surface_id: "s_wiki_mutated".to_owned(),
+                    lang: Lang::En,
+                    text: mut_text,
+                    style_tags: vec!["mutated".to_owned()],
+                    spans: Vec::new(),
+                },
+                SurfaceRealization {
+                    surface_id: "s_wiki_mutated_tr".to_owned(),
+                    lang: Lang::Tr,
+                    text: tr_mut_text,
+                    style_tags: vec!["mutated".to_owned()],
+                    spans: Vec::new(),
+                },
+            ],
             queries: vec![EpisodeQuery {
                 query_id: "q_epistemic".to_owned(),
                 kind: QueryKind::EpistemicStatus,
                 question_en: "How does this mutated source compare to Source A?".to_owned(),
-                question_tr: None,
+                question_tr: Some("Bu değiştirilmiş kaynak Kaynak A ile nasıl karşılaştırılır?".to_owned()),
                 expected_facts: vec![conflict_fact],
                 expected_answer: Some("ConflictingClaims".to_owned()),
                 expected_best_query_id: None,
@@ -2577,7 +2646,11 @@ fn simulate_compositional_episode(
             &mut sents_tr,
             &mut off_tr,
             &mut spans_tr,
-            format!("Başlangıçta {at} {} {lt} içinde tutuyordu.", tr_accusative(ot, false)),
+            format!(
+                "Başlangıçta {at} {} {} tutuyordu.",
+                tr_accusative(ot, false),
+                tr_locative(lt, false)
+            ),
             None,
             &[],
         );
@@ -2893,16 +2966,18 @@ fn simulate_compositional_episode(
                     (
                         format!("At step {step_num}, only {ae} saw the {oe} moved to the {le}."),
                         format!(
-                            "{step_num}. adımda {} {lt} içine taşındığını yalnızca {at} gördü.",
-                            tr_genitive(ot, false)
+                            "{step_num}. adımda {} {} taşındığını yalnızca {at} gördü.",
+                            tr_genitive(ot, false),
+                            tr_dative(lt, false)
                         ),
                     )
                 } else {
                     (
                         format!("At step {step_num}, {ae} moved the {oe} to the {le}."),
                         format!(
-                            "{step_num}. adımda {at} {} {lt} içine taşıdı.",
-                            tr_accusative(ot, false)
+                            "{step_num}. adımda {at} {} {} taşıdı.",
+                            tr_accusative(ot, false),
+                            tr_dative(lt, false)
                         ),
                     )
                 };
@@ -3238,6 +3313,14 @@ fn simulate_compositional_episode(
     if let Some((aid, oi)) = last_obs_agent {
         let fid = agent_belief_loc_fact[aid as usize][oi];
         if let Some(bf) = ep.facts.iter().find(|f| f.id == fid).cloned() {
+            let believed_loc_name = bf
+                .args
+                .iter()
+                .find(|(k, _)| k == "place")
+                .and_then(|(_, v)| match v {
+                    SemanticValue::Entity(lid) => ep.entities.get(*lid as usize).map(|e| e.canonical.clone()),
+                    _ => None,
+                });
             queries.push(EpisodeQuery {
                 query_id: "q_agent_belief".to_owned(),
                 kind: QueryKind::AgentBelief {
@@ -3250,9 +3333,13 @@ fn simulate_compositional_episode(
                     ep.entities[aid as usize].canonical,
                     ep.entities[obj_ids[oi] as usize].canonical
                 ),
-                question_tr: None,
+                question_tr: Some(format!(
+                    "{} {} nerede olduğuna inanıyor?",
+                    ep.entities[aid as usize].aliases[0],
+                    tr_genitive(&ep.entities[obj_ids[oi] as usize].aliases[0], false)
+                )),
                 expected_facts: vec![bf],
-                expected_answer: None,
+                expected_answer: believed_loc_name,
                 expected_best_query_id: None,
             });
         }

@@ -230,7 +230,15 @@ def verify_episode_independently(ep: dict[str, Any], label: str) -> None:
                     ga = _event_role(ev, "gate_a")["value"]
                     gb = _event_role(ev, "gate_b")["value"]
                     tgt = _event_role(ev, "target")["value"]
-                    if ev["commits_world_state"]:
+                    req_a_r = _event_role(ev, "req_a")
+                    req_b_r = _event_role(ev, "req_b")
+                    tl_r = _event_role(ev, "target_level")
+                    if req_a_r is not None and req_b_r is not None and tl_r is not None:
+                        fires = levels.get(ga) == int(req_a_r["value"]) and levels.get(gb) == int(req_b_r["value"])
+                        assert fires == ev["commits_world_state"], f"{label}: cond_join commit mismatch"
+                        if fires:
+                            levels[tgt] = int(tl_r["value"])
+                    elif ev["commits_world_state"]:
                         levels[tgt] = 1
             for q in ep["queries"]:
                 if q["query_id"] == "q_primary":
@@ -295,6 +303,42 @@ def verify_episode_independently(ep: dict[str, Any], label: str) -> None:
                             assert locs[ef["subject"]] == exp_l, (
                                 f"{label}/q_final_location: loc mismatch for obj {ef['subject']}"
                             )
+                elif q["kind"]["kind"] == "agent_belief" and ep["domain_id"] == "lexq.world.dag_controlled":
+                    obs_id = q["kind"]["holder_entity_id"]
+                    obs_owners: dict[int, int] = {}
+                    for f in ep["facts"]:
+                        bt = f["bitemporal"]
+                        vf = bt.get("valid_from")
+                        if (
+                            f["predicate"] == "owner"
+                            and bt.get("revision_kind") == "initial"
+                            and vf
+                            and "step" in vf
+                            and int(vf["step"]) == 0
+                        ):
+                            obs_owners[f["subject"]] = _fact_arg_value(f, "holder")["value"]
+                    for ev in ep["events"]:
+                        if not ev["commits_world_state"]:
+                            continue
+                        vis = ev["visibility"]
+                        if vis["kind"] == "global" or (vis["kind"] == "agents" and obs_id in vis["ids"]):
+                            if ev["relation"] == "swap":
+                                ua = _event_role(ev, "agent_a")["value"]
+                                ub = _event_role(ev, "agent_b")["value"]
+                                ha = [o for o, h in obs_owners.items() if h == ua]
+                                hb = [o for o, h in obs_owners.items() if h == ub]
+                                for o in ha:
+                                    obs_owners[o] = ub
+                                for o in hb:
+                                    obs_owners[o] = ua
+                    ef = q["expected_facts"][0]
+                    exp_h = _fact_arg_value(ef, "holder")["value"]
+                    assert obs_owners[ef["subject"]] == exp_h, (
+                        f"{label}/q_agent_belief: mismatch sim={obs_owners[ef['subject']]} exp={exp_h}"
+                    )
+                    if q.get("expected_answer") is not None:
+                        ent_nm = next(e["canonical"] for e in ep["entities"] if e["id"] == exp_h)
+                        assert q["expected_answer"] == ent_nm
 
 
 def _indep_primary_outcome(ep: dict[str, Any]) -> str | None:
@@ -317,8 +361,18 @@ def _indep_primary_outcome(ep: dict[str, Any]) -> str | None:
                 nxt = int(_event_role(ev, "next")["value"])
                 if levels.get(g) == exp:
                     levels[g] = nxt
-            elif rel == "cond_join" and ev["commits_world_state"]:
-                levels[_event_role(ev, "target")["value"]] = 1
+            elif rel == "cond_join":
+                req_a_r = _event_role(ev, "req_a")
+                req_b_r = _event_role(ev, "req_b")
+                tl_r = _event_role(ev, "target_level")
+                ga = _event_role(ev, "gate_a")["value"]
+                gb = _event_role(ev, "gate_b")["value"]
+                tgt = _event_role(ev, "target")["value"]
+                if req_a_r is not None and req_b_r is not None and tl_r is not None:
+                    if levels.get(ga) == int(req_a_r["value"]) and levels.get(gb) == int(req_b_r["value"]):
+                        levels[tgt] = int(tl_r["value"])
+                elif ev["commits_world_state"]:
+                    levels[tgt] = 1
         subj = ep["queries"][0]["expected_facts"][0]["subject"]
         return f"level_{levels[subj]}"
     owners: dict[int, int] = {}
@@ -365,8 +419,41 @@ def verify_fresh_batch_invariants(episodes: list[dict[str, Any]], label: str) ->
     vowels = set("aeıioöuüAEIİOÖUÜ")
     back_vowels = set("aıouAIOU")
 
+    bad_en_inv = re.compile(r"\bwere (?:swapped|traded|exchanged|switched|bartered) the items\b")
+    bad_tr_pas_hyp = (
+        "takas edebilir",
+        "değiş tokuş yapabilir",
+        "karşılıklı değiştirebilir",
+        "birbirine devredebilir",
+        "karşılıklı aktarabilir",
+    )
+    by_grp: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for ep in episodes:
-        # 1. Zero dangling contrast links
+        by_grp[ep["episode_group_id"]].append(ep)
+        # 0. Bilingual surface + question_tr completeness on ALL fresh episodes
+        langs = {s["lang"] for s in ep["surfaces"]}
+        assert "en" in langs and "tr" in langs, f"{label}: missing EN or TR surface on {ep['domain_id']}"
+        for q in ep["queries"]:
+            assert q.get("question_tr") is not None, f"{label}: missing question_tr on {q['query_id']}"
+            if ep["domain_id"] == "lexq.world.dag_controlled":
+                assert q.get("expected_answer") is not None, f"{label}: missing expected_answer on {q['query_id']}"
+        # 1. Grammar sanity checks
+        en_surf = next(s for s in ep["surfaces"] if s["lang"] == "en")
+        tr_surf = next(s for s in ep["surfaces"] if s["lang"] == "tr")
+        assert not bad_en_inv.search(en_surf["text"]), f"{label}: ungrammatical EN inverted: {en_surf['text']}"
+        stags = set(en_surf.get("style_tags", []))
+        if stags & {"passive", "inverted"}:
+            for bad in bad_tr_pas_hyp:
+                assert bad not in tr_surf["text"], f"{label}: active hyp verb {bad!r} in TR passive/inverted"
+        if "pro_drop" in stags:
+            assert "onunla birbirine" not in tr_surf["text"] and "onunla karşılıklı" not in tr_surf["text"], (
+                f"{label}: reciprocal verb in TR pro_drop: {tr_surf['text']}"
+            )
+        if ep["domain_id"] != "lexq.world.dag_controlled":
+            assert "içinde" not in tr_surf["text"] and "içine" not in tr_surf["text"], (
+                f"{label}: unnatural Turkish locative in {ep['domain_id']}: {tr_surf['text']}"
+            )
+        # 2. Zero dangling contrast links
         for link in ep.get("contrasts", []):
             assert link["target_episode_id"] in by_id, (
                 f"{label}: dangling ContrastLink {ep['episode_id']} -> {link['target_episode_id']}"
@@ -406,6 +493,13 @@ def verify_fresh_batch_invariants(episodes: list[dict[str, Any]], label: str) ->
                     assert last_ch not in vowels and last_v not in back_vowels, (
                         f"{label}: wrong TR dative {nm}'e"
                     )
+    # 4. Zero q_mid_state query-count leak inside equifinal groups
+    for gid, grp in by_grp.items():
+        if any(any(q["query_id"] == "q_mid_state" for q in e["queries"]) for e in grp):
+            for e in grp:
+                assert any(q["query_id"] == "q_mid_state" for q in e["queries"]), (
+                    f"{label}: q_mid_state missing on sibling {e['episode_id']} in group {gid}"
+                )
 
 
 def verify_counterfactual_surfaces(
@@ -597,14 +691,127 @@ def run_shortcut_audit_gate() -> dict[str, Any]:
     cg_te_g = set(cg_gids[int(0.8 * len(cg_gids)) :])
     cg_tr = [e for e in cg_eps if e["episode_group_id"] in cg_tr_g]
     cg_te = [e for e in cg_eps if e["episode_group_id"] in cg_te_g]
-    y_tr = [1 if e["queries"][0]["expected_answer"] == "level_1" else 0 for e in cg_tr]
-    y_te = [1 if e["queries"][0]["expected_answer"] == "level_1" else 0 for e in cg_te]
+    y_tr = [0 if e["queries"][0]["expected_answer"] == "level_0" else 1 for e in cg_tr]
+    y_te = [0 if e["queries"][0]["expected_answer"] == "level_0" else 1 for e in cg_te]
     cg_maj = max(sum(y_te), len(y_te) - sum(y_te)) / max(1, len(y_te))
     en_of = lambda e: next(s["text"] for s in e["surfaces"] if s["lang"] == "en")
+    tr_of = lambda e: next(s["text"] for s in e["surfaces"] if s["lang"] == "tr")
+
+    def c4_feats(text: str) -> dict[str, float]:
+        s = " " + text.lower() + " "
+        f: dict[str, float] = {}
+        for i in range(len(s) - 3):
+            g = s[i : i + 4]
+            f[g] = f.get(g, 0.0) + 1.0
+        norm = math.sqrt(sum(v * v for v in f.values())) or 1.0
+        return {k: v / norm for k, v in f.items()}
+
     w_lp, b_lp = train_logreg([len_pos_feats(en_of(e)) for e in cg_tr], y_tr)
     cg_len_acc = eval_logreg(w_lp, b_lp, [len_pos_feats(en_of(e)) for e in cg_te], y_te)
     w_bw, b_bw = train_logreg([bow_feats(en_of(e)) for e in cg_tr], y_tr)
     cg_bow_acc = eval_logreg(w_bw, b_bw, [bow_feats(en_of(e)) for e in cg_te], y_te)
+    w_bwt, b_bwt = train_logreg([bow_feats(tr_of(e)) for e in cg_tr], y_tr)
+    cg_tr_bow_acc = eval_logreg(w_bwt, b_bwt, [bow_feats(tr_of(e)) for e in cg_te], y_te)
+    w_c4t, b_c4t = train_logreg([c4_feats(tr_of(e)) for e in cg_tr], y_tr)
+    cg_tr_c4_acc = eval_logreg(w_c4t, b_c4t, [c4_feats(tr_of(e)) for e in cg_te], y_te)
+
+    # A2. ConditionalGate roots-only (cf=0) must include BOTH level_0 and fired level_*
+    cg_roots, _ = lexq.generate_curriculum_episodes(
+        {
+            "seed": 11,
+            "count": 80,
+            "topologies": ["conditional_gate"],
+            "target_depth_min": 2,
+            "target_depth_max": 6,
+            "distractor_count": 2,
+            "variance": {"counterfactual_rate": 0.0},
+        }
+    )
+    cg_root_vals = {e["queries"][0]["expected_answer"] for e in cg_roots}
+    assert "level_0" in cg_root_vals and len(cg_root_vals) >= 2, (
+        f"cf=0 ConditionalGate collapsed to {cg_root_vals}"
+    )
+
+    # B2. Swap/Join anti_recency_tail_swaps at d=0 must crush last-swap recency
+    ar_eps, _ = lexq.generate_curriculum_episodes(
+        {
+            "seed": 9003,
+            "count": 240,
+            "topologies": ["linear_chain", "cycle_return", "nested_epistemic"],
+            "target_depth_min": 2,
+            "target_depth_max": 6,
+            "distractor_count": 0,
+            "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+            "variance": {"counterfactual_rate": 0.0, "anti_recency_tail_swaps": True},
+        }
+    )
+    ar_hits = 0
+    ar_tot = 0
+    for ep in ar_eps:
+        sws = [ev for ev in ep["events"] if ev["relation"] == "swap" and ev["commits_world_state"]]
+        if sws:
+            ua = _event_role(sws[-1], "agent_a")["value"]
+            ub = _event_role(sws[-1], "agent_b")["value"]
+            nms = {en["canonical"] for en in ep["entities"] if en["id"] in (ua, ub)}
+            if ep["queries"][0]["expected_answer"] in nms:
+                ar_hits += 1
+            ar_tot += 1
+    ar_last_swap_rate = ar_hits / max(1, ar_tot)
+    assert ar_last_swap_rate <= 0.10, f"anti_recency last-swap rate too high: {ar_last_swap_rate}"
+
+    # B3. Position/slot linear candidate ranker (d=2) across all 5 swap topologies
+    def cand_feats(ep, p):
+        text = en_of(ep)
+        name = p["canonical"]
+        all_names = [x["canonical"] for x in ep["entities"] if x["kind"] == "person"]
+        step_sents = [s.strip() for s in text.split(". ") if s.strip() and not s.strip().startswith("Initially")]
+        occ = [m.start() for m in re.finditer(r"\b" + re.escape(name) + r"\b", text)]
+        last_step = -1; slot_last = 0; c1 = 0; c2 = 0
+        for si, st in enumerate(step_sents):
+            found = sorted((m.start(), nm) for nm in all_names for m in [re.search(r"\b" + re.escape(nm) + r"\b", st)] if m)
+            nms = [nm for _, nm in found]
+            if name in nms:
+                rk = nms.index(name) + 1
+                last_step = si; slot_last = rk
+                if rk == 1: c1 += 1
+                elif rk == 2: c2 += 1
+        return {
+            "last_pos": (occ[-1] / max(1, len(text))) if occ else -1.0,
+            "cnt": len(occ) / 10.0,
+            "last_step": (last_step + 1) / max(1, len(step_sents)),
+            "slot2_last": 1.0 if slot_last == 2 else 0.0,
+            "c2_c1": (c2 - c1) / 10.0,
+        }
+
+    pos_slot_accs: dict[str, float] = {}
+    for topo in ("linear_chain", "cycle_return", "nested_epistemic", "fork_join", "branching_tree"):
+        t_tr = [e for e in eps if e["episode_group_id"] in tr_g and topo in e["compound_tags"]]
+        t_te = [e for e in eps if e["episode_group_id"] in te_g and topo in e["compound_tags"]]
+        X_pt, y_pt = [], []
+        for e in t_tr:
+            ans = e["queries"][0]["expected_answer"]
+            for p in e["entities"]:
+                if p["kind"] == "person":
+                    X_pt.append(cand_feats(e, p))
+                    y_pt.append(1 if p["canonical"] == ans else 0)
+        w_p, b_p = train_logreg(X_pt, y_pt, epochs=12, lr=0.3)
+        ok_p = 0
+        for e in t_te:
+            ps = [p for p in e["entities"] if p["kind"] == "person"]
+            pred = max(ps, key=lambda p: b_p + sum(w_p[k] * v for k, v in cand_feats(e, p).items()))["canonical"]
+            if pred == e["queries"][0]["expected_answer"]:
+                ok_p += 1
+        pos_slot_accs[topo] = round(ok_p / max(1, len(t_te)), 4)
+        assert pos_slot_accs[topo] <= 0.45, f"pos/slot shortcut too high on {topo}: {pos_slot_accs[topo]}"
+
+    # D. Full 6-topology equifinal coverage check
+    eq_topos = set()
+    for e in eps:
+        if any("equifinal_same_answer" in c.get("changed_axes", []) for c in e["contrasts"]):
+            for t in ("linear_chain", "cycle_return", "nested_epistemic", "fork_join", "branching_tree", "conditional_gate"):
+                if t in e["compound_tags"]:
+                    eq_topos.add(t)
+    assert len(eq_topos) == 6, f"expected equifinal on all 6 topologies, got {sorted(eq_topos)}"
 
     # B. Order-blind Swap/Join degree shortcut check (distractor=0)
     nd_eps, _ = lexq.generate_curriculum_episodes(
@@ -657,7 +864,13 @@ def run_shortcut_audit_gate() -> dict[str, Any]:
         "cg_majority": round(cg_maj, 4),
         "cg_len_pos_acc": round(cg_len_acc, 4),
         "cg_bow_acc": round(cg_bow_acc, 4),
+        "cg_tr_bow_acc": round(cg_tr_bow_acc, 4),
+        "cg_tr_c4_acc": round(cg_tr_c4_acc, 4),
+        "cg_roots_only_values": sorted(cg_root_vals),
         "swap_order_blind_degree_acc": round(deg_acc, 4),
+        "anti_recency_d0_last_swap_rate": round(ar_last_swap_rate, 4),
+        "pos_slot_ranker_d2": pos_slot_accs,
+        "equifinal_topologies_covered": sorted(eq_topos),
         "order_perm_pairs": len(ord_pairs),
         "order_perm_bow_identical": ord_bow_identical,
         "order_perm_bow_acc": ord_bow_acc,
@@ -877,6 +1090,12 @@ def main() -> int:
     )
     assert shortcut_report["cg_bow_acc"] <= shortcut_report["cg_majority"] + 0.12, (
         f"ConditionalGate BoW shortcut too high: {shortcut_report}"
+    )
+    assert shortcut_report["cg_tr_bow_acc"] <= shortcut_report["cg_majority"] + 0.12, (
+        f"ConditionalGate TR BoW shortcut too high: {shortcut_report}"
+    )
+    assert shortcut_report["cg_tr_c4_acc"] <= shortcut_report["cg_majority"] + 0.12, (
+        f"ConditionalGate TR Char4 shortcut too high: {shortcut_report}"
     )
     assert shortcut_report["order_perm_bow_acc"] <= 0.55, (
         f"Order-permutation BoW shortcut too high: {shortcut_report}"

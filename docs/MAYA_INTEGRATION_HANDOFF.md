@@ -70,6 +70,7 @@ eps, report = lexq.generate_curriculum_episodes({
         "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
         "emit_order_permutation_sibling": True,
         "emit_equifinal_sibling": True,
+        "anti_recency_tail_swaps": True,
     },
     "failure_buckets": [
         {

@@ -3296,7 +3296,7 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
 fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles canonical,passive,inverted,object_fronted,pronoun_coref,pro_drop] [--lexical-verbs] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--order-perm] [--equifinal] [--seed N]",
+        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles canonical,passive,inverted,object_fronted,pronoun_coref,pro_drop] [--lexical-verbs] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--order-perm] [--equifinal] [--anti-recency] [--seed N]",
     ) {
         return rc;
     }
@@ -3439,6 +3439,10 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
             }
             "--equifinal" => {
                 spec.variance.emit_equifinal_sibling = true;
+                i += 1;
+            }
+            "--anti-recency" => {
+                spec.variance.anti_recency_tail_swaps = true;
                 i += 1;
             }
             "--out-dir" => {

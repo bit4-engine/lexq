@@ -428,6 +428,33 @@ fn compositional_world_multi_phenomenon_and_large_compound_ood() {
             }
         }
     }
+
+    // All 6 episode_gen families (incl. all siblings) must carry both EN and TR surfaces,
+    // question_tr on every query, and natural Turkish locatives (no "içinde"/"içine").
+    let all_fams = generate_episode_batch(
+        &EpisodeGenConfig {
+            seed: 2026,
+            count: 80,
+            include_contrasts: true,
+            ..EpisodeGenConfig::default()
+        },
+        None,
+        None,
+    );
+    for ep in &all_fams {
+        let has_en = ep.surfaces.iter().any(|s| s.lang == lexq_core::types::Lang::En);
+        let has_tr = ep.surfaces.iter().any(|s| s.lang == lexq_core::types::Lang::Tr);
+        assert!(has_en && has_tr, "missing EN or TR surface on {} ep {}", ep.domain_id, ep.episode_id);
+        for q in &ep.queries {
+            assert!(q.question_tr.is_some(), "missing question_tr on {} / {}", ep.domain_id, q.query_id);
+        }
+        let tr = &ep.surfaces.iter().find(|s| s.lang == lexq_core::types::Lang::Tr).unwrap().text;
+        assert!(
+            !tr.contains("içinde") && !tr.contains("içine") && !tr.contains("odasıda"),
+            "unnatural Turkish locative in {}: {tr}",
+            ep.domain_id
+        );
+    }
 }
 
 #[test]

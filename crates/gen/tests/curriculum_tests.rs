@@ -970,3 +970,151 @@ fn conditional_gate_no_magic_99_and_balanced_realistic_levels() {
         }
     }
 }
+
+#[test]
+fn all_11_fixes_grammar_cond_join_roles_mid_state_tr_antirecency_and_coverage() {
+    use std::collections::BTreeMap;
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{SyntacticStyle, VarianceControls};
+
+    // 1. Grammar checks (EN inverted, TR passive/inverted hypothetical, TR pro_drop reciprocal)
+    // + 2. ConditionalGate cond_join explicit roles + 3. q_mid_state uniform across ALL group siblings
+    // + 4. q_agent_belief / q_bitemporal / q_source_epistemic have question_tr & expected_answer
+    let spec = CurriculumSpec {
+        seed: 7070,
+        count: 300,
+        target_depth_min: 2,
+        target_depth_max: 6,
+        distractor_count: 1,
+        mix: CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            syntactic_styles: SyntacticStyle::ALL.to_vec(),
+            lexical_verb_diversity: true,
+            emit_paraphrase_sibling: true,
+            epistemic_rate: 1.0,
+            allow_asymmetric_visibility: true,
+            allow_bitemporal_overlay: true,
+            allow_source_claim_overlay: true,
+            counterfactual_rate: 1.0,
+            counterfactual_kinds: vec![
+                lexq_core::episode::ContrastKind::PolarityFlip,
+                lexq_core::episode::ContrastKind::ModalityFlip,
+                lexq_core::episode::ContrastKind::RoleSwap,
+            ],
+            emit_order_permutation_sibling: true,
+            emit_equifinal_sibling: true,
+            anti_recency_tail_swaps: true,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (eps, rep) = generate_curriculum_episodes(&spec);
+    assert_eq!(rep.audit_failed, 0);
+
+    let mut by_grp: BTreeMap<u64, Vec<_>> = BTreeMap::new();
+    for ep in &eps {
+        by_grp.entry(ep.episode_group_id).or_default().push(ep);
+        let en = &ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap().text;
+        let tr = &ep.surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap().text;
+        assert!(
+            !en.contains("were swapped the items") && !en.contains("were traded the items")
+                && !en.contains("were exchanged the items") && !en.contains("were switched the items")
+                && !en.contains("were bartered the items"),
+            "ungrammatical EN inverted: {en}"
+        );
+        let en_s = ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+        if en_s.style_tags.iter().any(|t| t == "passive" || t == "inverted") {
+            assert!(
+                !tr.contains("takas edebilir")
+                    && !tr.contains("değiş tokuş yapabilir")
+                    && !tr.contains("karşılıklı değiştirebilir")
+                    && !tr.contains("birbirine devredebilir")
+                    && !tr.contains("karşılıklı aktarabilir"),
+                "active hypothetical verb leaked into TR passive/inverted: {tr}"
+            );
+        }
+        if en_s.style_tags.iter().any(|t| t == "pro_drop") {
+            assert!(
+                !tr.contains("onunla birbirine") && !tr.contains("onunla karşılıklı"),
+                "reciprocal verb leaked into TR pro_drop: {tr}"
+            );
+        }
+        for ev in &ep.events {
+            if ev.relation == "cond_join" {
+                let rnames: BTreeSet<&str> = ev.roles.iter().map(|(k, _)| k.as_str()).collect();
+                assert!(rnames.contains("req_a") && rnames.contains("req_b") && rnames.contains("target_level"));
+            }
+        }
+        for q in &ep.queries {
+            assert!(q.question_tr.is_some(), "missing question_tr on {}", q.query_id);
+            assert!(q.expected_answer.is_some(), "missing expected_answer on {}", q.query_id);
+        }
+    }
+
+    // Check q_mid_state presence is strictly uniform across every episode in equifinal groups
+    for grp in by_grp.values() {
+        let any_mid = grp.iter().any(|e| e.queries.iter().any(|q| q.query_id == "q_mid_state"));
+        if any_mid {
+            for e in grp {
+                assert!(
+                    e.queries.iter().any(|q| q.query_id == "q_mid_state"),
+                    "q_mid_state missing on sibling {} in equifinal group {}",
+                    e.episode_id,
+                    e.episode_group_id
+                );
+            }
+        }
+    }
+
+    // 5. ConditionalGate roots-only (cf=0) must include BOTH level_0 and fired level_* outcomes
+    let cg_roots_spec = CurriculumSpec {
+        seed: 1234,
+        count: 60,
+        topologies: vec![TopologyKind::ConditionalGate],
+        target_depth_min: 2,
+        target_depth_max: 6,
+        distractor_count: 1,
+        variance: VarianceControls {
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (cg_roots, _) = generate_curriculum_episodes(&cg_roots_spec);
+    let has_zero = cg_roots.iter().any(|e| e.queries[0].expected_answer.as_deref() == Some("level_0"));
+    let has_pos = cg_roots.iter().any(|e| e.queries[0].expected_answer.as_deref() != Some("level_0"));
+    assert!(has_zero && has_pos, "cf=0 ConditionalGate must balance level_0 and fired levels!");
+
+    // 6. All 6 topologies produce equifinal AND d==2 order_perm pairs
+    for &topo in &TopologyKind::ALL {
+        let mut eq_found = false;
+        let mut ord_d2_found = false;
+        for trial in 0..8u64 {
+            let mut rng = SplitMix64::from_coords(9999, topo as u32, trial, 7);
+            let var = VarianceControls {
+                lexical_verb_diversity: true,
+                counterfactual_rate: 0.0,
+                emit_order_permutation_sibling: true,
+                emit_equifinal_sibling: true,
+                ..VarianceControls::default()
+            };
+            let (grp, _) = lexq_gen::curriculum::build_dag_first_world_group_with_variance(
+                topo, 2, 0, &[], &var, 100 + trial, 200 + trial, &mut rng,
+            );
+            for ep in &grp {
+                if ep.contrasts.iter().any(|c| c.changed_axes.iter().any(|a| a == "equifinal_same_answer")) {
+                    eq_found = true;
+                }
+                if ep.contrasts.iter().any(|c| c.changed_axes.iter().any(|a| a == "bow_invariant")) {
+                    ord_d2_found = true;
+                }
+            }
+        }
+        assert!(eq_found, "expected equifinal sibling on {}", topo.as_str());
+        assert!(ord_d2_found, "expected d==2 order_perm sibling on {}", topo.as_str());
+    }
+}

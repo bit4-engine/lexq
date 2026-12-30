@@ -339,6 +339,8 @@ pub struct VarianceControls {
     pub emit_order_permutation_sibling: bool,
     /// Emit an equifinal sibling with the same final answer but a different intermediate trajectory.
     pub emit_equifinal_sibling: bool,
+    /// Append a non-interfering active-agent tail swap (breaks `d=0` last-swap recency shortcut).
+    pub anti_recency_tail_swaps: bool,
 }
 
 impl Default for VarianceControls {
@@ -357,6 +359,7 @@ impl Default for VarianceControls {
             counterfactual_kinds: Vec::new(),
             emit_order_permutation_sibling: false,
             emit_equifinal_sibling: false,
+            anti_recency_tail_swaps: false,
         }
     }
 }
@@ -623,6 +626,9 @@ impl CurriculumSpec {
             }
             if let Some(b) = vv.get("emit_equifinal_sibling").and_then(JsonVal::as_bool) {
                 spec.variance.emit_equifinal_sibling = b;
+            }
+            if let Some(b) = vv.get("anti_recency_tail_swaps").and_then(JsonVal::as_bool) {
+                spec.variance.anti_recency_tail_swaps = b;
             }
         }
         if let Some(s) = v.get("split_mode").and_then(JsonVal::as_str) {
@@ -915,11 +921,7 @@ pub fn simulate_obj_owner_from_init(
     init_owners: &[u32],
     target_obj: usize,
 ) -> u32 {
-    let mut held_by_agent: Vec<Option<usize>> = vec![None; plan.n_agents];
     let mut owner_of_obj: Vec<u32> = init_owners.to_vec();
-    for (oi, &ag) in init_owners.iter().enumerate() {
-        held_by_agent[ag as usize] = Some(oi);
-    }
     for (idx, step) in plan.steps.iter().enumerate() {
         if !active.get(idx).copied().unwrap_or(false) {
             continue;
@@ -932,29 +934,21 @@ pub fn simulate_obj_owner_from_init(
                 ..
             }
             | DagStep::DistractorSwap { u, v } => {
-                let ui = *u as usize;
-                let vi = *v as usize;
-                let ou = held_by_agent[ui];
-                let ov = held_by_agent[vi];
-                held_by_agent[ui] = ov;
-                held_by_agent[vi] = ou;
-                if let Some(oi) = ov {
-                    owner_of_obj[oi] = *u;
-                }
-                if let Some(oi) = ou {
-                    owner_of_obj[oi] = *v;
+                for holder in &mut owner_of_obj {
+                    if *holder == *u {
+                        *holder = *v;
+                    } else if *holder == *v {
+                        *holder = *u;
+                    }
                 }
             }
             DagStep::JoinTransfer { donor, marker_obj } => {
-                let di = *donor as usize;
                 let marker_holder = owner_of_obj[*marker_obj as usize];
-                if let Some(item) = held_by_agent[di]
-                    && marker_holder != *donor
-                {
-                    owner_of_obj[item] = marker_holder;
-                    held_by_agent[di] = None;
-                    if item == *marker_obj as usize {
-                        held_by_agent[marker_holder as usize] = Some(item);
+                if marker_holder != *donor {
+                    for holder in &mut owner_of_obj {
+                        if *holder == *donor {
+                            *holder = marker_holder;
+                        }
                     }
                 }
             }
@@ -1364,7 +1358,7 @@ pub fn build_dag_sim_plan(
             backbone_steps.push(DagStep::CondTransition {
                 gate_obj: 0,
                 expected_level: 0,
-                next_level: 1,
+                next_level: 1 + rng.gen_range_usize(3) as u32,
             });
         } else {
             let d_a = d - 1;
@@ -1401,7 +1395,7 @@ pub fn build_dag_sim_plan(
                 gate_b: 2,
                 req_b: d_b as u32,
                 target_obj: 0,
-                target_level: 1,
+                target_level: 1 + rng.gen_range_usize(3) as u32,
             });
         }
 
@@ -1729,12 +1723,21 @@ fn render_swap_sentence(
         ("switched", "switch", "switched"),
         ("bartered", "barter", "bartered"),
     ];
-    const TR_VERBS: [(&str, &str, &str, &str, &str, &str, &str); 5] = [
-        ("takas etti", "takas etmedi", "takas edildi", "takas edilmedi", "takas etmeyi planladı", "takas edebilir", "takas edilmesi planlandı"),
-        ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş yapıldı", "değiş tokuş yapılmadı", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir", "değiş tokuş yapılması planlandı"),
-        ("karşılıklı değiştirdi", "karşılıklı değiştirmedi", "karşılıklı değiştirildi", "karşılıklı değiştirilmedi", "karşılıklı değiştirmeyi planladı", "karşılıklı değiştirebilir", "karşılıklı değiştirilmesi planlandı"),
-        ("birbirine devretti", "birbirine devretmedi", "birbirine devredildi", "birbirine devredilmedi", "birbirine devretmeyi planladı", "birbirine devredebilir", "birbirine devredilmesi planlandı"),
-        ("karşılıklı aktardı", "karşılıklı aktarmadı", "karşılıklı aktarıldı", "karşılıklı aktarılmadı", "karşılıklı aktarmayı planladı", "karşılıklı aktarabilir", "karşılıklı aktarılması planlandı"),
+    type TrSwapVerb = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
+    const TR_VERBS: [TrSwapVerb; 5] = [
+        ("takas etti", "takas etmedi", "takas edildi", "takas edilmedi", "takas etmeyi planladı", "takas edebilir", "takas edilmesi planlandı", "takas edilebilir"),
+        ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş yapıldı", "değiş tokuş yapılmadı", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir", "değiş tokuş yapılması planlandı", "değiş tokuş yapılabilir"),
+        ("karşılıklı değiştirdi", "karşılıklı değiştirmedi", "karşılıklı değiştirildi", "karşılıklı değiştirilmedi", "karşılıklı değiştirmeyi planladı", "karşılıklı değiştirebilir", "karşılıklı değiştirilmesi planlandı", "karşılıklı değiştirilebilir"),
+        ("birbirine devretti", "birbirine devretmedi", "birbirine devredildi", "birbirine devredilmedi", "birbirine devretmeyi planladı", "birbirine devredebilir", "birbirine devredilmesi planlandı", "birbirine devredilebilir"),
+        ("karşılıklı aktardı", "karşılıklı aktarmadı", "karşılıklı aktarıldı", "karşılıklı aktarılmadı", "karşılıklı aktarmayı planladı", "karşılıklı aktarabilir", "karşılıklı aktarılması planlandı", "karşılıklı aktarılabilir"),
+    ];
+    // Natural singular-comitative verbs for Turkish `pro_drop` ("elindekini onunla ...").
+    const TR_PRODROP_VERBS: [(&str, &str, &str, &str); 5] = [
+        ("takas etti", "takas etmedi", "takas etmeyi planladı", "takas edebilir"),
+        ("değiştirdi", "değiştirmedi", "değiştirmeyi planladı", "değiştirebilir"),
+        ("değiş tokuş etti", "değiş tokuş etmedi", "değiş tokuş etmeyi planladı", "değiş tokuş edebilir"),
+        ("trampa etti", "trampa etmedi", "trampa etmeyi planladı", "trampa edebilir"),
+        ("takasa verdi", "takasa vermedi", "takasa vermeyi planladı", "takasa verebilir"),
     ];
     let vi = if opts.lexical_verbs {
         (opts.verb_seed.wrapping_add(content_key)) % EN_VERBS.len()
@@ -1742,43 +1745,59 @@ fn render_swap_sentence(
         0
     };
     let (v_past, v_base, v_pp) = EN_VERBS[vi];
-    let (t_act, t_neg, t_pas, t_pas_neg, t_plan, t_hyp, t_pas_plan) = TR_VERBS[vi];
+    let (t_act, t_neg, t_pas, t_pas_neg, t_plan, t_hyp, t_pas_plan, t_pas_hyp) = TR_VERBS[vi];
+    let (tp_act, tp_neg, tp_plan, tp_hyp) = TR_PRODROP_VERBS[vi];
 
     let is_neg = pol == Polarity::Negative;
     let is_plan = modality == Modality::Planned;
     let is_hyp = modality == Modality::Hypothetical;
     let is_poss = modality == Modality::Possible;
 
-    let (en_act, en_pas, tr_act, tr_pas) = if is_neg {
+    let (en_act, en_pas, en_inv, tr_act, tr_pas, tr_pd) = if is_neg {
         (
             format!("did not {v_base}"),
             format!("were not {v_pp}"),
+            format!("never {v_pp} were"),
             t_neg,
             t_pas_neg,
+            tp_neg,
         )
     } else if is_plan {
         (
             format!("planned to {v_base}"),
             format!("were scheduled to be {v_pp}"),
+            format!("scheduled to be {v_pp} were"),
             t_plan,
             t_pas_plan,
+            tp_plan,
         )
     } else if is_hyp {
         (
             format!("might {v_base}"),
             format!("might be {v_pp}"),
+            format!("possibly to be {v_pp} were"),
             t_hyp,
-            t_hyp,
+            t_pas_hyp,
+            tp_hyp,
         )
     } else if is_poss {
         (
             format!("could possibly {v_base}"),
             format!("could possibly be {v_pp}"),
+            format!("tentatively to be {v_pp} were"),
             t_hyp,
-            t_hyp,
+            t_pas_hyp,
+            tp_hyp,
         )
     } else {
-        (v_past.to_owned(), format!("were {v_pp}"), t_act, t_pas)
+        (
+            v_past.to_owned(),
+            format!("were {v_pp}"),
+            format!("{v_pp} were"),
+            t_act,
+            t_pas,
+            tp_act,
+        )
     };
 
     let vt_gen = tr_genitive(vt, true);
@@ -1796,7 +1815,7 @@ fn render_swap_sentence(
             Vec::new(),
         ),
         SyntacticStyle::Inverted => (
-            format!("{en_pas} the items held by {ue} and {ve}."),
+            format!("{en_inv} the items held by {ue} and {ve}."),
             format!("{tr_pas} {ut} ile {vt_gen} ellerindeki nesneler."),
             Vec::new(),
             Vec::new(),
@@ -1818,7 +1837,7 @@ fn render_swap_sentence(
         ),
         SyntacticStyle::ProDrop => (
             format!("{ue} met {ve} and {en_act} items with them."),
-            format!("{ut} {vt_gen} yanına geldi; elindeki nesneyi onunla {tr_act}."),
+            format!("{ut} {vt_gen} yanına geldi; elindekini onunla {tr_pd}."),
             vec![("them", PronounRef::SwapV)],
             vec![("onunla", PronounRef::SwapV)],
         ),
@@ -1897,7 +1916,7 @@ fn render_join_sentence(
             None,
         ),
         SyntacticStyle::PronounCoref => (
-            format!("whoever held the {me} waited while {de} {ej} it over to them."),
+            format!("{de} took their item; whoever held the {me} waited as {de} {ej} it to them."),
             format!("{dt} elindeki nesneyi aldı; onu o anda {mt_acc} tutan kişiye {tj}."),
             Some("them"),
             Some("onu"),
@@ -2101,7 +2120,6 @@ fn realize_dag_plan_opts(
     let mut next_obs_id = 1u32;
     let mut next_belief_id = 1u32;
 
-    let mut held_by_agent: Vec<Option<usize>> = vec![None; plan.n_agents];
     let mut owner_of_obj: Vec<u32> = plan.init_owners.clone();
     let mut cur_owner_fact: Vec<u32> = vec![0u32; plan.n_objects];
     let mut obs_belief_fact: Option<u32> = None;
@@ -2116,7 +2134,6 @@ fn realize_dag_plan_opts(
 
     // Initial state at step 0
     for (oi, &ag) in plan.init_owners.iter().enumerate() {
-        held_by_agent[ag as usize] = Some(oi);
         let fid = next_fact_id;
         next_fact_id += 1;
         let oid = obj_base + oi as u32;
@@ -2233,41 +2250,46 @@ fn realize_dag_plan_opts(
                 let mut primary_new_fid: Option<u32> = None;
 
                 if commits {
-                    let ui = *u as usize;
-                    let vi = *v as usize;
-                    let ou = held_by_agent[ui];
-                    let ov = held_by_agent[vi];
-                    held_by_agent[ui] = ov;
-                    held_by_agent[vi] = ou;
-                    for (item_opt, new_holder) in [(ou, *v), (ov, *u)] {
-                        if let Some(oi) = item_opt {
-                            let old_fid = cur_owner_fact[oi];
-                            if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
-                                old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                    let updates: Vec<(usize, u32)> = owner_of_obj
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(oi, &h)| {
+                            if h == *u {
+                                Some((oi, *v))
+                            } else if h == *v {
+                                Some((oi, *u))
+                            } else {
+                                None
                             }
-                            closed.push(old_fid);
-                            let nfid = next_fact_id;
-                            next_fact_id += 1;
-                            facts.push(synthetic_fact(
-                                nfid,
-                                "owner",
-                                obj_base + oi as u32,
-                                vec![("holder".to_owned(), SemanticValue::Entity(new_holder))],
-                                BitemporalSpan {
-                                    valid_from: Some(TimePoint::Step(step_num)),
-                                    valid_until: None,
-                                    recorded_from: Some(TimePoint::Step(step_num)),
-                                    recorded_until: None,
-                                    supersedes_fact_id: Some(old_fid),
-                                    revision_kind: RevisionKind::WorldUpdate,
-                                },
-                            ));
-                            cur_owner_fact[oi] = nfid;
-                            owner_of_obj[oi] = new_holder;
-                            added.push(nfid);
-                            if oi == plan.primary_obj {
-                                primary_new_fid = Some(nfid);
-                            }
+                        })
+                        .collect();
+                    for (oi, new_holder) in updates {
+                        let old_fid = cur_owner_fact[oi];
+                        if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                            old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                        }
+                        closed.push(old_fid);
+                        let nfid = next_fact_id;
+                        next_fact_id += 1;
+                        facts.push(synthetic_fact(
+                            nfid,
+                            "owner",
+                            obj_base + oi as u32,
+                            vec![("holder".to_owned(), SemanticValue::Entity(new_holder))],
+                            BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: Some(old_fid),
+                                revision_kind: RevisionKind::WorldUpdate,
+                            },
+                        ));
+                        cur_owner_fact[oi] = nfid;
+                        owner_of_obj[oi] = new_holder;
+                        added.push(nfid);
+                        if oi == plan.primary_obj {
+                            primary_new_fid = Some(nfid);
                         }
                     }
                 }
@@ -2435,44 +2457,49 @@ fn realize_dag_plan_opts(
                 let ev_id = next_ev_id;
                 next_ev_id += 1;
                 step_to_event_id.insert(s_idx, ev_id);
-                let di = *donor as usize;
                 let mi = *marker_obj as usize;
                 let marker_holder = owner_of_obj[mi];
                 let marker_fact_id = cur_owner_fact[mi];
                 let mut closed = Vec::new();
                 let mut added = Vec::new();
-                let transferred_item = held_by_agent[di];
-                if let Some(item) = transferred_item
-                    && marker_holder != *donor
-                {
-                    let old_item_fid = cur_owner_fact[item];
-                    if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_item_fid) {
-                        old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
-                    }
-                    closed.push(old_item_fid);
-                    if marker_fact_id != old_item_fid {
+                let held_by_donor: Vec<usize> = owner_of_obj
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(oi, &h)| (h == *donor).then_some(oi))
+                    .collect();
+                let transferred_item = held_by_donor.first().copied();
+                if !held_by_donor.is_empty() && marker_holder != *donor {
+                    if !held_by_donor.contains(&mi) {
                         closed.push(marker_fact_id);
                     }
-                    let nfid = next_fact_id;
-                    next_fact_id += 1;
-                    facts.push(synthetic_fact(
-                        nfid,
-                        "owner",
-                        obj_base + item as u32,
-                        vec![("holder".to_owned(), SemanticValue::Entity(marker_holder))],
-                        BitemporalSpan {
-                            valid_from: Some(TimePoint::Step(step_num)),
-                            valid_until: None,
-                            recorded_from: Some(TimePoint::Step(step_num)),
-                            recorded_until: None,
-                            supersedes_fact_id: Some(old_item_fid),
-                            revision_kind: RevisionKind::WorldUpdate,
-                        },
-                    ));
-                    cur_owner_fact[item] = nfid;
-                    owner_of_obj[item] = marker_holder;
-                    held_by_agent[di] = None;
-                    added.push(nfid);
+                    for item in held_by_donor {
+                        let old_item_fid = cur_owner_fact[item];
+                        if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_item_fid) {
+                            old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                        }
+                        if !closed.contains(&old_item_fid) {
+                            closed.push(old_item_fid);
+                        }
+                        let nfid = next_fact_id;
+                        next_fact_id += 1;
+                        facts.push(synthetic_fact(
+                            nfid,
+                            "owner",
+                            obj_base + item as u32,
+                            vec![("holder".to_owned(), SemanticValue::Entity(marker_holder))],
+                            BitemporalSpan {
+                                valid_from: Some(TimePoint::Step(step_num)),
+                                valid_until: None,
+                                recorded_from: Some(TimePoint::Step(step_num)),
+                                recorded_until: None,
+                                supersedes_fact_id: Some(old_item_fid),
+                                revision_kind: RevisionKind::WorldUpdate,
+                            },
+                        ));
+                        cur_owner_fact[item] = nfid;
+                        owner_of_obj[item] = marker_holder;
+                        added.push(nfid);
+                    }
                 }
                 let unchanged: Vec<u32> = (0..plan.n_agents as u32)
                     .filter(|&id| id != *donor && id != marker_holder)
@@ -2508,13 +2535,16 @@ fn realize_dag_plan_opts(
                 let content_key = (*donor as usize) * 31 + (*marker_obj as usize);
                 let (en_s, tr_s, pr_en, pr_tr) =
                     render_join_sentence(step_num, de, dt, me, mt, opts, content_key);
-                let pr_en_t: Vec<(&str, SpanTarget)> = pr_en
-                    .into_iter()
-                    .map(|s| (s, SpanTarget::Entity(marker_holder)))
-                    .collect();
                 let tr_pronoun_target = transferred_item
                     .map(|item| obj_base + item as u32)
                     .unwrap_or(obj_base + *marker_obj);
+                let mut pr_en_t: Vec<(&str, SpanTarget)> = pr_en
+                    .into_iter()
+                    .map(|s| (s, SpanTarget::Entity(marker_holder)))
+                    .collect();
+                if opts.style == SyntacticStyle::PronounCoref {
+                    pr_en_t.push(("it", SpanTarget::Entity(tr_pronoun_target)));
+                }
                 let pr_tr_t: Vec<(&str, SpanTarget)> = pr_tr
                     .into_iter()
                     .map(|s| {
@@ -2547,41 +2577,46 @@ fn realize_dag_plan_opts(
                 let ev_id = next_ev_id;
                 next_ev_id += 1;
                 step_to_event_id.insert(s_idx, ev_id);
-                let ui = *u as usize;
-                let vi = *v as usize;
-                let ou = held_by_agent[ui];
-                let ov = held_by_agent[vi];
-                held_by_agent[ui] = ov;
-                held_by_agent[vi] = ou;
                 let mut closed = Vec::new();
                 let mut added = Vec::new();
-                for (item_opt, new_holder) in [(ou, *v), (ov, *u)] {
-                    if let Some(oi) = item_opt {
-                        let old_fid = cur_owner_fact[oi];
-                        if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
-                            old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
+                let updates: Vec<(usize, u32)> = owner_of_obj
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(oi, &h)| {
+                        if h == *u {
+                            Some((oi, *v))
+                        } else if h == *v {
+                            Some((oi, *u))
+                        } else {
+                            None
                         }
-                        closed.push(old_fid);
-                        let nfid = next_fact_id;
-                        next_fact_id += 1;
-                        facts.push(synthetic_fact(
-                            nfid,
-                            "owner",
-                            obj_base + oi as u32,
-                            vec![("holder".to_owned(), SemanticValue::Entity(new_holder))],
-                            BitemporalSpan {
-                                valid_from: Some(TimePoint::Step(step_num)),
-                                valid_until: None,
-                                recorded_from: Some(TimePoint::Step(step_num)),
-                                recorded_until: None,
-                                supersedes_fact_id: Some(old_fid),
-                                revision_kind: RevisionKind::WorldUpdate,
-                            },
-                        ));
-                        cur_owner_fact[oi] = nfid;
-                        owner_of_obj[oi] = new_holder;
-                        added.push(nfid);
+                    })
+                    .collect();
+                for (oi, new_holder) in updates {
+                    let old_fid = cur_owner_fact[oi];
+                    if let Some(old_f) = facts.iter_mut().find(|f| f.id == old_fid) {
+                        old_f.bitemporal.valid_until = Some(TimePoint::Step(step_num));
                     }
+                    closed.push(old_fid);
+                    let nfid = next_fact_id;
+                    next_fact_id += 1;
+                    facts.push(synthetic_fact(
+                        nfid,
+                        "owner",
+                        obj_base + oi as u32,
+                        vec![("holder".to_owned(), SemanticValue::Entity(new_holder))],
+                        BitemporalSpan {
+                            valid_from: Some(TimePoint::Step(step_num)),
+                            valid_until: None,
+                            recorded_from: Some(TimePoint::Step(step_num)),
+                            recorded_until: None,
+                            supersedes_fact_id: Some(old_fid),
+                            revision_kind: RevisionKind::WorldUpdate,
+                        },
+                    ));
+                    cur_owner_fact[oi] = nfid;
+                    owner_of_obj[oi] = new_holder;
+                    added.push(nfid);
                 }
                 events.push(EventRec {
                     id: ev_id,
@@ -2957,6 +2992,14 @@ fn realize_dag_plan_opts(
     if let (Some(obs_ag), Some(bfid)) = (plan.observer_agent, obs_belief_fact)
         && let Some(bf) = facts.iter().find(|f| f.id == bfid).cloned()
     {
+        let believed_holder_name = bf
+            .args
+            .iter()
+            .find(|(k, _)| k == "holder")
+            .and_then(|(_, v)| match v {
+                SemanticValue::Entity(eid) => entities.get(*eid as usize).map(|e| e.canonical.clone()),
+                _ => None,
+            });
         queries.push(EpisodeQuery {
             query_id: "q_agent_belief".to_owned(),
             kind: QueryKind::AgentBelief {
@@ -2968,9 +3011,13 @@ fn realize_dag_plan_opts(
                 "Who does {} believe holds the {p_obj_en}?",
                 entities[obs_ag as usize].canonical
             ),
-            question_tr: None,
+            question_tr: Some(format!(
+                "{} {} kimde olduğuna inanıyor?",
+                entities[obs_ag as usize].aliases[0],
+                tr_genitive(p_obj_tr, false)
+            )),
             expected_facts: vec![bf],
-            expected_answer: None,
+            expected_answer: believed_holder_name,
             expected_best_query_id: None,
         });
     }
@@ -3028,6 +3075,12 @@ fn realize_dag_plan_opts(
             .into_iter()
             .cloned()
             .collect();
+        let ids_csv = bt_facts
+            .iter()
+            .map(|f| f.id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let bt_ans = format!("{} active facts (ids: {ids_csv})", bt_facts.len());
         queries.push(EpisodeQuery {
             query_id: "q_bitemporal".to_owned(),
             kind: QueryKind::BitemporalAsOf {
@@ -3035,9 +3088,9 @@ fn realize_dag_plan_opts(
                 recorded_at: TimePoint::Step(last_bitemp_step),
             },
             question_en: format!("Which facts were active for valid=0 as recorded at step {last_bitemp_step}?"),
-            question_tr: None,
+            question_tr: Some(format!("{last_bitemp_step}. adımdaki kayda göre valid=0 için hangi olgular geçerliydi?")),
             expected_facts: bt_facts,
-            expected_answer: None,
+            expected_answer: Some(bt_ans),
             expected_best_query_id: None,
         });
     }
@@ -3046,13 +3099,18 @@ fn realize_dag_plan_opts(
             .iter()
             .filter_map(|&fid| ep.facts.iter().find(|f| f.id == fid).cloned())
             .collect();
+        let statuses_csv = claim_facts
+            .iter()
+            .map(|f| f.epistemic.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         queries.push(EpisodeQuery {
             query_id: "q_source_epistemic".to_owned(),
             kind: QueryKind::EpistemicStatus,
             question_en: "What is the epistemic status of the external reports?".to_owned(),
-            question_tr: None,
+            question_tr: Some("Dış raporların epistemik durumu nedir?".to_owned()),
             expected_facts: claim_facts,
-            expected_answer: None,
+            expected_answer: Some(statuses_csv),
             expected_best_query_id: None,
         });
     }
@@ -3308,8 +3366,11 @@ fn realize_conditional_gate_plan(
                     relation: "cond_join".to_owned(),
                     roles: vec![
                         ("gate_a".to_owned(), SemanticValue::Entity(*gate_a)),
+                        ("req_a".to_owned(), SemanticValue::Int(*req_a as i64)),
                         ("gate_b".to_owned(), SemanticValue::Entity(*gate_b)),
+                        ("req_b".to_owned(), SemanticValue::Int(*req_b as i64)),
                         ("target".to_owned(), SemanticValue::Entity(*target_obj)),
+                        ("target_level".to_owned(), SemanticValue::Int(*target_level as i64)),
                     ],
                     polarity: Polarity::Positive,
                     modality: if fires { Modality::Actual } else { Modality::Hypothetical },
@@ -3546,24 +3607,172 @@ pub fn build_dag_first_world_group(
     )
 }
 
-fn helper_owner_at_step(plan: &DagSimPlan, end_step_inclusive: usize) -> u32 {
+fn helper_obj_owner_at_step(plan: &DagSimPlan, end_step_inclusive: usize, obj_idx: usize) -> u32 {
     let mut active = vec![false; plan.steps.len()];
     for a in active.iter_mut().take(end_step_inclusive + 1) {
         *a = true;
     }
-    simulate_obj_owner_masked(plan, &active, plan.primary_obj)
+    simulate_obj_owner_masked(plan, &active, obj_idx)
+}
+
+fn helper_owner_at_step(plan: &DagSimPlan, end_step_inclusive: usize) -> u32 {
+    helper_obj_owner_at_step(plan, end_step_inclusive, plan.primary_obj)
+}
+
+fn helper_cond_levels_at_step(plan: &DagSimPlan, end_step_inclusive: usize) -> (u32, u32) {
+    let mut active = vec![false; plan.steps.len()];
+    for a in active.iter_mut().take(end_step_inclusive + 1) {
+        *a = true;
+    }
+    let lv1 = if plan.n_objects > 1 {
+        simulate_cond_gate_from_init(plan, &active, &plan.init_owners, 1)
+    } else {
+        0
+    };
+    let lv2 = if plan.n_objects > 2 {
+        simulate_cond_gate_from_init(plan, &active, &plan.init_owners, 2)
+    } else {
+        0
+    };
+    (lv1, lv2)
 }
 
 fn build_equifinal_swap_plan(
     plan: &DagSimPlan,
     rng: &mut SplitMix64,
 ) -> Option<(DagSimPlan, usize)> {
-    if !matches!(
-        plan.topology,
-        TopologyKind::LinearChain | TopologyKind::CycleReturn | TopologyKind::NestedEpistemic
-    ) {
+    let all_on = vec![true; plan.steps.len()];
+
+    // Case 1: ConditionalGate — swap adjacent independent gate-1 / gate-2 transitions
+    if plan.topology == TopologyKind::ConditionalGate {
+        let root_final = simulate_cond_gate_from_init(plan, &all_on, &plan.init_owners, plan.primary_obj);
+        for i in 0..plan.steps.len().saturating_sub(1) {
+            let indep = matches!(
+                (&plan.steps[i], &plan.steps[i + 1]),
+                (
+                    DagStep::CondTransition { gate_obj: 1, .. },
+                    DagStep::CondTransition { gate_obj: 2, .. }
+                ) | (
+                    DagStep::CondTransition { gate_obj: 2, .. },
+                    DagStep::CondTransition { gate_obj: 1, .. }
+                )
+            );
+            if !indep {
+                continue;
+            }
+            let mut p_eq = plan.clone();
+            p_eq.steps.swap(i, i + 1);
+            let eq_final = simulate_cond_gate_from_init(&p_eq, &all_on, &p_eq.init_owners, p_eq.primary_obj);
+            if eq_final == root_final
+                && helper_cond_levels_at_step(&p_eq, i) != helper_cond_levels_at_step(plan, i)
+            {
+                return Some((p_eq, i));
+            }
+        }
         return None;
     }
+
+    // Case 2: ForkJoin / BranchingTree — try rerouting Branch 1, else swap disjoint branch steps
+    if matches!(plan.topology, TopologyKind::ForkJoin | TopologyKind::BranchingTree) {
+        let root_final = simulate_obj_owner_masked(plan, &all_on, plan.primary_obj);
+        let b1_idxs: Vec<usize> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                DagStep::Swap { u, v, non_committing: None, .. } if *u < 3 && *v < 3 => Some(i),
+                _ => None,
+            })
+            .collect();
+        if b1_idxs.len() >= 2 {
+            let first_bi = b1_idxs[0];
+            let orig_mid1 = helper_owner_at_step(plan, first_bi);
+            let last_bi = *b1_idxs.last().unwrap();
+            let h0 = helper_owner_at_step(plan, last_bi);
+            let d1 = b1_idxs.len();
+            let mid_cands: Vec<u32> = (0u32..3)
+                .filter(|&a| a != 0 && a != orig_mid1 && (d1 >= 3 || a != h0))
+                .collect();
+            for _ in 0..32 {
+                if mid_cands.is_empty() {
+                    break;
+                }
+                let mid1 = mid_cands[rng.gen_range_usize(mid_cands.len())];
+                let mut seq = Vec::with_capacity(d1);
+                seq.push((0u32, mid1));
+                let mut cur = mid1;
+                let mut prev = 0u32;
+                let mut ok = true;
+                for step_k in 1..(d1 - 1) {
+                    let mut cands: Vec<u32> = (0u32..3).filter(|&a| a != cur && a != prev).collect();
+                    if step_k + 1 == d1 - 1 {
+                        cands.retain(|&a| a != h0);
+                    }
+                    if cands.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    let nxt = cands[rng.gen_range_usize(cands.len())];
+                    seq.push((cur, nxt));
+                    prev = cur;
+                    cur = nxt;
+                }
+                if ok && cur != h0 {
+                    seq.push((cur, h0));
+                    if seq.len() == d1 {
+                        for pair in &mut seq {
+                            if rng.gen_bool() {
+                                *pair = (pair.1, pair.0);
+                            }
+                        }
+                        let mut p_eq = plan.clone();
+                        for (k, &bi) in b1_idxs.iter().enumerate() {
+                            if let DagStep::Swap { u, v, .. } = &mut p_eq.steps[bi] {
+                                *u = seq[k].0;
+                                *v = seq[k].1;
+                            }
+                        }
+                        if simulate_obj_owner_masked(&p_eq, &all_on, p_eq.primary_obj) == root_final
+                            && helper_owner_at_step(&p_eq, first_bi) != orig_mid1
+                        {
+                            return Some((p_eq, first_bi));
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback guaranteed across all d >= 2 ForkJoin/BranchingTree: swap adjacent disjoint branch steps!
+        for i in 0..plan.steps.len().saturating_sub(1) {
+            let disjoint = match (&plan.steps[i], &plan.steps[i + 1]) {
+                (
+                    DagStep::Swap { u: u1, v: v1, non_committing: None, .. },
+                    DagStep::Swap { u: u2, v: v2, non_committing: None, .. },
+                ) => (*u1 < 3 && *v1 < 3 && *u2 >= 3 && *v2 >= 3)
+                    || (*u1 >= 3 && *v1 >= 3 && *u2 < 3 && *v2 < 3),
+                _ => false,
+            };
+            if !disjoint {
+                continue;
+            }
+            let mut p_eq = plan.clone();
+            p_eq.steps.swap(i, i + 1);
+            let eq_final = simulate_obj_owner_masked(&p_eq, &all_on, p_eq.primary_obj);
+            let s1 = (
+                helper_obj_owner_at_step(plan, i, 0),
+                helper_obj_owner_at_step(plan, i, 1),
+            );
+            let s2 = (
+                helper_obj_owner_at_step(&p_eq, i, 0),
+                helper_obj_owner_at_step(&p_eq, i, 1),
+            );
+            if eq_final == root_final && s1 != s2 {
+                return Some((p_eq, i));
+            }
+        }
+        return None;
+    }
+
+    // Case 3: LinearChain / CycleReturn / NestedEpistemic
     let backbone_idxs: Vec<usize> = plan
         .steps
         .iter()
@@ -3589,7 +3798,6 @@ fn build_equifinal_swap_plan(
     }
 
     let init_carrier = plan.init_owners[plan.primary_obj];
-    let all_on = vec![true; plan.steps.len()];
     let final_carrier = simulate_obj_owner_masked(plan, &all_on, plan.primary_obj);
     let first_bi = backbone_idxs[0];
     let orig_mid1 = helper_owner_at_step(plan, first_bi);
@@ -3689,26 +3897,54 @@ fn build_equifinal_swap_plan(
 fn attach_mid_state_query(ep: &mut WorldEpisode, plan: &DagSimPlan, mid_step_idx: usize) {
     let step_num = (mid_step_idx + 1) as i64;
     let tp = TimePoint::Step(step_num);
-    let mid_facts: Vec<FactRec> = ep
-        .facts_as_of(&tp, &tp)
-        .into_iter()
-        .cloned()
-        .collect();
-    let holder_id = helper_owner_at_step(plan, mid_step_idx);
-    let holder_name = ep.entities[holder_id as usize].canonical.clone();
-    let obj_ent_id = plan.n_agents + plan.primary_obj;
-    let obj_en = ep.entities[obj_ent_id].canonical.clone();
-    let obj_tr = ep.entities[obj_ent_id].aliases[0].clone();
+    let mid_facts: Vec<FactRec> = ep.facts_as_of(&tp, &tp).into_iter().cloned().collect();
+    let (question_en, question_tr, expected_answer) = match plan.topology {
+        TopologyKind::ConditionalGate => {
+            let (lv1, lv2) = helper_cond_levels_at_step(plan, mid_step_idx);
+            (
+                format!("What were the levels of the two input gates right after step {step_num}?"),
+                format!("{step_num}. adımdan hemen sonra iki giriş kapısının seviyeleri neydi?"),
+                format!("gate1=level_{lv1},gate2=level_{lv2}"),
+            )
+        }
+        TopologyKind::ForkJoin | TopologyKind::BranchingTree => {
+            let h0 = helper_obj_owner_at_step(plan, mid_step_idx, 0);
+            let h1 = helper_obj_owner_at_step(plan, mid_step_idx, 1);
+            let h0_nm = ep.entities[h0 as usize].canonical.clone();
+            let h1_nm = ep.entities[h1 as usize].canonical.clone();
+            let o0_en = &ep.entities[plan.n_agents].canonical;
+            let o1_en = &ep.entities[plan.n_agents + 1].canonical;
+            let o0_tr = &ep.entities[plan.n_agents].aliases[0];
+            let o1_tr = &ep.entities[plan.n_agents + 1].aliases[0];
+            (
+                format!("Who held the {o0_en} and the {o1_en} right after step {step_num}?"),
+                format!("{step_num}. adımdan hemen sonra {o0_tr} ve {o1_tr} kimdeydi?"),
+                format!("obj0={h0_nm},obj1={h1_nm}"),
+            )
+        }
+        _ => {
+            let holder_id = helper_owner_at_step(plan, mid_step_idx);
+            let holder_name = ep.entities[holder_id as usize].canonical.clone();
+            let obj_ent_id = plan.n_agents + plan.primary_obj;
+            let obj_en = ep.entities[obj_ent_id].canonical.clone();
+            let obj_tr = ep.entities[obj_ent_id].aliases[0].clone();
+            (
+                format!("Who held the {obj_en} right after step {step_num}?"),
+                format!("{step_num}. adımdan hemen sonra {obj_tr} kimdeydi?"),
+                holder_name,
+            )
+        }
+    };
     ep.queries.push(EpisodeQuery {
         query_id: "q_mid_state".to_owned(),
         kind: QueryKind::BitemporalAsOf {
             valid_at: tp.clone(),
             recorded_at: tp,
         },
-        question_en: format!("Who held the {obj_en} right after step {step_num}?"),
-        question_tr: Some(format!("{step_num}. adımdan hemen sonra {obj_tr} kimdeydi?")),
+        question_en,
+        question_tr: Some(question_tr),
         expected_facts: mid_facts,
-        expected_answer: Some(holder_name),
+        expected_answer: Some(expected_answer),
         expected_best_query_id: None,
     });
 }
@@ -3812,6 +4048,35 @@ pub fn build_dag_first_world_group_with_variance(
         verb_seed,
         reported,
     };
+
+    // Optional anti-recency tail swap: non-interfering swap between two active agents NOT holding primary_obj.
+    if variance.anti_recency_tail_swaps
+        && matches!(
+            plan.topology,
+            TopologyKind::LinearChain | TopologyKind::CycleReturn | TopologyKind::NestedEpistemic
+        )
+        && plan.n_agents >= 4
+    {
+        let pre_all_on = vec![true; plan.steps.len()];
+        let fc = simulate_obj_owner_masked(&plan, &pre_all_on, plan.primary_obj);
+        let hi = match plan.topology {
+            TopologyKind::NestedEpistemic => {
+                plan.observer_agent.unwrap_or(4).min(plan.n_agents as u32)
+            }
+            _ => 4u32.min(plan.n_agents as u32),
+        };
+        let idle_active: Vec<u32> = (0..hi).filter(|&a| a != fc).collect();
+        if idle_active.len() >= 2 {
+            let i0 = rng_min.gen_range_usize(idle_active.len());
+            let i1 = (i0 + 1 + rng_min.gen_range_usize(idle_active.len() - 1)) % idle_active.len();
+            let (u, v) = if rng_min.gen_bool() {
+                (idle_active[i0], idle_active[i1])
+            } else {
+                (idle_active[i1], idle_active[i0])
+            };
+            plan.steps.push(DagStep::DistractorSwap { u, v });
+        }
+    }
 
     let all_on = vec![true; plan.steps.len()];
     let root_outcome = simulate_primary_outcome_from_init(&plan, &all_on, &plan.init_owners);
@@ -4071,17 +4336,16 @@ pub fn build_dag_first_world_group_with_variance(
     // Order-permutation (100% BoW-invariant, strictly different outcome) sibling
     let ord_spec = if variance.emit_order_permutation_sibling {
         let mut found: Option<DagSimPlan> = None;
+        // Pass 1: clean same-family adjacent swaps / same-gate transitions
         for i in 0..plan.steps.len().saturating_sub(1) {
             let compatible = match (&plan.steps[i], &plan.steps[i + 1]) {
                 (
                     DagStep::Swap {
                         non_committing: None,
-                        asymmetric_viewers: None,
                         ..
                     },
                     DagStep::Swap {
                         non_committing: None,
-                        asymmetric_viewers: None,
                         ..
                     },
                 ) => true,
@@ -4089,6 +4353,14 @@ pub fn build_dag_first_world_group_with_variance(
                     DagStep::CondTransition { gate_obj: ga, .. },
                     DagStep::CondTransition { gate_obj: gb, .. },
                 ) => ga == gb,
+                (
+                    DagStep::Swap {
+                        non_committing: None,
+                        ..
+                    },
+                    DagStep::JoinTransfer { .. },
+                ) => true,
+                (DagStep::CondTransition { .. }, DagStep::CondJoin { .. }) => true,
                 _ => false,
             };
             if !compatible {
@@ -4101,6 +4373,37 @@ pub fn build_dag_first_world_group_with_variance(
             {
                 found = Some(p_ord);
                 break;
+            }
+        }
+        // Pass 2: if a distractor sat between the last backbone step and JoinTransfer/CondJoin,
+        // try swapping any backbone step with JoinTransfer / CondJoin.
+        if found.is_none()
+            && let Some(tail_i) = plan.steps.iter().position(|s| {
+                matches!(s, DagStep::JoinTransfer { .. } | DagStep::CondJoin { .. })
+            })
+        {
+            for i in (0..tail_i).rev() {
+                let compat = matches!(
+                    (&plan.steps[i], &plan.steps[tail_i]),
+                    (
+                        DagStep::Swap {
+                            non_committing: None,
+                            ..
+                        },
+                        DagStep::JoinTransfer { .. }
+                    ) | (DagStep::CondTransition { .. }, DagStep::CondJoin { .. })
+                );
+                if !compat {
+                    continue;
+                }
+                let mut p_ord = plan.clone();
+                p_ord.steps.swap(i, tail_i);
+                if simulate_primary_outcome_from_init(&p_ord, &all_on, &p_ord.init_owners)
+                    != root_outcome
+                {
+                    found = Some(p_ord);
+                    break;
+                }
             }
         }
         found.map(|p_ord| {
@@ -4156,7 +4459,7 @@ pub fn build_dag_first_world_group_with_variance(
 
     let mut out = vec![root];
     if let Some((cf_id, p2, ck, axes)) = cf_spec {
-        let (sib, _) = realize_dag_plan_opts(
+        let (mut sib, _) = realize_dag_plan_opts(
             &p2,
             cf_id,
             group_id,
@@ -4168,6 +4471,9 @@ pub fn build_dag_first_world_group_with_variance(
             }],
             opts,
         );
+        if let Some((_, _, mid_idx, _)) = &eq_spec {
+            attach_mid_state_query(&mut sib, &p2, *mid_idx);
+        }
         let sib_en = sib
             .surfaces
             .iter()
@@ -4217,7 +4523,7 @@ pub fn build_dag_first_world_group_with_variance(
         out.push(para);
     }
     if let Some((ord_id, p_ord, axes)) = ord_spec {
-        let (ord_ep, _) = realize_dag_plan_opts(
+        let (mut ord_ep, _) = realize_dag_plan_opts(
             &p_ord,
             ord_id,
             group_id,
@@ -4229,6 +4535,9 @@ pub fn build_dag_first_world_group_with_variance(
             }],
             opts,
         );
+        if let Some((_, _, mid_idx, _)) = &eq_spec {
+            attach_mid_state_query(&mut ord_ep, &p_ord, *mid_idx);
+        }
         out.push(ord_ep);
     }
     if let Some((eq_id, p_eq, mid_idx, axes)) = eq_spec {
@@ -4588,7 +4897,7 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
         if group_var.emit_equifinal_sibling && budget == 0 {
             group_var.emit_equifinal_sibling = false;
         }
-        let (mut group, _plan) = build_dag_first_world_group_with_variance(
+        let (mut group, base_plan) = build_dag_first_world_group_with_variance(
             topo,
             depth,
             d_count,
@@ -4598,6 +4907,95 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             next_ep_id,
             &mut rng,
         );
+        // Balance ConditionalGate roots-only (`cf=0`, no order_perm) datasets between blocked
+        // (`level_0`) and firing (`level_1..3`) outcomes without touching `build_dag_sim_plan`.
+        if topo == TopologyKind::ConditionalGate
+            && group_var.counterfactual_rate == 0.0
+            && !group_var.emit_order_permutation_sibling
+            && !group_var.emit_paraphrase_sibling
+            && !group_var.emit_equifinal_sibling
+            && !group.is_empty()
+            && rng.gen_bool()
+        {
+            let mut blocked_plan = base_plan;
+            let all_on = vec![true; blocked_plan.steps.len()];
+            let orig_out =
+                simulate_primary_outcome_from_init(&blocked_plan, &all_on, &blocked_plan.init_owners);
+            let mut did_block = false;
+            if blocked_plan.target_depth >= 3 {
+                let g1_idxs: Vec<usize> = blocked_plan
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| match s {
+                        DagStep::CondTransition { gate_obj: 1, .. } => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                if g1_idxs.len() >= 2 {
+                    blocked_plan.steps.swap(g1_idxs[0], g1_idxs[1]);
+                    if simulate_primary_outcome_from_init(
+                        &blocked_plan,
+                        &all_on,
+                        &blocked_plan.init_owners,
+                    ) != orig_out
+                    {
+                        did_block = true;
+                    } else {
+                        blocked_plan.steps.swap(g1_idxs[0], g1_idxs[1]);
+                    }
+                }
+            }
+            if !did_block
+                && let Some(ci) = blocked_plan
+                    .steps
+                    .iter()
+                    .position(|s| matches!(s, DagStep::CondTransition { .. }))
+            {
+                if let DagStep::CondTransition {
+                    expected_level,
+                    next_level,
+                    ..
+                } = &mut blocked_plan.steps[ci]
+                {
+                    *expected_level = expected_level.saturating_add(1);
+                    *next_level = expected_level.saturating_add(1);
+                }
+                did_block = simulate_primary_outcome_from_init(
+                    &blocked_plan,
+                    &all_on,
+                    &blocked_plan.init_owners,
+                ) != orig_out;
+            }
+            if did_block {
+                let active_styles: &[SyntacticStyle] = if group_var.syntactic_styles.is_empty() {
+                    &[SyntacticStyle::Canonical]
+                } else {
+                    &group_var.syntactic_styles
+                };
+                let style_tag = group[0]
+                    .surfaces
+                    .iter()
+                    .find(|s| s.lang == Lang::En)
+                    .and_then(|s| {
+                        s.style_tags
+                            .iter()
+                            .find_map(|t| SyntacticStyle::parse(t))
+                    })
+                    .unwrap_or(active_styles[0]);
+                let re_opts = RenderOpts {
+                    style: style_tag,
+                    lexical_verbs: group_var.lexical_verb_diversity,
+                    verb_seed: slot as usize,
+                    reported: false,
+                };
+                let old_id = group[0].episode_id;
+                let old_contrasts = group[0].contrasts.clone();
+                let (new_root, _) =
+                    realize_dag_plan_opts(&blocked_plan, old_id, group_id, old_contrasts, re_opts);
+                group[0] = new_root;
+            }
+        }
         if group.is_empty() {
             continue;
         }

@@ -340,4 +340,19 @@ fn test_tr_morph_multiword_loanwords_and_actors() {
         assert_eq!(tr_locative(name, true), loc, "loc({name})");
         assert_eq!(tr_comitative(name, true), com, "com({name})");
     }
+
+    let loc_cases = [
+        ("kütüphane", "kütüphanede", "kütüphaneye"),
+        ("atölye", "atölyede", "atölyeye"),
+        ("arşiv", "arşivde", "arşive"),
+        ("istasyon", "istasyonda", "istasyona"),
+        ("kasa odası", "kasa odasında", "kasa odasına"),
+        ("teras", "terasta", "terasa"),
+        ("sığınak", "sığınakta", "sığınağa"),
+        ("ek bina", "ek binada", "ek binaya"),
+    ];
+    for (loc, exp_in, exp_to) in loc_cases {
+        assert_eq!(tr_locative(loc, false), exp_in, "loc_in({loc})");
+        assert_eq!(tr_dative(loc, false), exp_to, "loc_to({loc})");
+    }
 }

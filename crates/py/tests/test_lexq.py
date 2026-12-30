@@ -572,6 +572,33 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
     t_ids = {ep["episode_id"] for ep in t_eps}
     assert all(c["target_episode_id"] in t_ids for ep in t_eps for c in ep["contrasts"])
 
+    # Anti-recency tail swaps + explicit cond_join roles + bilingual auxiliary queries
+    ar_eps, ar_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 404,
+            "count": 80,
+            "target_depth_min": 2,
+            "target_depth_max": 4,
+            "distractor_count": 0,
+            "variance": {
+                "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
+                "anti_recency_tail_swaps": True,
+                "counterfactual_rate": 1.0,
+                "emit_order_permutation_sibling": True,
+                "emit_equifinal_sibling": True,
+            },
+        }
+    )
+    assert ar_rep["audit_failed"] == 0
+    for ep in ar_eps:
+        for ev in ep["events"]:
+            if ev["relation"] == "cond_join":
+                rn = {r["name"] for r in ev["roles"]}
+                assert {"req_a", "req_b", "target_level"}.issubset(rn)
+        for q in ep["queries"]:
+            assert q.get("question_tr") is not None
+            assert q.get("expected_answer") is not None
+
 
 if __name__ == "__main__":
     os.environ.setdefault(
