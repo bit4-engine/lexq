@@ -1833,6 +1833,8 @@ fn build_episodes_ffi(
         families,
         view_mask,
         include_contrasts,
+        min_steps: None,
+        max_steps: None,
     };
     let cached = match pack_path {
         Some(p) if !p.trim().is_empty() => {

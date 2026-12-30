@@ -1947,7 +1947,7 @@ fn load_episodes_from_path(path: &std::path::Path) -> Result<Vec<WorldEpisode>, 
 fn cmd_episode_gen(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-gen [--count N] [--out-dir DIR] [--format jsonl|lxep|both] [--compress zstd|none] [--families f1,f2] [--split all|train|eval] [--split-mode group|compound_ood] [--view full|surfaces_only|surfaces_outcomes|surfaces_spans|hide_events] [--no-contrasts] [--pack PATH] [--seed N] [--shard N]",
+        "Usage: lexq-cli episode-gen [--count N] [--out-dir DIR] [--format jsonl|lxep|both] [--compress zstd|none] [--families f1,f2] [--min-steps N] [--max-steps N] [--split all|train|eval] [--split-mode group|compound_ood] [--view full|surfaces_only|surfaces_outcomes|surfaces_spans|hide_events] [--no-contrasts] [--pack PATH] [--seed N] [--shard N]",
     ) {
         return rc;
     }
@@ -2049,6 +2049,22 @@ fn cmd_episode_gen(args: &[String]) -> ExitCode {
             "--no-contrasts" => {
                 cfg.include_contrasts = false;
                 i += 1;
+            }
+            "--min-steps" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --min-steps");
+                    return ExitCode::from(2);
+                };
+                cfg.min_steps = Some(v);
+                i += 2;
+            }
+            "--max-steps" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --max-steps");
+                    return ExitCode::from(2);
+                };
+                cfg.max_steps = Some(v);
+                i += 2;
             }
             "--pack" => {
                 let Some(v) = args.get(i + 1) else {
@@ -2373,7 +2389,7 @@ fn percentile_us(samples: &mut [f64], p: f64) -> f64 {
 fn cmd_episode_bench(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-bench [--count N] [--shards S] [--out-dir DIR] [--families f1,f2] [--pack PATH] [--novelty-curve] [--adversarial] [--seed N] [--no-contrasts]",
+        "Usage: lexq-cli episode-bench [--count N] [--shards S] [--out-dir DIR] [--families f1,f2] [--min-steps N] [--max-steps N] [--pack PATH] [--novelty-curve] [--adversarial] [--seed N] [--no-contrasts]",
     ) {
         return rc;
     }
@@ -2383,6 +2399,8 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut run_adv = false;
     let mut novelty_curve = false;
     let mut families: Vec<EpisodeFamily> = Vec::new();
+    let mut min_steps: Option<usize> = None;
+    let mut max_steps: Option<usize> = None;
     let mut pack_path: Option<PathBuf> = None;
     let mut seed: u64 = 2026;
     let mut include_contrasts = true;
@@ -2456,6 +2474,22 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
                 include_contrasts = false;
                 i += 1;
             }
+            "--min-steps" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --min-steps");
+                    return ExitCode::from(2);
+                };
+                min_steps = Some(v);
+                i += 2;
+            }
+            "--max-steps" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("invalid --max-steps");
+                    return ExitCode::from(2);
+                };
+                max_steps = Some(v);
+                i += 2;
+            }
             other => {
                 eprintln!("unknown episode-bench flag: {other}");
                 return ExitCode::from(2);
@@ -2500,14 +2534,40 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     let mut unique_causal_chains: HashSet<u64> = HashSet::new();
     let mut unique_epistemic_cfgs: HashSet<u64> = HashSet::new();
     let mut unique_full_struct: HashSet<u64> = HashSet::new();
+    let mut unique_min_dep_graphs: HashSet<u64> = HashSet::new();
+    let mut unique_min_support_facts: HashSet<u64> = HashSet::new();
+    let mut unique_solution_strategies: HashSet<u64> = HashSet::new();
+    let mut sum_total_events = 0u64;
+    let mut sum_minimal_events = 0u64;
+    let mut sum_irrelevant_events = 0u64;
+    let mut sum_total_facts = 0u64;
+    let mut sum_minimal_facts = 0u64;
+    let mut sum_minimal_support_facts = 0u64;
+    let mut sum_causal_depth = 0u64;
+    let mut max_causal_depth = 0u32;
     let mut by_domain: BTreeMap<String, u64> = BTreeMap::new();
 
-    type CurvePoint = (u64, usize, usize, usize, usize, usize, usize, usize, f64);
+    struct CurvePoint {
+        episodes: u64,
+        unique_event_graphs: usize,
+        unique_state_transitions: usize,
+        unique_causal_chains: usize,
+        unique_epistemic_configs: usize,
+        unique_full_structural: usize,
+        unique_compound_sigs: usize,
+        unique_surfaces: usize,
+        unique_min_dep_graphs: usize,
+        unique_min_support_facts: usize,
+        unique_solution_strategies: usize,
+        marginal_structural_novelty: f64,
+        marginal_min_dep_novelty: f64,
+    }
     let checkpoints: &[u64] = &[1_000, 10_000, 100_000, 1_000_000];
     let mut next_cp_idx = 0usize;
     let mut curve_points: Vec<CurvePoint> = Vec::new();
     let mut prev_cp_eps = 0u64;
     let mut prev_cp_full = 0usize;
+    let mut prev_cp_min_dg = 0usize;
 
     let mut audit_times = Vec::new();
     let mut iso_times = Vec::new();
@@ -2527,6 +2587,8 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             families: families.clone(),
             view_mask: EpisodeViewMask::FULL,
             include_contrasts,
+            min_steps,
+            max_steps,
         };
         let t0 = Instant::now();
         let eps = generate_episode_batch_parallel(&cfg, false, pack_ref, idx_ref);
@@ -2543,6 +2605,20 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             unique_causal_chains.insert(fp.causal_chain_hash);
             unique_epistemic_cfgs.insert(fp.epistemic_config_hash);
             unique_full_struct.insert(fp.full_structural_hash);
+            let mr = ep.minimal_reasoning_fingerprints();
+            unique_min_dep_graphs.insert(mr.minimal_dep_graph_hash);
+            unique_min_support_facts.insert(mr.minimal_supporting_facts_hash);
+            unique_solution_strategies.insert(mr.solution_strategy_hash);
+            sum_total_events += mr.total_events as u64;
+            sum_minimal_events += mr.minimal_events as u64;
+            sum_irrelevant_events += mr.irrelevant_events as u64;
+            sum_total_facts += mr.total_facts as u64;
+            sum_minimal_facts += mr.minimal_facts as u64;
+            sum_minimal_support_facts += mr.minimal_supporting_facts as u64;
+            sum_causal_depth += mr.causal_depth as u64;
+            if mr.causal_depth > max_causal_depth {
+                max_causal_depth = mr.causal_depth;
+            }
             for surf in &ep.surfaces {
                 total_surfaces += 1;
                 unique_surfaces.insert(prompt_fingerprint(&surf.text));
@@ -2558,19 +2634,25 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             {
                 let d_ep = (total_episodes - prev_cp_eps).max(1) as f64;
                 let d_full = (unique_full_struct.len().saturating_sub(prev_cp_full)) as f64;
-                curve_points.push((
-                    total_episodes,
-                    unique_event_graphs.len(),
-                    unique_state_trans.len(),
-                    unique_causal_chains.len(),
-                    unique_epistemic_cfgs.len(),
-                    unique_full_struct.len(),
-                    unique_compound_sigs.len(),
-                    unique_surfaces.len(),
-                    d_full / d_ep,
-                ));
+                let d_min_dg = (unique_min_dep_graphs.len().saturating_sub(prev_cp_min_dg)) as f64;
+                curve_points.push(CurvePoint {
+                    episodes: total_episodes,
+                    unique_event_graphs: unique_event_graphs.len(),
+                    unique_state_transitions: unique_state_trans.len(),
+                    unique_causal_chains: unique_causal_chains.len(),
+                    unique_epistemic_configs: unique_epistemic_cfgs.len(),
+                    unique_full_structural: unique_full_struct.len(),
+                    unique_compound_sigs: unique_compound_sigs.len(),
+                    unique_surfaces: unique_surfaces.len(),
+                    unique_min_dep_graphs: unique_min_dep_graphs.len(),
+                    unique_min_support_facts: unique_min_support_facts.len(),
+                    unique_solution_strategies: unique_solution_strategies.len(),
+                    marginal_structural_novelty: d_full / d_ep,
+                    marginal_min_dep_novelty: d_min_dg / d_ep,
+                });
                 prev_cp_eps = total_episodes;
                 prev_cp_full = unique_full_struct.len();
+                prev_cp_min_dg = unique_min_dep_graphs.len();
                 next_cp_idx += 1;
             }
         }
@@ -2696,24 +2778,54 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
         let _ = write!(out, ": {v}");
     }
     out.push_str("}\n  }");
+    let rel_ev_ratio = if sum_total_events > 0 {
+        (sum_minimal_events as f64) / (sum_total_events as f64)
+    } else {
+        0.0
+    };
     let _ = write!(
         out,
-        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }}",
+        ",\n  \"structural_diversity\": {{\n    \"unique_event_graphs\": {},\n    \"unique_state_transitions\": {},\n    \"unique_causal_chains\": {},\n    \"unique_epistemic_configs\": {},\n    \"unique_full_structural\": {}\n  }},\n  \"reasoning_diversity\": {{\n    \"unique_minimal_dep_graphs\": {},\n    \"unique_minimal_supporting_facts\": {},\n    \"unique_solution_strategies\": {},\n    \"avg_total_events\": {:.3},\n    \"avg_minimal_events\": {:.3},\n    \"avg_irrelevant_events\": {:.3},\n    \"relevant_event_ratio\": {:.4},\n    \"avg_total_facts\": {:.3},\n    \"avg_minimal_facts\": {:.3},\n    \"avg_minimal_supporting_facts\": {:.3},\n    \"avg_causal_depth\": {:.3},\n    \"max_causal_depth\": {}\n  }}",
         unique_event_graphs.len(),
         unique_state_trans.len(),
         unique_causal_chains.len(),
         unique_epistemic_cfgs.len(),
         unique_full_struct.len(),
+        unique_min_dep_graphs.len(),
+        unique_min_support_facts.len(),
+        unique_solution_strategies.len(),
+        (sum_total_events as f64) / tot_f,
+        (sum_minimal_events as f64) / tot_f,
+        (sum_irrelevant_events as f64) / tot_f,
+        rel_ev_ratio,
+        (sum_total_facts as f64) / tot_f,
+        (sum_minimal_facts as f64) / tot_f,
+        (sum_minimal_support_facts as f64) / tot_f,
+        (sum_causal_depth as f64) / tot_f,
+        max_causal_depth,
     );
     if novelty_curve {
         out.push_str(",\n  \"novelty_curve\": [");
-        for (idx, &(eps_n, eg, st, cc, ec, fs, cs, us, marg)) in curve_points.iter().enumerate() {
+        for (idx, cp) in curve_points.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
             let _ = write!(
                 out,
-                "{{\"episodes\":{eps_n},\"unique_event_graphs\":{eg},\"unique_state_transitions\":{st},\"unique_causal_chains\":{cc},\"unique_epistemic_configs\":{ec},\"unique_full_structural\":{fs},\"unique_compound_sigs\":{cs},\"unique_surfaces\":{us},\"marginal_structural_novelty\":{marg:.6}}}"
+                "{{\"episodes\":{},\"unique_event_graphs\":{},\"unique_state_transitions\":{},\"unique_causal_chains\":{},\"unique_epistemic_configs\":{},\"unique_full_structural\":{},\"unique_compound_sigs\":{},\"unique_surfaces\":{},\"unique_minimal_dep_graphs\":{},\"unique_minimal_supporting_facts\":{},\"unique_solution_strategies\":{},\"marginal_structural_novelty\":{:.6},\"marginal_min_dep_novelty\":{:.6}}}",
+                cp.episodes,
+                cp.unique_event_graphs,
+                cp.unique_state_transitions,
+                cp.unique_causal_chains,
+                cp.unique_epistemic_configs,
+                cp.unique_full_structural,
+                cp.unique_compound_sigs,
+                cp.unique_surfaces,
+                cp.unique_min_dep_graphs,
+                cp.unique_min_support_facts,
+                cp.unique_solution_strategies,
+                cp.marginal_structural_novelty,
+                cp.marginal_min_dep_novelty,
             );
         }
         out.push(']');

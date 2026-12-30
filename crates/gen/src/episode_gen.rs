@@ -147,6 +147,8 @@ pub struct EpisodeGenConfig {
     pub families: Vec<EpisodeFamily>,
     pub view_mask: EpisodeViewMask,
     pub include_contrasts: bool,
+    pub min_steps: Option<usize>,
+    pub max_steps: Option<usize>,
 }
 
 impl Default for EpisodeGenConfig {
@@ -160,6 +162,8 @@ impl Default for EpisodeGenConfig {
             families: Vec::new(),
             view_mask: EpisodeViewMask::FULL,
             include_contrasts: true,
+            min_steps: None,
+            max_steps: None,
         }
     }
 }
@@ -2462,6 +2466,8 @@ fn simulate_compositional_episode(
     let mut has_coref = false;
     let mut last_bitemp_step = 0i64;
     let mut last_obs_agent: Option<(u32, usize)> = None;
+    let mut moved_obj_indices: Vec<usize> = Vec::new();
+    let mut source_claim_fids: Vec<u32> = Vec::new();
 
     for (s_idx, &act) in plan.iter().enumerate() {
         let step_num = (s_idx + 1) as i64;
@@ -2635,6 +2641,9 @@ fn simulate_compositional_episode(
                 ));
                 cur_loc_fact[oi] = new_fid;
                 cur_loc_ent[oi] = to_loc;
+                if !moved_obj_indices.contains(&oi) {
+                    moved_obj_indices.push(oi);
+                }
 
                 let ev_id = next_ev_id;
                 next_ev_id += 1;
@@ -2879,6 +2888,7 @@ fn simulate_compositional_episode(
                     source_id: Some(src_tag.to_owned()),
                     bitemporal: BitemporalSpan::unbounded(RevisionKind::Initial),
                 });
+                source_claim_fids.push(fid);
                 let oe = &entities[oid as usize].canonical;
                 let ot = &entities[oid as usize].aliases[0];
                 let en_s = if conflicting {
@@ -3005,6 +3015,51 @@ fn simulate_compositional_episode(
             expected_best_query_id: None,
         });
     }
+    if !moved_obj_indices.is_empty() {
+        let moved_loc_facts: Vec<FactRec> = moved_obj_indices
+            .iter()
+            .filter_map(|&oi| ep.facts.iter().find(|f| f.id == cur_loc_fact[oi]).cloned())
+            .collect();
+        if !moved_loc_facts.is_empty() {
+            let loc_summary = moved_obj_indices
+                .iter()
+                .map(|&oi| {
+                    format!(
+                        "{}={}",
+                        ep.entities[obj_ids[oi] as usize].canonical,
+                        ep.entities[loc_ids[cur_loc_ent[oi] as usize] as usize].canonical
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            queries.push(EpisodeQuery {
+                query_id: "q_final_location".to_owned(),
+                kind: QueryKind::FinalState,
+                question_en: "Where is each moved object located at the end of the scenario?".to_owned(),
+                question_tr: Some("Senaryo sonunda taşınan her nesne nerededir?".to_owned()),
+                expected_facts: moved_loc_facts,
+                expected_answer: Some(loc_summary),
+                expected_best_query_id: None,
+            });
+        }
+    }
+    if !source_claim_fids.is_empty() {
+        let claim_facts: Vec<FactRec> = source_claim_fids
+            .iter()
+            .filter_map(|&fid| ep.facts.iter().find(|f| f.id == fid).cloned())
+            .collect();
+        if !claim_facts.is_empty() {
+            queries.push(EpisodeQuery {
+                query_id: "q_source_epistemic".to_owned(),
+                kind: QueryKind::EpistemicStatus,
+                question_en: "What is the epistemic status of the external reports in this scenario?".to_owned(),
+                question_tr: Some("Bu senaryodaki dış raporların epistemik durumu nedir?".to_owned()),
+                expected_facts: claim_facts,
+                expected_answer: None,
+                expected_best_query_id: None,
+            });
+        }
+    }
     if let Some((aid, oi)) = last_obs_agent {
         let fid = agent_belief_loc_fact[aid as usize][oi];
         if let Some(bf) = ep.facts.iter().find(|f| f.id == fid).cloned() {
@@ -3035,12 +3090,16 @@ fn build_compositional_world_group(
     group_id: u64,
     base_ep_id: u64,
     include_contrasts: bool,
+    min_steps: Option<usize>,
+    max_steps: Option<usize>,
     rng: &mut SplitMix64,
 ) -> Vec<WorldEpisode> {
     let n_agents = 2 + rng.gen_range_usize(4); // 2..=5
     let n_objects = 1 + rng.gen_range_usize(3); // 1..=3
     let n_locs = 2 + rng.gen_range_usize(3); // 2..=4
-    let n_steps = 2 + rng.gen_range_usize(5); // 2..=6
+    let lo = min_steps.unwrap_or(2).clamp(1, 64);
+    let hi = max_steps.unwrap_or(6).clamp(lo, 64);
+    let n_steps = lo + rng.gen_range_usize(hi - lo + 1);
 
     let actor_idxs = pick_distinct_indices(ACTORS_TR.len(), n_agents, rng);
     let obj_tuples: Vec<(usize, String, String)> =
@@ -3225,11 +3284,14 @@ fn build_compositional_world_group(
 // Public batch & streaming entrypoints
 // -----------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn build_group_for_family(
     family: EpisodeFamily,
     group_id: u64,
     base_ep_id: u64,
     include_contrasts: bool,
+    min_steps: Option<usize>,
+    max_steps: Option<usize>,
     pack: Option<&KnowledgePack>,
     pack_index: Option<&PackGenIndex>,
     rng: &mut SplitMix64,
@@ -3251,9 +3313,14 @@ fn build_group_for_family(
         EpisodeFamily::WikiSourceEpistemic => {
             build_wiki_epistemic_group(group_id, base_ep_id, include_contrasts, pack, pack_index, rng)
         }
-        EpisodeFamily::CompositionalWorld => {
-            build_compositional_world_group(group_id, base_ep_id, include_contrasts, rng)
-        }
+        EpisodeFamily::CompositionalWorld => build_compositional_world_group(
+            group_id,
+            base_ep_id,
+            include_contrasts,
+            min_steps,
+            max_steps,
+            rng,
+        ),
     }
 }
 
@@ -3286,6 +3353,8 @@ pub fn generate_episode_batch(
             group_id,
             next_ep_id,
             cfg.include_contrasts,
+            cfg.min_steps,
+            cfg.max_steps,
             pack,
             pack_index,
             &mut rng,
@@ -3557,6 +3626,8 @@ pub fn generate_compound_ood_split(
             group_id,
             next_ep_id,
             true,
+            None,
+            None,
             pack,
             pack_index,
             &mut rng,
@@ -3648,7 +3719,17 @@ pub fn generate_compound_ood_split(
             let fam = EpisodeFamily::ALL[(s as usize) % EpisodeFamily::ALL.len()];
             let gid = non_zero_group_id(seed ^ 0xC00D_0099, 1, s);
             let mut rng = SplitMix64::from_coords(seed ^ 0xC00D_009A, 1, s, 1);
-            let grp = build_group_for_family(fam, gid, next_ep_id, true, pack, pack_index, &mut rng);
+            let grp = build_group_for_family(
+                fam,
+                gid,
+                next_ep_id,
+                true,
+                None,
+                None,
+                pack,
+                pack_index,
+                &mut rng,
+            );
             s += 1;
             if grp.is_empty() {
                 continue;
@@ -3724,6 +3805,8 @@ pub fn generate_episode_batch_parallel(
                 group_id,
                 base_ep_id,
                 cfg.include_contrasts,
+                cfg.min_steps,
+                cfg.max_steps,
                 pack,
                 pack_index,
                 &mut rng,

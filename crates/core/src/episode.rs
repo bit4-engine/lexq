@@ -1062,6 +1062,20 @@ pub struct StructuralFingerprints {
     pub full_structural_hash: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MinimalReasoningFingerprints {
+    pub minimal_dep_graph_hash: u64,
+    pub minimal_supporting_facts_hash: u64,
+    pub solution_strategy_hash: u64,
+    pub total_events: u32,
+    pub minimal_events: u32,
+    pub irrelevant_events: u32,
+    pub total_facts: u32,
+    pub minimal_facts: u32,
+    pub minimal_supporting_facts: u32,
+    pub causal_depth: u32,
+}
+
 #[inline]
 fn polarity_tag(p: Polarity) -> u8 {
     match p {
@@ -1470,6 +1484,767 @@ impl WorldEpisode {
             causal_chain_hash,
             epistemic_config_hash,
             full_structural_hash,
+        }
+    }
+
+    /// Computes reasoning-core fingerprints after backward-slicing the episode strictly from
+    /// `self.queries` to remove irrelevant/distractor events, facts, and unreferenced entities.
+    ///
+    /// Returns:
+    /// - `minimal_dep_graph_hash`: normalized minimal causal DAG + events + beliefs + info steps.
+    /// - `minimal_supporting_facts_hash`: normalized supporting facts and belief leaves only.
+    /// - `solution_strategy_hash`: coarse solver-operator signature (independent of entity count,
+    ///   distractor length, or exact step indices).
+    pub fn minimal_reasoning_fingerprints(&self) -> MinimalReasoningFingerprints {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let fact_by_id: BTreeMap<u32, &FactRec> =
+            self.facts.iter().map(|f| (f.id, f)).collect();
+        let belief_by_id: BTreeMap<u32, &BeliefRec> =
+            self.beliefs.iter().map(|b| (b.id, b)).collect();
+        let ent_kind: BTreeMap<u32, &str> =
+            self.entities.iter().map(|e| (e.id, e.kind.as_str())).collect();
+        let ent_anchor: BTreeMap<u32, u8> = self
+            .entities
+            .iter()
+            .map(|e| {
+                (
+                    e.id,
+                    match e.anchor {
+                        AnchorMode::Anchored => 0,
+                        AnchorMode::Anonymous => 1,
+                    },
+                )
+            })
+            .collect();
+
+        let mut support_fact_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut needed_fact_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut needed_event_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut needed_obs_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut needed_belief_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut needed_info_steps: BTreeSet<i64> = BTreeSet::new();
+        let mut query_kind_tags: Vec<u8> = Vec::with_capacity(self.queries.len());
+
+        // 1. Seed from queries
+        for q in &self.queries {
+            let mut q_fids: BTreeSet<u32> = BTreeSet::new();
+            for ef in &q.expected_facts {
+                if fact_by_id.contains_key(&ef.id) {
+                    support_fact_ids.insert(ef.id);
+                    needed_fact_ids.insert(ef.id);
+                    q_fids.insert(ef.id);
+                }
+            }
+            match &q.kind {
+                QueryKind::FinalState => {
+                    query_kind_tags.push(0);
+                    if let Some(cs) = self
+                        .info_trace
+                        .iter()
+                        .find(|s| s.role == InfoStepRole::Contradiction)
+                    {
+                        needed_info_steps.insert(cs.step);
+                        for &u in &cs.unsat_core_steps {
+                            needed_info_steps.insert(u);
+                        }
+                    }
+                }
+                QueryKind::BitemporalAsOf {
+                    valid_at,
+                    recorded_at,
+                } => {
+                    query_kind_tags.push(1);
+                    for f in &self.facts {
+                        if f.bitemporal.is_valid_at(valid_at)
+                            && f.bitemporal.recorded_until.as_ref().is_some_and(|ru| {
+                                matches!(
+                                    ru.cmp_same_kind(recorded_at),
+                                    Some(Ordering::Less | Ordering::Equal)
+                                )
+                            })
+                        {
+                            needed_fact_ids.insert(f.id);
+                        }
+                    }
+                }
+                QueryKind::AgentBelief {
+                    holder_entity_id, ..
+                } => {
+                    query_kind_tags.push(2);
+                    let matched_beliefs: Vec<&BeliefRec> = self
+                        .beliefs
+                        .iter()
+                        .filter(|b| {
+                            b.holder_entity_id == *holder_entity_id
+                                && (q_fids.is_empty() || q_fids.contains(&b.fact_id))
+                        })
+                        .collect();
+                    let mut held_fids: BTreeSet<u32> = BTreeSet::new();
+                    for b in matched_beliefs {
+                        held_fids.insert(b.fact_id);
+                        let mut cur = Some(b);
+                        let mut depth = 0u8;
+                        while let Some(cb) = cur {
+                            if !needed_belief_ids.insert(cb.id) || depth >= 16 {
+                                break;
+                            }
+                            if fact_by_id.contains_key(&cb.fact_id) {
+                                support_fact_ids.insert(cb.fact_id);
+                                needed_fact_ids.insert(cb.fact_id);
+                            }
+                            depth += 1;
+                            cur = cb.about_belief_id.and_then(|nid| belief_by_id.get(&nid).copied());
+                        }
+                    }
+                    for obs in &self.observations {
+                        if obs.observer_entity_id == *holder_entity_id
+                            && obs
+                                .target_fact_id
+                                .is_some_and(|fid| needed_fact_ids.contains(&fid))
+                        {
+                            needed_obs_ids.insert(obs.id);
+                        }
+                    }
+                    // Include unseen committing moves that closed a fact held by this agent
+                    for ev in &self.events {
+                        if !ev.commits_world_state {
+                            continue;
+                        }
+                        let closes_held = ev.closed_fact_ids.iter().any(|fid| held_fids.contains(fid));
+                        let hidden_from_holder = match &ev.visibility {
+                            VisibilitySpec::Global => false,
+                            VisibilitySpec::Hidden => true,
+                            VisibilitySpec::Agents(ids) => !ids.contains(holder_entity_id),
+                        };
+                        if closes_held && hidden_from_holder {
+                            needed_event_ids.insert(ev.id);
+                            for &cid in &ev.closed_fact_ids {
+                                if fact_by_id.contains_key(&cid) {
+                                    needed_fact_ids.insert(cid);
+                                }
+                            }
+                        }
+                    }
+                }
+                QueryKind::EpistemicStatus => {
+                    query_kind_tags.push(3);
+                    if let Some(cs) = self
+                        .info_trace
+                        .iter()
+                        .find(|s| s.role == InfoStepRole::Contradiction)
+                    {
+                        needed_info_steps.insert(cs.step);
+                        for &u in &cs.unsat_core_steps {
+                            needed_info_steps.insert(u);
+                        }
+                    }
+                }
+                QueryKind::MissingInfoBestQuery | QueryKind::Ordering => {
+                    query_kind_tags.push(if matches!(q.kind, QueryKind::MissingInfoBestQuery) {
+                        4
+                    } else {
+                        5
+                    });
+                    if !self.info_trace.is_empty() {
+                        let has_contra = self
+                            .info_trace
+                            .iter()
+                            .any(|s| s.role == InfoStepRole::Contradiction);
+                        if has_contra {
+                            for s in &self.info_trace {
+                                if s.role == InfoStepRole::Contradiction {
+                                    needed_info_steps.insert(s.step);
+                                    for &u in &s.unsat_core_steps {
+                                        needed_info_steps.insert(u);
+                                    }
+                                }
+                            }
+                        } else {
+                            for s in &self.info_trace {
+                                if s.role == InfoStepRole::Informative
+                                    || !s.optimal_next_queries.is_empty()
+                                {
+                                    needed_info_steps.insert(s.step);
+                                }
+                            }
+                        }
+                    }
+                }
+                QueryKind::ExactFact => {
+                    query_kind_tags.push(6);
+                    if let Some(cs) = self
+                        .info_trace
+                        .iter()
+                        .find(|s| s.role == InfoStepRole::Contradiction)
+                    {
+                        needed_info_steps.insert(cs.step);
+                        for &u in &cs.unsat_core_steps {
+                            needed_info_steps.insert(u);
+                        }
+                    }
+                }
+            }
+        }
+        query_kind_tags.sort_unstable();
+
+        // 2. Fixed-point backward causal closure over supersedes and committing events
+        loop {
+            let mut changed = false;
+            let cur_fids: Vec<u32> = needed_fact_ids.iter().copied().collect();
+            for fid in cur_fids {
+                if let Some(f) = fact_by_id.get(&fid)
+                    && let Some(prev) = f.bitemporal.supersedes_fact_id
+                    && fact_by_id.contains_key(&prev)
+                    && needed_fact_ids.insert(prev)
+                {
+                    changed = true;
+                }
+            }
+            for ev in &self.events {
+                if !ev.commits_world_state {
+                    continue;
+                }
+                let touches_needed = ev
+                    .added_fact_ids
+                    .iter()
+                    .any(|id| needed_fact_ids.contains(id))
+                    || ev
+                        .closed_fact_ids
+                        .iter()
+                        .any(|id| needed_fact_ids.contains(id));
+                if touches_needed {
+                    if needed_event_ids.insert(ev.id) {
+                        changed = true;
+                    }
+                    for &cid in &ev.closed_fact_ids {
+                        if fact_by_id.contains_key(&cid) && needed_fact_ids.insert(cid) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Include non-committing guard events referencing queried support subjects
+        // (they force polarity/modality filtering on the queried target without committing state,
+        // while non-committing events on unqueried distractor entities stay pruned).
+        let sup_subjects: BTreeSet<u32> = support_fact_ids
+            .iter()
+            .filter_map(|fid| fact_by_id.get(fid).map(|f| f.subject))
+            .collect();
+        for ev in &self.events {
+            if ev.commits_world_state {
+                continue;
+            }
+            let hits_support_subj = ev.roles.iter().any(|(_, v)| {
+                matches!(v, SemanticValue::Entity(id) if sup_subjects.contains(id))
+            });
+            if hits_support_subj {
+                needed_event_ids.insert(ev.id);
+            }
+        }
+
+        // Pull in observations directly linked to surviving events or needed beliefs
+        let belief_holders: BTreeSet<u32> = needed_belief_ids
+            .iter()
+            .filter_map(|bid| belief_by_id.get(bid).map(|b| b.holder_entity_id))
+            .collect();
+        for obs in &self.observations {
+            let hit_ev = obs
+                .target_event_id
+                .is_some_and(|eid| needed_event_ids.contains(&eid));
+            let hit_fact_belief = belief_holders.contains(&obs.observer_entity_id)
+                && obs
+                    .target_fact_id
+                    .is_some_and(|fid| support_fact_ids.contains(&fid));
+            if hit_ev || hit_fact_belief {
+                needed_obs_ids.insert(obs.id);
+            }
+        }
+
+        // 3. Causal DAG depth over needed_fact_ids (memoized, cycle-safe)
+        let mut preds: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for &fid in &needed_fact_ids {
+            if let Some(f) = fact_by_id.get(&fid)
+                && let Some(prev) = f.bitemporal.supersedes_fact_id
+                && needed_fact_ids.contains(&prev)
+            {
+                preds.entry(fid).or_default().push(prev);
+            }
+        }
+        for ev in &self.events {
+            if !needed_event_ids.contains(&ev.id) {
+                continue;
+            }
+            for &aid in &ev.added_fact_ids {
+                if !needed_fact_ids.contains(&aid) {
+                    continue;
+                }
+                let entry = preds.entry(aid).or_default();
+                for &cid in &ev.closed_fact_ids {
+                    if needed_fact_ids.contains(&cid) && !entry.contains(&cid) {
+                        entry.push(cid);
+                    }
+                }
+            }
+        }
+        fn dag_depth(
+            fid: u32,
+            preds: &BTreeMap<u32, Vec<u32>>,
+            memo: &mut BTreeMap<u32, u32>,
+            visiting: &mut BTreeSet<u32>,
+        ) -> u32 {
+            if let Some(&d) = memo.get(&fid) {
+                return d;
+            }
+            if !visiting.insert(fid) {
+                return 0;
+            }
+            let mut best = 0u32;
+            if let Some(ps) = preds.get(&fid) {
+                for &p in ps {
+                    let pd = dag_depth(p, preds, memo, visiting) + 1;
+                    if pd > best {
+                        best = pd;
+                    }
+                }
+            }
+            visiting.remove(&fid);
+            memo.insert(fid, best);
+            best
+        }
+        let mut memo: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut visiting: BTreeSet<u32> = BTreeSet::new();
+        let mut causal_depth = 0u32;
+        for &fid in &needed_fact_ids {
+            let d = dag_depth(fid, &preds, &mut memo, &mut visiting);
+            if d > causal_depth {
+                causal_depth = d;
+            }
+        }
+        if causal_depth == 0 && !needed_info_steps.is_empty() {
+            causal_depth = needed_info_steps.len() as u32;
+        }
+
+        // 4. Entity canonicalization strictly on surviving subgraph
+        let min_events: Vec<&EventRec> = self
+            .events
+            .iter()
+            .filter(|ev| needed_event_ids.contains(&ev.id))
+            .collect();
+        let mut min_ent_slot: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut next_slot = 0u32;
+        let mut touch_min = |id: u32| {
+            min_ent_slot.entry(id).or_insert_with(|| {
+                let s = next_slot;
+                next_slot += 1;
+                s
+            });
+        };
+        for ev in &min_events {
+            let mut roles: Vec<(&str, &SemanticValue)> =
+                ev.roles.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            roles.sort_unstable_by_key(|(k, _)| *k);
+            for (_, v) in roles {
+                if let SemanticValue::Entity(id) = v {
+                    touch_min(*id);
+                }
+            }
+        }
+        for &fid in &needed_fact_ids {
+            if let Some(f) = fact_by_id.get(&fid) {
+                touch_min(f.subject);
+                let mut args: Vec<(&str, &SemanticValue)> =
+                    f.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                args.sort_unstable_by_key(|(k, _)| *k);
+                for (_, v) in args {
+                    if let SemanticValue::Entity(id) = v {
+                        touch_min(*id);
+                    }
+                }
+            }
+        }
+        for &bid in &needed_belief_ids {
+            if let Some(b) = belief_by_id.get(&bid) {
+                touch_min(b.holder_entity_id);
+                if let Some(ah) = b.about_holder_entity_id {
+                    touch_min(ah);
+                }
+            }
+        }
+        for obs in &self.observations {
+            if needed_obs_ids.contains(&obs.id) {
+                touch_min(obs.observer_entity_id);
+            }
+        }
+
+        let hash_fact_norm = |f: &FactRec, slot_map: &BTreeMap<u32, u32>| -> u64 {
+            let mut f_buf = Vec::with_capacity(64);
+            push_str_len(&mut f_buf, &f.predicate);
+            let s_slot = slot_map.get(&f.subject).copied().unwrap_or(u32::MAX);
+            f_buf.extend_from_slice(&s_slot.to_le_bytes());
+            let mut args: Vec<(&str, &SemanticValue)> =
+                f.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            args.sort_unstable_by_key(|(k, _)| *k);
+            f_buf.extend_from_slice(&(args.len() as u32).to_le_bytes());
+            for (ak, av) in args {
+                push_str_len(&mut f_buf, ak);
+                push_norm_value(&mut f_buf, av, slot_map);
+            }
+            f_buf.push(polarity_tag(f.polarity));
+            f_buf.push(modality_tag(f.modality));
+            f_buf.push(tense_tag(f.tense));
+            f_buf.push(epi_tag(f.epistemic));
+            f_buf.push(rev_tag(f.bitemporal.revision_kind));
+            f_buf.push(u8::from(f.bitemporal.valid_from.is_some()));
+            f_buf.push(u8::from(f.bitemporal.valid_until.is_some()));
+            f_buf.push(u8::from(f.bitemporal.recorded_from.is_some()));
+            f_buf.push(u8::from(f.bitemporal.recorded_until.is_some()));
+            xxh3_64(&f_buf)
+        };
+
+        // 5. minimal_dep_graph_hash (dense relative event indices, no distractor gaps)
+        let mut min_fact_sig: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut min_fact_sigs_sorted: Vec<u64> = Vec::with_capacity(needed_fact_ids.len());
+        for &fid in &needed_fact_ids {
+            if let Some(f) = fact_by_id.get(&fid) {
+                let fh = hash_fact_norm(f, &min_ent_slot);
+                min_fact_sig.insert(fid, fh);
+                min_fact_sigs_sorted.push(fh);
+            }
+        }
+        min_fact_sigs_sorted.sort_unstable();
+
+        let mut dg_buf = Vec::with_capacity(192);
+        dg_buf.extend_from_slice(&(min_events.len() as u32).to_le_bytes());
+        for (rel_idx, ev) in min_events.iter().enumerate() {
+            dg_buf.extend_from_slice(&(rel_idx as u32).to_le_bytes());
+            push_str_len(&mut dg_buf, &ev.relation);
+            let mut roles: Vec<(&str, &SemanticValue)> =
+                ev.roles.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            roles.sort_unstable_by_key(|(k, _)| *k);
+            dg_buf.extend_from_slice(&(roles.len() as u32).to_le_bytes());
+            for (rk, rv) in roles {
+                push_str_len(&mut dg_buf, rk);
+                push_norm_value(&mut dg_buf, rv, &min_ent_slot);
+                if let SemanticValue::Entity(id) = rv {
+                    push_str_len(&mut dg_buf, ent_kind.get(id).copied().unwrap_or(""));
+                    dg_buf.push(ent_anchor.get(id).copied().unwrap_or(2));
+                }
+            }
+            dg_buf.push(polarity_tag(ev.polarity));
+            dg_buf.push(modality_tag(ev.modality));
+            dg_buf.push(tense_tag(ev.tense));
+            dg_buf.push(evid_tag(ev.evidentiality));
+            dg_buf.push(epi_tag(ev.epistemic));
+            match &ev.visibility {
+                VisibilitySpec::Global => dg_buf.extend_from_slice(&[0, 0]),
+                VisibilitySpec::Hidden => dg_buf.extend_from_slice(&[2, 0]),
+                VisibilitySpec::Agents(ids) => {
+                    dg_buf.push(1);
+                    dg_buf.push(ids.len().min(u8::MAX as usize) as u8);
+                }
+            }
+            let mut cls_h: Vec<u64> = ev
+                .closed_fact_ids
+                .iter()
+                .filter_map(|id| min_fact_sig.get(id).copied())
+                .collect();
+            cls_h.sort_unstable();
+            dg_buf.extend_from_slice(&(cls_h.len() as u32).to_le_bytes());
+            for h in cls_h {
+                dg_buf.extend_from_slice(&h.to_le_bytes());
+            }
+            let mut add_h: Vec<u64> = ev
+                .added_fact_ids
+                .iter()
+                .filter_map(|id| min_fact_sig.get(id).copied())
+                .collect();
+            add_h.sort_unstable();
+            dg_buf.extend_from_slice(&(add_h.len() as u32).to_le_bytes());
+            for h in add_h {
+                dg_buf.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        dg_buf.extend_from_slice(&(min_fact_sigs_sorted.len() as u32).to_le_bytes());
+        for h in min_fact_sigs_sorted {
+            dg_buf.extend_from_slice(&h.to_le_bytes());
+        }
+        let mut sup_edges: Vec<(u64, u64, u8)> = Vec::new();
+        for &fid in &needed_fact_ids {
+            if let Some(f) = fact_by_id.get(&fid)
+                && let Some(prev) = f.bitemporal.supersedes_fact_id
+                && let (Some(&ph), Some(&ch)) = (min_fact_sig.get(&prev), min_fact_sig.get(&fid))
+            {
+                sup_edges.push((ph, ch, rev_tag(f.bitemporal.revision_kind)));
+            }
+        }
+        sup_edges.sort_unstable();
+        dg_buf.extend_from_slice(&(sup_edges.len() as u32).to_le_bytes());
+        for (ph, ch, rk) in sup_edges {
+            dg_buf.extend_from_slice(&ph.to_le_bytes());
+            dg_buf.extend_from_slice(&ch.to_le_bytes());
+            dg_buf.push(rk);
+        }
+        let mut min_belief_sigs: Vec<(u32, u32, u8, u64, u8, u8)> = Vec::with_capacity(needed_belief_ids.len());
+        for &bid in &needed_belief_ids {
+            if let Some(b) = belief_by_id.get(&bid) {
+                let mut depth = 0u8;
+                let mut cur = b.about_belief_id;
+                while let Some(nid) = cur {
+                    if depth >= 16 {
+                        break;
+                    }
+                    depth += 1;
+                    cur = belief_by_id.get(&nid).and_then(|nb| nb.about_belief_id);
+                }
+                let h_slot = min_ent_slot.get(&b.holder_entity_id).copied().unwrap_or(u32::MAX);
+                let ah_slot = b
+                    .about_holder_entity_id
+                    .and_then(|id| min_ent_slot.get(&id).copied())
+                    .unwrap_or(u32::MAX);
+                let f_sig = min_fact_sig.get(&b.fact_id).copied().unwrap_or(0);
+                min_belief_sigs.push((
+                    h_slot,
+                    ah_slot,
+                    depth,
+                    f_sig,
+                    epi_tag(b.epistemic),
+                    rel_tag(b.source_reliability),
+                ));
+            }
+        }
+        min_belief_sigs.sort_unstable();
+        dg_buf.extend_from_slice(&(min_belief_sigs.len() as u32).to_le_bytes());
+        for (hs, ahs, d, fs, ep, rl) in &min_belief_sigs {
+            dg_buf.extend_from_slice(&hs.to_le_bytes());
+            dg_buf.extend_from_slice(&ahs.to_le_bytes());
+            dg_buf.push(*d);
+            dg_buf.extend_from_slice(&fs.to_le_bytes());
+            dg_buf.push(*ep);
+            dg_buf.push(*rl);
+        }
+        let mut obs_sigs: Vec<(u32, u8)> = self
+            .observations
+            .iter()
+            .filter(|o| needed_obs_ids.contains(&o.id))
+            .map(|o| {
+                let os = min_ent_slot.get(&o.observer_entity_id).copied().unwrap_or(u32::MAX);
+                let om = match o.mode {
+                    ObservationMode::Direct => 0,
+                    ObservationMode::Communicated => 1,
+                    ObservationMode::Inferred => 2,
+                    ObservationMode::Unobserved => 3,
+                };
+                (os, om)
+            })
+            .collect();
+        obs_sigs.sort_unstable();
+        dg_buf.extend_from_slice(&(obs_sigs.len() as u32).to_le_bytes());
+        for (os, om) in obs_sigs {
+            dg_buf.extend_from_slice(&os.to_le_bytes());
+            dg_buf.push(om);
+        }
+        let mut info_sigs: Vec<(u8, u8, u8, u8)> = self
+            .info_trace
+            .iter()
+            .filter(|s| needed_info_steps.contains(&s.step))
+            .map(|s| {
+                let role = match s.role {
+                    InfoStepRole::Initial => 0,
+                    InfoStepRole::Informative => 1,
+                    InfoStepRole::Redundant => 2,
+                    InfoStepRole::Contradiction => 3,
+                };
+                (
+                    role,
+                    u8::from(s.target_variable.is_some()),
+                    u8::from(!s.optimal_next_queries.is_empty()),
+                    s.unsat_core_steps.len().min(u8::MAX as usize) as u8,
+                )
+            })
+            .collect();
+        info_sigs.sort_unstable();
+        dg_buf.extend_from_slice(&(info_sigs.len() as u32).to_le_bytes());
+        for (r, ht, ho, uc) in info_sigs {
+            dg_buf.extend_from_slice(&[r, ht, ho, uc]);
+        }
+        dg_buf.extend_from_slice(&(query_kind_tags.len() as u32).to_le_bytes());
+        dg_buf.extend_from_slice(&query_kind_tags);
+        let minimal_dep_graph_hash = xxh3_64(&dg_buf);
+
+        // 6. minimal_supporting_facts_hash (own entity slot map strictly from support_fact_ids + needed_belief_ids)
+        let mut sup_ent_slot: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut next_sup_slot = 0u32;
+        let mut touch_sup = |id: u32| {
+            sup_ent_slot.entry(id).or_insert_with(|| {
+                let s = next_sup_slot;
+                next_sup_slot += 1;
+                s
+            });
+        };
+        for &fid in &support_fact_ids {
+            if let Some(f) = fact_by_id.get(&fid) {
+                touch_sup(f.subject);
+                let mut args: Vec<(&str, &SemanticValue)> =
+                    f.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                args.sort_unstable_by_key(|(k, _)| *k);
+                for (_, v) in args {
+                    if let SemanticValue::Entity(id) = v {
+                        touch_sup(*id);
+                    }
+                }
+            }
+        }
+        for &bid in &needed_belief_ids {
+            if let Some(b) = belief_by_id.get(&bid) {
+                touch_sup(b.holder_entity_id);
+                if let Some(ah) = b.about_holder_entity_id {
+                    touch_sup(ah);
+                }
+            }
+        }
+        let mut sup_sigs: Vec<u64> = support_fact_ids
+            .iter()
+            .filter_map(|fid| fact_by_id.get(fid).map(|f| hash_fact_norm(f, &sup_ent_slot)))
+            .collect();
+        sup_sigs.sort_unstable();
+        let mut sup_belief_sigs: Vec<(u8, u8)> =
+            min_belief_sigs.iter().map(|(_, _, d, _, ep, _)| (*d, *ep)).collect();
+        sup_belief_sigs.sort_unstable();
+        let mut sf_buf = Vec::with_capacity(64);
+        sf_buf.extend_from_slice(&(sup_sigs.len() as u32).to_le_bytes());
+        for h in sup_sigs {
+            sf_buf.extend_from_slice(&h.to_le_bytes());
+        }
+        sf_buf.extend_from_slice(&(sup_belief_sigs.len() as u32).to_le_bytes());
+        for (d, ep) in sup_belief_sigs {
+            sf_buf.extend_from_slice(&[d, ep]);
+        }
+        sf_buf.extend_from_slice(&(query_kind_tags.len() as u32).to_le_bytes());
+        sf_buf.extend_from_slice(&query_kind_tags);
+        let minimal_supporting_facts_hash = xxh3_64(&sf_buf);
+
+        // 7. solution_strategy_hash (coarse solver operator set)
+        let mut ops: BTreeSet<String> = BTreeSet::new();
+        for &qt in &query_kind_tags {
+            ops.insert(
+                match qt {
+                    0 => "q_final_state",
+                    1 => "q_bitemporal",
+                    2 => "q_agent_belief",
+                    3 => "q_epistemic",
+                    4 => "q_missing_info",
+                    5 => "q_ordering",
+                    _ => "q_exact_fact",
+                }
+                .to_owned(),
+            );
+        }
+        ops.insert(
+            match causal_depth {
+                0 => "depth_0",
+                1 => "depth_1",
+                2..=3 => "depth_2_3",
+                4..=6 => "depth_4_6",
+                7..=12 => "depth_7_12",
+                _ => "depth_13_plus",
+            }
+            .to_owned(),
+        );
+        if sup_subjects.len() > 1 {
+            ops.insert("multi_subject".to_owned());
+        }
+        for ev in &min_events {
+            ops.insert(format!("op_ev:{}", ev.relation));
+            if !matches!(ev.visibility, VisibilitySpec::Global) {
+                ops.insert("del_asymmetric".to_owned());
+            }
+            if !ev.commits_world_state {
+                if ev.polarity == Polarity::Negative {
+                    ops.insert("guard_neg".to_owned());
+                }
+                match ev.modality {
+                    Modality::Planned => {
+                        ops.insert("guard_planned".to_owned());
+                    }
+                    Modality::Hypothetical => {
+                        ops.insert("guard_hypothetical".to_owned());
+                    }
+                    Modality::Possible => {
+                        ops.insert("guard_possible".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &fid in &needed_fact_ids {
+            if let Some(f) = fact_by_id.get(&fid) {
+                match f.bitemporal.revision_kind {
+                    RevisionKind::WorldUpdate => {
+                        ops.insert("rev_world_update".to_owned());
+                    }
+                    RevisionKind::Correction => {
+                        ops.insert("rev_correction".to_owned());
+                    }
+                    RevisionKind::Retraction => {
+                        ops.insert("rev_retraction".to_owned());
+                    }
+                    RevisionKind::Initial => {}
+                }
+                match f.epistemic {
+                    EpistemicStatus::SourceSupportedClaim => {
+                        ops.insert("ep_source_supported".to_owned());
+                    }
+                    EpistemicStatus::ConflictingClaims => {
+                        ops.insert("ep_conflicting".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &bid in &needed_belief_ids {
+            if let Some(b) = belief_by_id.get(&bid)
+                && b.about_belief_id.is_some()
+            {
+                ops.insert("del_nested_belief".to_owned());
+            }
+        }
+        for s in &self.info_trace {
+            if !needed_info_steps.contains(&s.step) {
+                continue;
+            }
+            ops.insert("csp_info_gain".to_owned());
+            if s.role == InfoStepRole::Contradiction || !s.unsat_core_steps.is_empty() {
+                ops.insert("csp_unsat_core".to_owned());
+            }
+            if s.target_variable.is_some() || !s.optimal_next_queries.is_empty() {
+                ops.insert("csp_target_eig".to_owned());
+            }
+        }
+        let mut ss_buf = Vec::with_capacity(ops.len() * 16);
+        for op in &ops {
+            push_str_len(&mut ss_buf, op);
+        }
+        let solution_strategy_hash = xxh3_64(&ss_buf);
+
+        let total_events = self.events.len() as u32;
+        let minimal_events = min_events.len() as u32;
+        MinimalReasoningFingerprints {
+            minimal_dep_graph_hash,
+            minimal_supporting_facts_hash,
+            solution_strategy_hash,
+            total_events,
+            minimal_events,
+            irrelevant_events: total_events.saturating_sub(minimal_events),
+            total_facts: self.facts.len() as u32,
+            minimal_facts: needed_fact_ids.len() as u32,
+            minimal_supporting_facts: support_fact_ids.len() as u32,
+            causal_depth,
         }
     }
 
@@ -2637,4 +3412,238 @@ fn parse_hints(v: &JsonVal) -> Result<DescriptiveHints, String> {
         ambiguity_tags: req_str_vec(v, "ambiguity_tags")?,
         notes: req_str_vec(v, "notes")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ent(id: u32, kind: &str, name: &str) -> EntityNode {
+        EntityNode {
+            id,
+            kind: kind.to_owned(),
+            anchor: AnchorMode::Anchored,
+            canonical: name.to_owned(),
+            aliases: Vec::new(),
+            external_ref: None,
+        }
+    }
+
+    fn mk_owner_fact(id: u32, obj: u32, holder: u32, vf: i64, vu: Option<i64>, sup: Option<u32>, rev: RevisionKind) -> FactRec {
+        FactRec {
+            id,
+            predicate: "owner".to_owned(),
+            subject: obj,
+            args: vec![("holder".to_owned(), SemanticValue::Entity(holder))],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            tense: Tense::Past,
+            evidentiality: Evidentiality::Direct,
+            epistemic: EpistemicStatus::SyntheticWorldTruth,
+            source_reliability: SourceReliability::SyntheticOracle,
+            source_id: None,
+            bitemporal: BitemporalSpan {
+                valid_from: Some(TimePoint::Step(vf)),
+                valid_until: vu.map(TimePoint::Step),
+                recorded_from: Some(TimePoint::Step(vf)),
+                recorded_until: None,
+                supersedes_fact_id: sup,
+                revision_kind: rev,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_transfer(id: u32, step: i64, agent: u32, recip: u32, obj: u32, commits: bool, closed: Vec<u32>, added: Vec<u32>) -> EventRec {
+        EventRec {
+            id,
+            step,
+            relation: "transfer".to_owned(),
+            roles: vec![
+                ("agent".to_owned(), SemanticValue::Entity(agent)),
+                ("recipient".to_owned(), SemanticValue::Entity(recip)),
+                ("theme".to_owned(), SemanticValue::Entity(obj)),
+            ],
+            polarity: if commits { Polarity::Positive } else { Polarity::Negative },
+            modality: Modality::Actual,
+            tense: Tense::Past,
+            evidentiality: Evidentiality::Direct,
+            epistemic: EpistemicStatus::SyntheticWorldTruth,
+            source_reliability: SourceReliability::SyntheticOracle,
+            visibility: VisibilitySpec::Global,
+            commits_world_state: commits,
+            added_fact_ids: added,
+            closed_fact_ids: closed,
+            unchanged_entity_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn minimal_reasoning_fingerprints_distractor_invariance_and_strategy_collapse() {
+        let base_facts = vec![
+            mk_owner_fact(1, 3, 0, 0, Some(1), None, RevisionKind::Initial),
+            mk_owner_fact(2, 3, 1, 1, Some(2), Some(1), RevisionKind::WorldUpdate),
+            mk_owner_fact(3, 3, 2, 2, None, Some(2), RevisionKind::WorldUpdate),
+        ];
+        let base = WorldEpisode {
+            schema_version: WORLD_EPISODE_SCHEMA_VERSION,
+            episode_id: 1,
+            episode_group_id: 1,
+            producer: "lexq".to_owned(),
+            domain_id: "lexq.world.compositional".to_owned(),
+            compound_tags: vec!["transfer".to_owned()],
+            entities: vec![
+                mk_ent(0, "person", "Alice"),
+                mk_ent(1, "person", "Bob"),
+                mk_ent(2, "person", "Clara"),
+                mk_ent(3, "object", "book"),
+            ],
+            facts: base_facts.clone(),
+            events: vec![
+                mk_transfer(10, 1, 0, 1, 3, true, vec![1], vec![2]),
+                mk_transfer(11, 2, 1, 2, 3, true, vec![2], vec![3]),
+            ],
+            observations: Vec::new(),
+            beliefs: Vec::new(),
+            info_trace: Vec::new(),
+            surfaces: Vec::new(),
+            queries: vec![EpisodeQuery {
+                query_id: "q_final".to_owned(),
+                kind: QueryKind::FinalState,
+                question_en: "Who owns the book?".to_owned(),
+                question_tr: None,
+                expected_facts: vec![base_facts[2].clone()],
+                expected_answer: Some("Clara".to_owned()),
+                expected_best_query_id: None,
+            }],
+            contrasts: Vec::new(),
+            descriptive_hints: DescriptiveHints::default(),
+            domain_ext: None,
+        };
+
+        let mut noisy = base.clone();
+        noisy.entities.push(mk_ent(90, "object", "lamp"));
+        noisy.entities.push(mk_ent(91, "location", "garden"));
+        noisy.entities.push(mk_ent(92, "location", "attic"));
+        noisy.facts.push(FactRec {
+            id: 900,
+            predicate: "at_location".to_owned(),
+            subject: 90,
+            args: vec![("place".to_owned(), SemanticValue::Entity(91))],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            tense: Tense::Past,
+            evidentiality: Evidentiality::Direct,
+            epistemic: EpistemicStatus::SyntheticWorldTruth,
+            source_reliability: SourceReliability::SyntheticOracle,
+            source_id: None,
+            bitemporal: BitemporalSpan::unbounded(RevisionKind::Initial),
+        });
+        noisy.facts.push(FactRec {
+            id: 901,
+            predicate: "at_location".to_owned(),
+            subject: 90,
+            args: vec![("place".to_owned(), SemanticValue::Entity(92))],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            tense: Tense::Past,
+            evidentiality: Evidentiality::Direct,
+            epistemic: EpistemicStatus::SyntheticWorldTruth,
+            source_reliability: SourceReliability::SyntheticOracle,
+            source_id: None,
+            bitemporal: BitemporalSpan::unbounded(RevisionKind::WorldUpdate),
+        });
+        noisy.facts.push(FactRec {
+            id: 902,
+            predicate: "reported_tag".to_owned(),
+            subject: 90,
+            args: vec![("label".to_owned(), SemanticValue::Str("source:x".to_owned()))],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            tense: Tense::Present,
+            evidentiality: Evidentiality::Reported,
+            epistemic: EpistemicStatus::SourceSupportedClaim,
+            source_reliability: SourceReliability::UnverifiedReport,
+            source_id: Some("source:x".to_owned()),
+            bitemporal: BitemporalSpan::unbounded(RevisionKind::Initial),
+        });
+        // Interleave 3 irrelevant events (move on lamp, non-commit transfer on lamp, another move on lamp)
+        noisy.events = vec![
+            EventRec {
+                id: 800,
+                step: 1,
+                relation: "move".to_owned(),
+                roles: vec![
+                    ("agent".to_owned(), SemanticValue::Entity(0)),
+                    ("theme".to_owned(), SemanticValue::Entity(90)),
+                    ("from".to_owned(), SemanticValue::Entity(91)),
+                    ("to".to_owned(), SemanticValue::Entity(92)),
+                ],
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                tense: Tense::Past,
+                evidentiality: Evidentiality::Direct,
+                epistemic: EpistemicStatus::SyntheticWorldTruth,
+                source_reliability: SourceReliability::SyntheticOracle,
+                visibility: VisibilitySpec::Global,
+                commits_world_state: true,
+                added_fact_ids: vec![901],
+                closed_fact_ids: vec![900],
+                unchanged_entity_ids: Vec::new(),
+            },
+            mk_transfer(10, 2, 0, 1, 3, true, vec![1], vec![2]),
+            mk_transfer(801, 3, 0, 2, 90, false, Vec::new(), Vec::new()),
+            mk_transfer(11, 4, 1, 2, 3, true, vec![2], vec![3]),
+            EventRec {
+                id: 802,
+                step: 5,
+                relation: "move".to_owned(),
+                roles: vec![
+                    ("agent".to_owned(), SemanticValue::Entity(1)),
+                    ("theme".to_owned(), SemanticValue::Entity(90)),
+                    ("from".to_owned(), SemanticValue::Entity(92)),
+                    ("to".to_owned(), SemanticValue::Entity(91)),
+                ],
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                tense: Tense::Past,
+                evidentiality: Evidentiality::Direct,
+                epistemic: EpistemicStatus::SyntheticWorldTruth,
+                source_reliability: SourceReliability::SyntheticOracle,
+                visibility: VisibilitySpec::Global,
+                commits_world_state: true,
+                added_fact_ids: vec![900],
+                closed_fact_ids: vec![901],
+                unchanged_entity_ids: Vec::new(),
+            },
+        ];
+
+        let base_sf = base.structural_fingerprints();
+        let noisy_sf = noisy.structural_fingerprints();
+        assert_ne!(base_sf.full_structural_hash, noisy_sf.full_structural_hash);
+
+        let base_mr = base.minimal_reasoning_fingerprints();
+        let noisy_mr = noisy.minimal_reasoning_fingerprints();
+        assert_eq!(base_mr.minimal_dep_graph_hash, noisy_mr.minimal_dep_graph_hash);
+        assert_eq!(base_mr.minimal_supporting_facts_hash, noisy_mr.minimal_supporting_facts_hash);
+        assert_eq!(base_mr.solution_strategy_hash, noisy_mr.solution_strategy_hash);
+        assert_eq!(base_mr.minimal_events, 2);
+        assert_eq!(base_mr.irrelevant_events, 0);
+        assert_eq!(noisy_mr.total_events, 5);
+        assert_eq!(noisy_mr.minimal_events, 2);
+        assert_eq!(noisy_mr.irrelevant_events, 3);
+        assert_eq!(base_mr.causal_depth, 2);
+        assert_eq!(noisy_mr.causal_depth, 2);
+
+        // Adding a real committing hop on the queried object MUST change minimal_dep_graph_hash
+        let mut longer = base.clone();
+        longer.facts[2].bitemporal.valid_until = Some(TimePoint::Step(3));
+        let f4 = mk_owner_fact(4, 3, 0, 3, None, Some(3), RevisionKind::WorldUpdate);
+        longer.facts.push(f4.clone());
+        longer.events.push(mk_transfer(12, 3, 2, 0, 3, true, vec![3], vec![4]));
+        longer.queries[0].expected_facts = vec![f4];
+        let longer_mr = longer.minimal_reasoning_fingerprints();
+        assert_ne!(base_mr.minimal_dep_graph_hash, longer_mr.minimal_dep_graph_hash);
+        assert_eq!(longer_mr.causal_depth, 3);
+    }
 }

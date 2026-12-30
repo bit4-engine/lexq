@@ -387,3 +387,62 @@ fn compositional_world_multi_phenomenon_and_large_compound_ood() {
         rep.train_compound_sigs + rep.eval_compound_sigs
     );
 }
+
+#[test]
+fn compositional_world_step_scaling_and_minimal_dep_graph() {
+    let mut avg_depths = Vec::new();
+    for (lo, hi) in [(2usize, 6usize), (7, 12), (13, 24)] {
+        let eps = generate_episode_batch(
+            &EpisodeGenConfig {
+                seed: 31415,
+                count: 30,
+                families: vec![EpisodeFamily::CompositionalWorld],
+                include_contrasts: false,
+                min_steps: Some(lo),
+                max_steps: Some(hi),
+                ..EpisodeGenConfig::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(eps.len(), 30);
+        let mut full_set = BTreeSet::new();
+        let mut min_dg_set = BTreeSet::new();
+        let mut strat_set = BTreeSet::new();
+        let mut depth_sum = 0u64;
+        for ep in &eps {
+            let audit = audit_world_episode(ep);
+            assert!(
+                audit.ok,
+                "step range {lo}..={hi} ep {} failed audit: {:?}",
+                ep.episode_id, audit.errors
+            );
+            full_set.insert(ep.structural_fingerprints().full_structural_hash);
+            let mr = ep.minimal_reasoning_fingerprints();
+            min_dg_set.insert(mr.minimal_dep_graph_hash);
+            strat_set.insert(mr.solution_strategy_hash);
+            depth_sum += mr.causal_depth as u64;
+        }
+        assert!(
+            min_dg_set.len() > 1,
+            "expected multiple minimal dep graphs for {lo}..={hi}"
+        );
+        assert!(
+            strat_set.len() <= min_dg_set.len(),
+            "solution strategies ({}) should not exceed minimal dep graphs ({})",
+            strat_set.len(),
+            min_dg_set.len()
+        );
+        assert!(
+            min_dg_set.len() <= full_set.len(),
+            "minimal dep graphs ({}) should not exceed full structural ({})",
+            min_dg_set.len(),
+            full_set.len()
+        );
+        avg_depths.push(depth_sum as f64 / eps.len() as f64);
+    }
+    assert!(
+        avg_depths[1] > avg_depths[0] && avg_depths[2] > avg_depths[1],
+        "expected avg causal depth to grow with step range: {avg_depths:?}"
+    );
+}
