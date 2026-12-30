@@ -32,6 +32,13 @@ Compound OOD guarantees: `train = 61 groups`, `eval_ood = 13 groups`, `group_ove
 
 ## 2. Quick-Start Python Integration
 
+> **Critical Wire Contract Note (`visibility["ids"]`):** When parsing `event["visibility"]` for private observation events (`kind == "agents"`), the entity-ID list field is **`"ids"`** (`{"kind": "agents", "ids": [0, 1]}`), **not** `"agents"` or `"entity_ids"`.
+>
+> ```python
+> vis = event["visibility"]
+> viewer_ids = vis["ids"] if vis["kind"] == "agents" else ([] if vis["kind"] == "hidden" else None)
+> ```
+
 ```python
 import lexq
 
@@ -43,7 +50,7 @@ with lexq.open_episode_shard("fixtures/world_episode_v1/all_families.lxep") as s
             raw_len = len(mv)
         ep = shard[i]  # 1:1 with JSONL (u64 IDs & i128/u128 rationals as decimal strings)
 
-# 2. Failure-driven curriculum generation (hard Train eval isolation enforced inside Rust)
+# 2. Failure-driven curriculum generation with orthogonal Stage 2D variance controls
 eps, report = lexq.generate_curriculum_episodes({
     "seed": 42,
     "count": 2000,
@@ -52,6 +59,16 @@ eps, report = lexq.generate_curriculum_episodes({
     "distractor_count": 2,
     "mix": {"targeted_ratio": 0.60, "exploration_ratio": 0.20, "replay_ratio": 0.20},
     "view_mask": "full",  # or surfaces_only | surfaces_and_spans | surfaces_and_outcomes | hide_events
+    "variance": {
+        "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref"],
+        "lexical_verb_diversity": True,
+        "emit_paraphrase_sibling": True,
+        "epistemic_rate": 0.5,
+        "allow_asymmetric_visibility": True,
+        "allow_reported_evidentiality": False,
+        "counterfactual_rate": 1.0,
+        "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+    },
     "failure_buckets": [
         {
             "bucket_id": "cond_d8",

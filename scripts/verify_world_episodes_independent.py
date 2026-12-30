@@ -158,8 +158,18 @@ def verify_episode_independently(ep: dict[str, Any], label: str) -> None:
             elif tk == "role":
                 assert tgt["event_id"] in ev_by_id
 
-    # 2. Orthogonal epistemic invariants
+    # 2. Orthogonal epistemic & visibility["ids"] wire invariants
     for ev in ep["events"]:
+        vis = ev.get("visibility", {"kind": "global"})
+        assert vis.get("kind") in ("global", "hidden", "agents"), f"{label}: bad visibility kind {vis}"
+        if vis["kind"] == "agents":
+            ids = vis.get("ids")
+            assert isinstance(ids, list) and len(ids) > 0, (
+                f"{label}: visibility.kind=='agents' must include non-empty 'ids' list: {vis}"
+            )
+            assert all(isinstance(eid, int) and eid in ent_ids for eid in ids), (
+                f"{label}: visibility.ids references unknown entity id: {vis}"
+            )
         if ev["commits_world_state"]:
             assert ev["polarity"] == "positive", f"{label}: committing negated event"
             assert ev["modality"] == "actual", f"{label}: committing non-actual event"
@@ -283,10 +293,33 @@ def verify_episode_independently(ep: dict[str, Any], label: str) -> None:
                             )
 
 
+def verify_counterfactual_surfaces(episodes: list[dict[str, Any]], label: str) -> int:
+    by_id = {ep["episode_id"]: ep for ep in episodes}
+    checked = 0
+    for ep in episodes:
+        for link in ep.get("contrasts", []):
+            if not link.get("preserves_meaning", True):
+                tid = link.get("target_episode_id")
+                if tid in by_id:
+                    other = by_id[tid]
+                    ep_surfs = {s["lang"]: s["text"] for s in ep["surfaces"]}
+                    ot_surfs = {s["lang"]: s["text"] for s in other["surfaces"]}
+                    common_langs = set(ep_surfs) & set(ot_surfs)
+                    if common_langs:
+                        for lang in common_langs:
+                            assert ep_surfs[lang] != ot_surfs[lang], (
+                                f"{label}: identical {lang} surface on non-meaning-preserving "
+                                f"contrast ({ep['episode_id']} <-> {tid}, kind={link['kind']})"
+                            )
+                        checked += 1
+    return checked
+
+
 def verify_pair(jsonl_path: Path, lxep_path: Path) -> int:
     hdr, idx_entries = parse_lxep_header_and_index(lxep_path)
     j_eps = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(j_eps) == hdr["episode_count"] == len(idx_entries), f"count mismatch: {jsonl_path} vs {lxep_path}"
+    decoded: list[dict[str, Any]] = []
     with lexq.open_episode_shard(lxep_path) as shard:
         assert len(shard) == len(j_eps)
         for i, jep in enumerate(j_eps):
@@ -295,6 +328,8 @@ def verify_pair(jsonl_path: Path, lxep_path: Path) -> int:
             assert bep["episode_id"] == idx_entries[i]["episode_id"]
             assert bep["episode_group_id"] == idx_entries[i]["episode_group_id"]
             verify_episode_independently(bep, f"{lxep_path.name}[{i}]")
+            decoded.append(bep)
+    verify_counterfactual_surfaces(decoded, lxep_path.name)
     return len(j_eps)
 
 
@@ -414,6 +449,42 @@ def main() -> int:
     for i, ep in enumerate(curr_eps):
         verify_episode_independently(ep, f"curriculum[{i}]")
         checked_total += 1
+    cf_pairs_checked = verify_counterfactual_surfaces(curr_eps, "curriculum")
+
+    # 4. Stage 2D orthogonal variance batch (all 5 styles, verbs, epistemic, counterfactuals)
+    s2d_eps, s2d_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 2027,
+            "count": 150,
+            "target_depth_min": 2,
+            "target_depth_max": 8,
+            "distractor_count": 2,
+            "mix": {"targeted_ratio": 0.4, "exploration_ratio": 0.4, "replay_ratio": 0.2},
+            "variance": {
+                "syntactic_styles": [
+                    "canonical",
+                    "passive",
+                    "inverted",
+                    "object_fronted",
+                    "pronoun_coref",
+                ],
+                "lexical_verb_diversity": True,
+                "epistemic_rate": 0.6,
+                "allow_asymmetric_visibility": True,
+                "allow_reported_evidentiality": True,
+                "counterfactual_rate": 1.0,
+                "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+                "emit_paraphrase_sibling": True,
+            },
+        }
+    )
+    assert len(s2d_eps) == 150 and s2d_rep["audit_failed"] == 0
+    assert s2d_rep["counterfactual_siblings"] > 0
+    assert s2d_rep["private_visibility_events"] > 0
+    for i, ep in enumerate(s2d_eps):
+        verify_episode_independently(ep, f"stage2d[{i}]")
+        checked_total += 1
+    cf_pairs_checked += verify_counterfactual_surfaces(s2d_eps, "stage2d")
 
     # Print verified summary + fixture SHA-256 manifest
     fixture_files = [
@@ -436,6 +507,9 @@ def main() -> int:
             {
                 "status": "INDEPENDENT_CROSS_VERIFY_OK",
                 "episodes_independently_verified": checked_total,
+                "counterfactual_surface_pairs_verified": cf_pairs_checked,
+                "stage2d_styles": s2d_rep["by_syntactic_style"],
+                "stage2d_private_visibility_events": s2d_rep["private_visibility_events"],
                 "thread_invariance_jsonl_sha256": j1,
                 "thread_invariance_lxep_sha256": b1,
                 "compound_ood_train_groups": len(tr_g),

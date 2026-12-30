@@ -251,6 +251,123 @@ impl CurriculumMixRatios {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SyntacticStyle {
+    Canonical,
+    Passive,
+    Inverted,
+    ObjectFronted,
+    PronounCoref,
+}
+
+impl SyntacticStyle {
+    pub const ALL: [SyntacticStyle; 5] = [
+        SyntacticStyle::Canonical,
+        SyntacticStyle::Passive,
+        SyntacticStyle::Inverted,
+        SyntacticStyle::ObjectFronted,
+        SyntacticStyle::PronounCoref,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SyntacticStyle::Canonical => "canonical",
+            SyntacticStyle::Passive => "passive",
+            SyntacticStyle::Inverted => "inverted",
+            SyntacticStyle::ObjectFronted => "object_fronted",
+            SyntacticStyle::PronounCoref => "pronoun_coref",
+        }
+    }
+
+    #[inline]
+    pub const fn style_tag(self) -> &'static str {
+        match self {
+            SyntacticStyle::Canonical => "active",
+            SyntacticStyle::Passive => "passive",
+            SyntacticStyle::Inverted => "inverted",
+            SyntacticStyle::ObjectFronted => "object_fronted",
+            SyntacticStyle::PronounCoref => "pronoun_coref",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "canonical" | "active" => Some(SyntacticStyle::Canonical),
+            "passive" | "edilgen" => Some(SyntacticStyle::Passive),
+            "inverted" | "devrik" => Some(SyntacticStyle::Inverted),
+            "object_fronted" | "obj_front" | "nesne_onde" => Some(SyntacticStyle::ObjectFronted),
+            "pronoun_coref" | "pronoun" | "coref" | "zamir" => Some(SyntacticStyle::PronounCoref),
+            _ => None,
+        }
+    }
+}
+
+/// Orthogonal Stage 2D variance controls separating syntactic/lexical surface diversity,
+/// epistemic/visibility complexity, and counterfactual twin generation.
+#[derive(Debug, Clone)]
+pub struct VarianceControls {
+    /// Allowed syntactic templates (empty defaults to `[SyntacticStyle::Canonical]`).
+    pub syntactic_styles: Vec<SyntacticStyle>,
+    /// Rotate across multiple EN/TR verb lexemes instead of a single fixed verb.
+    pub lexical_verb_diversity: bool,
+    /// Optional probability `[0, 1]` of switching an episode's style to `PronounCoref`.
+    pub pronoun_coref_rate: f64,
+    /// Emit a meaning-preserving `ContrastKind::Paraphrase` sibling in an alternate style.
+    pub emit_paraphrase_sibling: bool,
+    /// Probability `[0, 1]` of enabling epistemic complexity on an episode group.
+    pub epistemic_rate: f64,
+    /// Allow private `VisibilitySpec::Agents(ids)` (`{"kind":"agents","ids":[...]}`) overlays.
+    pub allow_asymmetric_visibility: bool,
+    /// Allow `Evidentiality::Reported` phrasing when epistemic overlay is active.
+    pub allow_reported_evidentiality: bool,
+    /// Allow optional bitemporal correction overlays on non-`ConditionalGate` worlds.
+    pub allow_bitemporal_overlay: bool,
+    /// Allow optional source-claim overlays on non-`ConditionalGate` worlds.
+    pub allow_source_claim_overlay: bool,
+    /// Probability `[0, 1]` of emitting a non-meaning-preserving counterfactual twin.
+    pub counterfactual_rate: f64,
+    /// Counterfactual mutation kinds (empty defaults to `[ContrastKind::PolarityFlip]`).
+    pub counterfactual_kinds: Vec<ContrastKind>,
+}
+
+impl Default for VarianceControls {
+    fn default() -> Self {
+        Self {
+            syntactic_styles: Vec::new(),
+            lexical_verb_diversity: false,
+            pronoun_coref_rate: 0.0,
+            emit_paraphrase_sibling: false,
+            epistemic_rate: 0.0,
+            allow_asymmetric_visibility: true,
+            allow_reported_evidentiality: false,
+            allow_bitemporal_overlay: false,
+            allow_source_claim_overlay: false,
+            counterfactual_rate: 1.0,
+            counterfactual_kinds: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RenderOpts {
+    style: SyntacticStyle,
+    lexical_verbs: bool,
+    verb_seed: usize,
+    reported: bool,
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        Self {
+            style: SyntacticStyle::Canonical,
+            lexical_verbs: false,
+            verb_seed: 0,
+            reported: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CurriculumSpec {
     pub seed: u64,
@@ -264,6 +381,7 @@ pub struct CurriculumSpec {
     pub failure_buckets: Vec<FailureBucket>,
     pub replay_buckets: Vec<FailureBucket>,
     pub include_contrasts: bool,
+    pub variance: VarianceControls,
     pub view_mask: EpisodeViewMask,
     pub split_mode: EpisodeSplitMode,
     pub excluded_eval_group_ids: BTreeSet<u64>,
@@ -284,6 +402,7 @@ impl Default for CurriculumSpec {
             failure_buckets: Vec::new(),
             replay_buckets: Vec::new(),
             include_contrasts: true,
+            variance: VarianceControls::default(),
             view_mask: EpisodeViewMask::FULL,
             split_mode: EpisodeSplitMode::GroupRandom,
             excluded_eval_group_ids: BTreeSet::new(),
@@ -428,6 +547,63 @@ impl CurriculumSpec {
         if let Some(b) = v.get("include_contrasts").and_then(JsonVal::as_bool) {
             spec.include_contrasts = b;
         }
+        if let Some(vv) = v.get("variance") {
+            if let Some(arr) = vv.get("syntactic_styles").and_then(JsonVal::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let st = SyntacticStyle::parse(s)
+                            .ok_or_else(|| format!("unknown syntactic_style: {s}"))?;
+                        if !spec.variance.syntactic_styles.contains(&st) {
+                            spec.variance.syntactic_styles.push(st);
+                        }
+                    }
+                }
+            }
+            if let Some(b) = vv.get("lexical_verb_diversity").and_then(JsonVal::as_bool) {
+                spec.variance.lexical_verb_diversity = b;
+            }
+            if let Some(x) = vv.get("pronoun_coref_rate").and_then(JsonVal::as_f64) {
+                spec.variance.pronoun_coref_rate = sanitize_unit(x);
+            }
+            if let Some(b) = vv.get("emit_paraphrase_sibling").and_then(JsonVal::as_bool) {
+                spec.variance.emit_paraphrase_sibling = b;
+            }
+            if let Some(x) = vv.get("epistemic_rate").and_then(JsonVal::as_f64) {
+                spec.variance.epistemic_rate = sanitize_unit(x);
+            }
+            if let Some(b) = vv.get("allow_asymmetric_visibility").and_then(JsonVal::as_bool) {
+                spec.variance.allow_asymmetric_visibility = b;
+            }
+            if let Some(b) = vv.get("allow_reported_evidentiality").and_then(JsonVal::as_bool) {
+                spec.variance.allow_reported_evidentiality = b;
+            }
+            if let Some(b) = vv.get("allow_bitemporal_overlay").and_then(JsonVal::as_bool) {
+                spec.variance.allow_bitemporal_overlay = b;
+            }
+            if let Some(b) = vv.get("allow_source_claim_overlay").and_then(JsonVal::as_bool) {
+                spec.variance.allow_source_claim_overlay = b;
+            }
+            if let Some(x) = vv.get("counterfactual_rate").and_then(JsonVal::as_f64) {
+                spec.variance.counterfactual_rate = sanitize_unit(x);
+            }
+            if let Some(arr) = vv.get("counterfactual_kinds").and_then(JsonVal::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let ck = ContrastKind::parse(s)
+                            .map_err(|_| format!("unknown counterfactual_kind: {s}"))?;
+                        if matches!(
+                            ck,
+                            ContrastKind::PolarityFlip
+                                | ContrastKind::ModalityFlip
+                                | ContrastKind::RoleSwap
+                        ) && !spec.variance.counterfactual_kinds.contains(&ck)
+                        {
+                            spec.variance.counterfactual_kinds.push(ck);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(s) = v.get("split_mode").and_then(JsonVal::as_str) {
             spec.split_mode = match s.trim().to_ascii_lowercase().as_str() {
                 "group" | "group_random" => EpisodeSplitMode::GroupRandom,
@@ -472,6 +648,10 @@ pub struct CurriculumBatchReport {
     pub by_bucket_targeted: BTreeMap<String, usize>,
     pub by_bucket_replay: BTreeMap<String, usize>,
     pub by_depth: BTreeMap<usize, usize>,
+    pub by_syntactic_style: BTreeMap<String, usize>,
+    pub counterfactual_siblings: usize,
+    pub paraphrase_siblings: usize,
+    pub private_visibility_events: usize,
 }
 
 impl CurriculumBatchReport {
@@ -546,7 +726,21 @@ impl CurriculumBatchReport {
             out.push(':');
             out.push_str(&v.to_string());
         }
-        out.push_str("}}");
+        out.push_str("},\"by_syntactic_style\":{");
+        for (i, (k, v)) in self.by_syntactic_style.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, k);
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str(&format!(
+            "}},\"counterfactual_siblings\":{},\"paraphrase_siblings\":{},\"private_visibility_events\":{}}}",
+            self.counterfactual_siblings,
+            self.paraphrase_siblings,
+            self.private_visibility_events,
+        ));
         out
     }
 }
@@ -1414,6 +1608,306 @@ pub fn build_dag_sim_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_swap_sentence(
+    step_num: i64,
+    ue: &str,
+    ve: &str,
+    ut: &str,
+    vt: &str,
+    viewers: Option<(&str, &str)>,
+    pol: Polarity,
+    modality: Modality,
+    opts: RenderOpts,
+    step_idx: usize,
+) -> (String, String, Option<(&'static str, &'static str)>) {
+    const EN_VERBS: [(&str, &str, &str); 5] = [
+        ("swapped", "swap", "swapped"),
+        ("traded", "trade", "traded"),
+        ("exchanged", "exchange", "exchanged"),
+        ("switched", "switch", "switched"),
+        ("bartered", "barter", "bartered"),
+    ];
+    const TR_VERBS: [(&str, &str, &str, &str, &str, &str, &str); 5] = [
+        ("takas etti", "takas etmedi", "takas edildi", "takas edilmedi", "takas etmeyi planladı", "takas edebilir", "takas edilmesi planlandı"),
+        ("değiş tokuş yaptı", "değiş tokuş yapmadı", "değiş tokuş yapıldı", "değiş tokuş yapılmadı", "değiş tokuş yapmayı planladı", "değiş tokuş yapabilir", "değiş tokuş yapılması planlandı"),
+        ("karşılıklı değiştirdi", "karşılıklı değiştirmedi", "karşılıklı değiştirildi", "karşılıklı değiştirilmedi", "karşılıklı değiştirmeyi planladı", "karşılıklı değiştirebilir", "karşılıklı değiştirilmesi planlandı"),
+        ("birbirine devretti", "birbirine devretmedi", "birbirine devredildi", "birbirine devredilmedi", "birbirine devretmeyi planladı", "birbirine devredebilir", "birbirine devredilmesi planlandı"),
+        ("karşılıklı aktardı", "karşılıklı aktarmadı", "karşılıklı aktarıldı", "karşılıklı aktarılmadı", "karşılıklı aktarmayı planladı", "karşılıklı aktarabilir", "karşılıklı aktarılması planlandı"),
+    ];
+    let vi = if opts.lexical_verbs {
+        (opts.verb_seed.wrapping_add(step_idx)) % EN_VERBS.len()
+    } else {
+        0
+    };
+    let (v_past, v_base, v_pp) = EN_VERBS[vi];
+    let (t_act, t_neg, t_pas, t_pas_neg, t_plan, t_hyp, t_pas_plan) = TR_VERBS[vi];
+
+    let is_neg = pol == Polarity::Negative;
+    let is_plan = modality == Modality::Planned;
+    let is_hyp = modality == Modality::Hypothetical;
+    let is_poss = modality == Modality::Possible;
+
+    let (en_act, en_pas, tr_act, tr_pas) = if is_neg {
+        (
+            format!("did not {v_base}"),
+            format!("were not {v_pp}"),
+            t_neg,
+            t_pas_neg,
+        )
+    } else if is_plan {
+        (
+            format!("planned to {v_base}"),
+            format!("were scheduled to be {v_pp}"),
+            t_plan,
+            t_pas_plan,
+        )
+    } else if is_hyp {
+        (
+            format!("might {v_base}"),
+            format!("might be {v_pp}"),
+            t_hyp,
+            t_hyp,
+        )
+    } else if is_poss {
+        (
+            format!("could possibly {v_base}"),
+            format!("could possibly be {v_pp}"),
+            t_hyp,
+            t_hyp,
+        )
+    } else {
+        (v_past.to_owned(), format!("were {v_pp}"), t_act, t_pas)
+    };
+
+    let (en_body, tr_body, pronoun_pair) = match opts.style {
+        SyntacticStyle::Canonical => (
+            format!("{ue} and {ve} {en_act} the items they were holding."),
+            format!("{ut} ile {vt} ellerindeki nesneleri {tr_act}."),
+            None,
+        ),
+        SyntacticStyle::Passive => (
+            format!("the items held by {ue} and {ve} {en_pas}."),
+            format!("{ut} ile {vt}'nin ellerindeki nesneler {tr_pas}."),
+            None,
+        ),
+        SyntacticStyle::Inverted => (
+            format!("{} the items held by {ue} and {ve}.", en_pas),
+            format!("{tr_pas} {ut} ile {vt}'nin ellerindeki nesneler."),
+            None,
+        ),
+        SyntacticStyle::ObjectFronted => (
+            format!("the items that {ue} and {ve} carried {en_pas}."),
+            format!("ellerindeki nesneleri {ut} ile {vt} {tr_act}."),
+            None,
+        ),
+        SyntacticStyle::PronounCoref => (
+            format!("{ue} met {ve}, and the two of them {en_act} what they held."),
+            format!("{ut} {vt} ile karşılaştı; ikisi ellerindekileri {tr_act}."),
+            Some(("the two of them", "ikisi")),
+        ),
+    };
+
+    let mut en_s = if let Some((vn_en, _)) = viewers {
+        format!("At step {step_num}, privately seen only by {vn_en}, {en_body}")
+    } else {
+        format!("At step {step_num}, {en_body}")
+    };
+    let mut tr_s = if let Some((_, vn_tr)) = viewers {
+        format!("{step_num}. adımda yalnızca {vn_tr} görürken {tr_body}")
+    } else {
+        format!("{step_num}. adımda {tr_body}")
+    };
+    if opts.reported {
+        en_s = format!("According to a report, {en_s}");
+        tr_s = format!("Bir rapora göre {tr_s}");
+    }
+    (en_s, tr_s, pronoun_pair)
+}
+
+fn render_join_sentence(
+    step_num: i64,
+    de: &str,
+    dt: &str,
+    me: &str,
+    mt: &str,
+    opts: RenderOpts,
+    step_idx: usize,
+) -> (String, String, Option<(&'static str, &'static str)>) {
+    const EN_J: [(&str, &str); 4] = [
+        ("handed", "was handed"),
+        ("passed", "was passed"),
+        ("transferred", "was transferred"),
+        ("gave", "was given"),
+    ];
+    const TR_J: [(&str, &str); 4] = [
+        ("verdi", "verildi"),
+        ("aktardı", "aktarıldı"),
+        ("devretti", "devredildi"),
+        ("iletti", "iletildi"),
+    ];
+    let vi = if opts.lexical_verbs {
+        (opts.verb_seed.wrapping_add(step_idx)) % EN_J.len()
+    } else {
+        0
+    };
+    let (ej, ejp) = EN_J[vi];
+    let (tj, tjp) = TR_J[vi];
+    let (en_b, tr_b, pr) = match opts.style {
+        SyntacticStyle::Canonical => (
+            format!("{de} {ej} their current item to whoever was holding the {me}."),
+            format!("{dt} elindeki nesneyi o anda {mt}'ı tutan kişiye {tj}."),
+            None,
+        ),
+        SyntacticStyle::Passive => (
+            format!("{de}'s current item {ejp} to whoever held the {me}."),
+            format!("{dt}'nin elindeki nesne o anda {mt}'ı tutan kişiye {tjp}."),
+            None,
+        ),
+        SyntacticStyle::Inverted => (
+            format!("to whoever held the {me}, {de}'s current item {ejp}."),
+            format!("{tjp} o anda {mt}'ı tutan kişiye {dt}'nin elindeki nesne."),
+            None,
+        ),
+        SyntacticStyle::ObjectFronted => (
+            format!("their current item {de} {ej} to whoever held the {me}."),
+            format!("elindeki nesneyi {dt} o anda {mt}'ı tutan kişiye {tj}."),
+            None,
+        ),
+        SyntacticStyle::PronounCoref => (
+            format!("whoever held the {me} waited while {de} {ej} it over to them."),
+            format!("{dt} elindeki nesneyi aldı; onu o anda {mt}'ı tutan kişiye {tj}."),
+            Some(("them", "onu")),
+        ),
+    };
+    let mut en_s = format!("At step {step_num}, {en_b}");
+    let mut tr_s = format!("{step_num}. adımda {tr_b}");
+    if opts.reported {
+        en_s = format!("According to a report, {en_s}");
+        tr_s = format!("Bir rapora göre {tr_s}");
+    }
+    (en_s, tr_s, pr)
+}
+
+fn render_cond_transition_sentence(
+    step_num: i64,
+    ge: &str,
+    gt: &str,
+    exp: u32,
+    nxt: u32,
+    opts: RenderOpts,
+    step_idx: usize,
+) -> (String, String, Option<(&'static str, &'static str)>) {
+    const EN_C: [(&str, &str); 4] = [
+        ("advance it to", "be advanced to"),
+        ("move it to", "be moved to"),
+        ("promote it to", "be promoted to"),
+        ("update it to", "be updated to"),
+    ];
+    const TR_C: [(&str, &str); 4] = [
+        ("geçir", "geçirilsin"),
+        ("taşı", "taşınsın"),
+        ("yükselt", "yükseltilsin"),
+        ("güncelle", "güncellensin"),
+    ];
+    let vi = if opts.lexical_verbs {
+        (opts.verb_seed.wrapping_add(step_idx)) % EN_C.len()
+    } else {
+        0
+    };
+    let (ec, ecp) = EN_C[vi];
+    let (tc, tcp) = TR_C[vi];
+    let (en_s, tr_s, pr) = match opts.style {
+        SyntacticStyle::Canonical => (
+            format!("At step {step_num}, if the {ge} is at level {exp}, {ec} level {nxt}; otherwise leave it unchanged."),
+            format!("{step_num}. adımda {gt} seviye {exp} durumundaysa seviye {nxt} durumuna {tc}, değilse değiştirme."),
+            None,
+        ),
+        SyntacticStyle::Passive => (
+            format!("At step {step_num}, if the {ge} is at level {exp}, it shall {ecp} level {nxt}; otherwise it stays unchanged."),
+            format!("{step_num}. adımda {gt} seviye {exp} durumundaysa seviye {nxt} durumuna {tcp}, değilse sabit kalsın."),
+            None,
+        ),
+        SyntacticStyle::Inverted => (
+            format!("Level {nxt} is reached at step {step_num} only if the {ge} is at level {exp}; otherwise no change occurs."),
+            format!("Seviye {nxt} durumuna {tcp} {step_num}. adımda {gt} seviye {exp} durumundaysa, değilse sabit kalsın."),
+            None,
+        ),
+        SyntacticStyle::ObjectFronted => (
+            format!("The {ge}, if found at level {exp} at step {step_num}, shall {ecp} level {nxt}; otherwise it stays put."),
+            format!("Seviye {exp} koşulunda {gt} {step_num}. adımda seviye {nxt} durumuna {tcp}, değilse değişmesin."),
+            None,
+        ),
+        SyntacticStyle::PronounCoref => (
+            format!("At step {step_num}, the {ge} was checked: if it stood at level {exp}, {ec} level {nxt}; otherwise leave it unchanged."),
+            format!("{step_num}. adımda {gt} kontrol edildi: seviye {exp} durumundaysa onu seviye {nxt} durumuna {tc}, değilse bırak."),
+            Some(("it", "onu")),
+        ),
+    };
+    (en_s, tr_s, pr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cond_join_sentence(
+    step_num: i64,
+    gae: &str,
+    gbe: &str,
+    te: &str,
+    gat: &str,
+    gbt: &str,
+    tt: &str,
+    req_a: u32,
+    req_b: u32,
+    target_level: u32,
+    opts: RenderOpts,
+    step_idx: usize,
+) -> (String, String, Option<(&'static str, &'static str)>) {
+    const EN_U: [(&str, &str); 3] = [
+        ("unlock", "is unlocked to"),
+        ("open", "is opened to"),
+        ("activate", "is activated to"),
+    ];
+    const TR_U: [(&str, &str); 3] = [
+        ("aç", "açılsın"),
+        ("etkinleştir", "etkinleştirilsin"),
+        ("serbest bırak", "serbest bırakılsın"),
+    ];
+    let vi = if opts.lexical_verbs {
+        (opts.verb_seed.wrapping_add(step_idx)) % EN_U.len()
+    } else {
+        0
+    };
+    let (eu, eup) = EN_U[vi];
+    let (tu, tup) = TR_U[vi];
+    match opts.style {
+        SyntacticStyle::Canonical => (
+            format!("At step {step_num}, if the {gae} is at level {req_a} and the {gbe} is at level {req_b}, {eu} the {te} to level {target_level}; otherwise leave it locked."),
+            format!("{step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} durumundaysa {tt} kilidini seviye {target_level} olarak {tu}, değilse kilitli bırak."),
+            None,
+        ),
+        SyntacticStyle::Passive => (
+            format!("At step {step_num}, when the {gae} is at level {req_a} and the {gbe} is at level {req_b}, the {te} {eup} level {target_level}; otherwise it remains locked."),
+            format!("{step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} durumundaysa {tt} seviye {target_level} olarak {tup}, değilse kilitli kalsın."),
+            None,
+        ),
+        SyntacticStyle::Inverted => (
+            format!("Unlocked to level {target_level} at step {step_num} is the {te} only if the {gae} is at level {req_a} and the {gbe} is at level {req_b}; otherwise it stays locked."),
+            format!("Seviye {target_level} olarak {tup} {tt} {step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} ise, değilse kilitli kalsın."),
+            None,
+        ),
+        SyntacticStyle::ObjectFronted => (
+            format!("The {te} {eup} level {target_level} at step {step_num} only if the {gae} is at level {req_a} and the {gbe} is at level {req_b}; otherwise locked."),
+            format!("{tt} kilidini {step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} ise seviye {target_level} olarak {tu}, değilse kilitli bırak."),
+            None,
+        ),
+        SyntacticStyle::PronounCoref => (
+            format!("At step {step_num}, check the {gae} (level {req_a}) and the {gbe} (level {req_b}): if both match, {eu} the {te} to level {target_level}; otherwise leave it locked."),
+            format!("{step_num}. adımda {gat} ({req_a}) ve {gbt} ({req_b}) denetlendi: ikisi de uygunsa {tt} seviye {target_level} olarak {tu}, değilse onu kilitli bırak."),
+            Some(("both", "onu")),
+        ),
+    }
+}
+
 /// Realizes a [`DagSimPlan`] into a standard `WorldEpisode` v1 record and returns `(episode, step_to_event_id)`.
 pub fn realize_dag_plan(
     plan: &DagSimPlan,
@@ -1421,8 +1915,18 @@ pub fn realize_dag_plan(
     group_id: u64,
     contrasts: Vec<ContrastLink>,
 ) -> (WorldEpisode, BTreeMap<usize, u32>) {
+    realize_dag_plan_opts(plan, episode_id, group_id, contrasts, RenderOpts::default())
+}
+
+fn realize_dag_plan_opts(
+    plan: &DagSimPlan,
+    episode_id: u64,
+    group_id: u64,
+    contrasts: Vec<ContrastLink>,
+    opts: RenderOpts,
+) -> (WorldEpisode, BTreeMap<usize, u32>) {
     if plan.topology == TopologyKind::ConditionalGate {
-        return realize_conditional_gate_plan(plan, episode_id, group_id, contrasts);
+        return realize_conditional_gate_plan(plan, episode_id, group_id, contrasts, opts);
     }
     let mut entities: Vec<EntityNode> = Vec::with_capacity(plan.n_agents + plan.n_objects);
     for (i, &ai) in plan.actor_idxs.iter().enumerate() {
@@ -1634,7 +2138,11 @@ pub fn realize_dag_plan(
                     polarity: pol,
                     modality,
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: vis,
@@ -1714,29 +2222,40 @@ pub fn realize_dag_plan(
                 let ve = &entities[*v as usize].canonical;
                 let ut = &entities[*u as usize].aliases[0];
                 let vt = &entities[*v as usize].aliases[0];
-                let (en_s, tr_s) = if let Some(viewers) = asymmetric_viewers {
-                    let vn_en = viewers
+                let (vn_en, vn_tr): (String, String);
+                let viewers_pair = if let Some(viewers) = asymmetric_viewers {
+                    vn_en = viewers
                         .iter()
                         .map(|&id| entities[id as usize].canonical.as_str())
                         .collect::<Vec<_>>()
                         .join(" and ");
-                    let vn_tr = viewers
+                    vn_tr = viewers
                         .iter()
                         .map(|&id| entities[id as usize].aliases[0].as_str())
                         .collect::<Vec<_>>()
                         .join(" ve ");
-                    (
-                        format!("At step {step_num}, privately seen only by {vn_en}, {ue} and {ve} swapped the items they were holding."),
-                        format!("{step_num}. adımda yalnızca {vn_tr} görürken {ut} ile {vt} ellerindeki nesneleri takas etti."),
-                    )
+                    Some((vn_en.as_str(), vn_tr.as_str()))
                 } else {
-                    (
-                        format!("At step {step_num}, {ue} and {ve} swapped the items they were holding."),
-                        format!("{step_num}. adımda {ut} ile {vt} ellerindeki nesneleri takas etti."),
-                    )
+                    None
                 };
+                let (en_s, tr_s, pr) = render_swap_sentence(
+                    step_num,
+                    ue,
+                    ve,
+                    ut,
+                    vt,
+                    viewers_pair,
+                    pol,
+                    modality,
+                    opts,
+                    s_idx,
+                );
                 raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
                 raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                if let Some((pe, pt)) = pr {
+                    raw_spans_en.push((pe.to_owned(), SpanTarget::Entity(*u), MentionKind::Pronoun));
+                    raw_spans_tr.push((pt.to_owned(), SpanTarget::Entity(*u), MentionKind::Pronoun));
+                }
                 sents_en.push(en_s);
                 sents_tr.push(tr_s);
             }
@@ -1796,7 +2315,11 @@ pub fn realize_dag_plan(
                     polarity: Polarity::Positive,
                     modality: Modality::Actual,
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: VisibilitySpec::Global,
@@ -1809,10 +2332,22 @@ pub fn realize_dag_plan(
                 let dt = &entities[*donor as usize].aliases[0];
                 let me = &entities[(obj_base + *marker_obj) as usize].canonical;
                 let mt = &entities[(obj_base + *marker_obj) as usize].aliases[0];
-                let en_s = format!("At step {step_num}, {de} handed their current item to whoever was holding the {me}.");
-                let tr_s = format!("{step_num}. adımda {dt} elindeki nesneyi o anda {mt}'ı tutan kişiye verdi.");
+                let (en_s, tr_s, pr) =
+                    render_join_sentence(step_num, de, dt, me, mt, opts, s_idx);
                 raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
                 raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                if let Some((pe, pt)) = pr {
+                    raw_spans_en.push((
+                        pe.to_owned(),
+                        SpanTarget::Entity(marker_holder),
+                        MentionKind::Pronoun,
+                    ));
+                    raw_spans_tr.push((
+                        pt.to_owned(),
+                        SpanTarget::Entity(obj_base + *marker_obj),
+                        MentionKind::Pronoun,
+                    ));
+                }
                 sents_en.push(en_s);
                 sents_tr.push(tr_s);
             }
@@ -1867,7 +2402,11 @@ pub fn realize_dag_plan(
                     polarity: Polarity::Positive,
                     modality: Modality::Actual,
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: VisibilitySpec::Global,
@@ -1881,8 +2420,20 @@ pub fn realize_dag_plan(
                 let ve = &entities[*v as usize].canonical;
                 let ut = &entities[*u as usize].aliases[0];
                 let vt = &entities[*v as usize].aliases[0];
-                sents_en.push(format!("At step {step_num}, {ue} and {ve} swapped the items they were holding."));
-                sents_tr.push(format!("{step_num}. adımda {ut} ile {vt} ellerindeki nesneleri takas etti."));
+                let (en_s, tr_s, _) = render_swap_sentence(
+                    step_num,
+                    ue,
+                    ve,
+                    ut,
+                    vt,
+                    None,
+                    Polarity::Positive,
+                    Modality::Actual,
+                    opts,
+                    s_idx,
+                );
+                sents_en.push(en_s);
+                sents_tr.push(tr_s);
             }
             DagStep::DistractorNonCommit { u, v, pol, modality } => {
                 let ev_id = next_ev_id;
@@ -1899,7 +2450,11 @@ pub fn realize_dag_plan(
                     polarity: *pol,
                     modality: *modality,
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: VisibilitySpec::Global,
@@ -2145,14 +2700,22 @@ pub fn realize_dag_plan(
                 surface_id: "s_en".to_owned(),
                 lang: Lang::En,
                 text: text_en,
-                style_tags: vec!["dag_controlled".to_owned(), "non_shortcuttable".to_owned()],
+                style_tags: vec![
+                    "dag_controlled".to_owned(),
+                    "non_shortcuttable".to_owned(),
+                    opts.style.style_tag().to_owned(),
+                ],
                 spans: spans_en,
             },
             SurfaceRealization {
                 surface_id: "s_tr".to_owned(),
                 lang: Lang::Tr,
                 text: text_tr,
-                style_tags: vec!["dag_controlled".to_owned(), "non_shortcuttable".to_owned()],
+                style_tags: vec![
+                    "dag_controlled".to_owned(),
+                    "non_shortcuttable".to_owned(),
+                    opts.style.style_tag().to_owned(),
+                ],
                 spans: spans_tr,
             },
         ],
@@ -2209,6 +2772,7 @@ fn realize_conditional_gate_plan(
     episode_id: u64,
     group_id: u64,
     contrasts: Vec<ContrastLink>,
+    opts: RenderOpts,
 ) -> (WorldEpisode, BTreeMap<usize, u32>) {
     let mut entities: Vec<EntityNode> = Vec::with_capacity(plan.n_objects);
     for (i, (oidx, oe, ot)) in plan.obj_tuples.iter().enumerate() {
@@ -2327,7 +2891,11 @@ fn realize_conditional_gate_plan(
                     polarity: Polarity::Positive,
                     modality: if fires { Modality::Actual } else { Modality::Hypothetical },
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: VisibilitySpec::Global,
@@ -2340,10 +2908,21 @@ fn realize_conditional_gate_plan(
                 });
                 let ge = &entities[gi].canonical;
                 let gt = &entities[gi].aliases[0];
-                let en_s = format!("At step {step_num}, if the {ge} is at level {expected_level}, advance it to level {next_level}; otherwise leave it unchanged.");
-                let tr_s = format!("{step_num}. adımda {gt} seviye {expected_level} durumundaysa seviye {next_level} durumuna geçir, değilse değiştirme.");
+                let (en_s, tr_s, pr) = render_cond_transition_sentence(
+                    step_num,
+                    ge,
+                    gt,
+                    *expected_level,
+                    *next_level,
+                    opts,
+                    s_idx,
+                );
                 raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
                 raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                if let Some((pe, pt)) = pr {
+                    raw_spans_en.push((pe.to_owned(), SpanTarget::Entity(*gate_obj), MentionKind::Pronoun));
+                    raw_spans_tr.push((pt.to_owned(), SpanTarget::Entity(*gate_obj), MentionKind::Pronoun));
+                }
                 sents_en.push(en_s);
                 sents_tr.push(tr_s);
             }
@@ -2408,7 +2987,11 @@ fn realize_conditional_gate_plan(
                     polarity: Polarity::Positive,
                     modality: if fires { Modality::Actual } else { Modality::Hypothetical },
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: VisibilitySpec::Global,
@@ -2425,10 +3008,26 @@ fn realize_conditional_gate_plan(
                 let gat = &entities[ga].aliases[0];
                 let gbt = &entities[gb].aliases[0];
                 let tt = &entities[ti].aliases[0];
-                let en_s = format!("At step {step_num}, if the {gae} is at level {req_a} and the {gbe} is at level {req_b}, unlock the {te} to level {target_level}; otherwise leave it locked.");
-                let tr_s = format!("{step_num}. adımda {gat} seviye {req_a} ve {gbt} seviye {req_b} durumundaysa {tt} kilidini seviye {target_level} olarak aç, değilse kilitli bırak.");
+                let (en_s, tr_s, pr) = render_cond_join_sentence(
+                    step_num,
+                    gae,
+                    gbe,
+                    te,
+                    gat,
+                    gbt,
+                    tt,
+                    *req_a,
+                    *req_b,
+                    *target_level,
+                    opts,
+                    s_idx,
+                );
                 raw_spans_en.push((en_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
                 raw_spans_tr.push((tr_s.clone(), SpanTarget::Event(ev_id), MentionKind::Verbatim));
+                if let Some((pe, pt)) = pr {
+                    raw_spans_en.push((pe.to_owned(), SpanTarget::Entity(*gate_a), MentionKind::Pronoun));
+                    raw_spans_tr.push((pt.to_owned(), SpanTarget::Entity(*target_obj), MentionKind::Pronoun));
+                }
                 sents_en.push(en_s);
                 sents_tr.push(tr_s);
             }
@@ -2453,7 +3052,11 @@ fn realize_conditional_gate_plan(
                     polarity: Polarity::Positive,
                     modality: Modality::Hypothetical,
                     tense: Tense::Past,
-                    evidentiality: Evidentiality::Direct,
+                    evidentiality: if opts.reported {
+                        Evidentiality::Reported
+                    } else {
+                        Evidentiality::Direct
+                    },
                     epistemic: EpistemicStatus::SyntheticWorldTruth,
                     source_reliability: SourceReliability::SyntheticOracle,
                     visibility: VisibilitySpec::Global,
@@ -2506,14 +3109,22 @@ fn realize_conditional_gate_plan(
                 surface_id: "s_en".to_owned(),
                 lang: Lang::En,
                 text: text_en,
-                style_tags: vec!["dag_controlled".to_owned(), "conditional_gate".to_owned()],
+                style_tags: vec![
+                    "dag_controlled".to_owned(),
+                    "conditional_gate".to_owned(),
+                    opts.style.style_tag().to_owned(),
+                ],
                 spans: spans_en,
             },
             SurfaceRealization {
                 surface_id: "s_tr".to_owned(),
                 lang: Lang::Tr,
                 text: text_tr,
-                style_tags: vec!["dag_controlled".to_owned(), "conditional_gate".to_owned()],
+                style_tags: vec![
+                    "dag_controlled".to_owned(),
+                    "conditional_gate".to_owned(),
+                    opts.style.style_tag().to_owned(),
+                ],
                 spans: spans_tr,
             },
         ],
@@ -2549,15 +3160,131 @@ pub fn build_dag_first_world_group(
     base_ep_id: u64,
     rng: &mut SplitMix64,
 ) -> (Vec<WorldEpisode>, DagSimPlan) {
-    let plan = build_dag_sim_plan(topology, target_depth, distractor_count, extra_phenomena, rng);
-    let cf_id = base_ep_id.wrapping_add(1);
-    let first_swap_idx = plan
-        .steps
-        .iter()
-        .position(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
+    let var = VarianceControls {
+        counterfactual_rate: if include_contrasts { 1.0 } else { 0.0 },
+        ..VarianceControls::default()
+    };
+    build_dag_first_world_group_with_variance(
+        topology,
+        target_depth,
+        distractor_count,
+        extra_phenomena,
+        &var,
+        group_id,
+        base_ep_id,
+        rng,
+    )
+}
 
+/// Builds a DAG-first episode group with independent orthogonal Stage 2D variance controls
+/// (syntactic/lexical surface diversity, epistemic/visibility overlays, and counterfactual twins).
+#[allow(clippy::too_many_arguments)]
+pub fn build_dag_first_world_group_with_variance(
+    topology: TopologyKind,
+    target_depth: usize,
+    distractor_count: usize,
+    extra_phenomena: &[PhenomenonTag],
+    variance: &VarianceControls,
+    group_id: u64,
+    base_ep_id: u64,
+    rng: &mut SplitMix64,
+) -> (Vec<WorldEpisode>, DagSimPlan) {
+    let mut plan = build_dag_sim_plan(topology, target_depth, distractor_count, extra_phenomena, rng);
+
+    // 1. Syntactic/lexical axis (independent of epistemic and counterfactual axes)
+    let active_styles: &[SyntacticStyle] = if variance.syntactic_styles.is_empty() {
+        &[SyntacticStyle::Canonical]
+    } else {
+        &variance.syntactic_styles
+    };
+    let mut style = active_styles[rng.gen_range_usize(active_styles.len())];
+    let pr_rate = sanitize_unit(variance.pronoun_coref_rate);
+    if pr_rate > 0.0 && ((rng.next_u64() as f64) / (u64::MAX as f64)) < pr_rate {
+        style = SyntacticStyle::PronounCoref;
+    }
+    let verb_seed = rng.next_u64() as usize;
+
+    // 2. Epistemic axis (independent of syntactic and counterfactual axes)
+    let ep_rate = sanitize_unit(variance.epistemic_rate);
+    let enable_epistemic =
+        ep_rate > 0.0 && ((rng.next_u64() as f64) / (u64::MAX as f64)) < ep_rate;
+    let mut reported = false;
+    if enable_epistemic {
+        if variance.allow_asymmetric_visibility
+            && !matches!(
+                plan.topology,
+                TopologyKind::NestedEpistemic | TopologyKind::ConditionalGate
+            )
+            && let Some(last_swap) = plan
+                .steps
+                .iter_mut()
+                .rev()
+                .find(|s| matches!(s, DagStep::Swap { non_committing: None, asymmetric_viewers: None, .. }))
+            && let DagStep::Swap {
+                u,
+                v,
+                asymmetric_viewers,
+                ..
+            } = last_swap
+        {
+            *asymmetric_viewers = Some(vec![*u, *v]);
+        }
+        if variance.allow_reported_evidentiality {
+            reported = true;
+        }
+        if variance.allow_bitemporal_overlay
+            && plan.topology != TopologyKind::ConditionalGate
+            && !plan
+                .steps
+                .iter()
+                .any(|s| matches!(s, DagStep::BitemporalNote { .. }))
+        {
+            let wv = 10 + rng.gen_range_usize(20) as i64;
+            plan.steps.push(DagStep::BitemporalNote {
+                obj: 0,
+                wrong_val: wv,
+                right_val: wv + 1 + rng.gen_range_usize(10) as i64,
+                is_retraction: false,
+            });
+        }
+        if variance.allow_source_claim_overlay
+            && plan.topology != TopologyKind::ConditionalGate
+            && !plan
+                .steps
+                .iter()
+                .any(|s| matches!(s, DagStep::SourceClaimNote { .. }))
+        {
+            plan.steps.push(DagStep::SourceClaimNote {
+                obj: 0,
+                conflicting: rng.gen_bool(),
+            });
+        }
+    }
+
+    let opts = RenderOpts {
+        style,
+        lexical_verbs: variance.lexical_verb_diversity,
+        verb_seed,
+        reported,
+    };
+
+    // 3. Counterfactual & paraphrase sibling axes
+    let cf_rate = sanitize_unit(variance.counterfactual_rate);
+    let emit_cf = cf_rate > 0.0
+        && (cf_rate >= 1.0 || ((rng.next_u64() as f64) / (u64::MAX as f64)) < cf_rate);
+    let mut next_sib_id = base_ep_id.wrapping_add(1);
     let mut root_contrasts = Vec::new();
-    let cf_plan = if include_contrasts {
+
+    let cf_spec = if emit_cf {
+        let kinds: &[ContrastKind] = if variance.counterfactual_kinds.is_empty() {
+            &[ContrastKind::PolarityFlip]
+        } else {
+            &variance.counterfactual_kinds
+        };
+        let chosen_kind = kinds[rng.gen_range_usize(kinds.len())];
+        let cf_id = next_sib_id;
+        next_sib_id = next_sib_id.wrapping_add(1);
+
         if plan.topology == TopologyKind::ConditionalGate {
             if let Some(ci) = plan
                 .steps
@@ -2569,51 +3296,176 @@ pub fn build_dag_first_world_group(
                     *expected_level = 99;
                 }
                 p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                let (ck, axes) = match chosen_kind {
+                    ContrastKind::ModalityFlip => (
+                        ContrastKind::ModalityFlip,
+                        vec!["precondition".to_owned(), "modality".to_owned()],
+                    ),
+                    _ => (ContrastKind::PolarityFlip, vec!["precondition".to_owned()]),
+                };
                 root_contrasts.push(ContrastLink {
                     target_episode_id: cf_id,
-                    kind: ContrastKind::PolarityFlip,
-                    changed_axes: vec!["precondition".to_owned()],
+                    kind: ck,
+                    changed_axes: axes.clone(),
                     preserves_meaning: false,
                 });
-                Some(p2)
+                Some((cf_id, p2, ck, axes))
             } else {
                 None
             }
-        } else if let Some(si) = first_swap_idx {
-            let mut p2 = plan.clone();
-            if let DagStep::Swap { non_committing, .. } = &mut p2.steps[si] {
-                *non_committing = Some((Polarity::Negative, Modality::Actual));
-            }
-            p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
-            root_contrasts.push(ContrastLink {
-                target_episode_id: cf_id,
-                kind: ContrastKind::PolarityFlip,
-                changed_axes: vec!["polarity".to_owned()],
-                preserves_meaning: false,
-            });
-            Some(p2)
         } else {
-            None
+            let first_swap_idx = plan
+                .steps
+                .iter()
+                .position(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
+            let last_swap_idx = plan
+                .steps
+                .iter()
+                .rposition(|s| matches!(s, DagStep::Swap { non_committing: None, .. }));
+            let mut built = None;
+            if chosen_kind == ContrastKind::RoleSwap
+                && let Some(li) = last_swap_idx
+                && let DagStep::Swap { u, v, .. } = plan.steps[li]
+            {
+                let (lo, hi) = if matches!(
+                    plan.topology,
+                    TopologyKind::ForkJoin | TopologyKind::BranchingTree
+                ) {
+                    if u < 3 { (0u32, 3u32) } else { (3u32, 6u32) }
+                } else {
+                    (0u32, 4u32.min(plan.n_agents as u32))
+                };
+                if let Some(alt) = (lo..hi).find(|&a| a != u && a != v) {
+                    let mut p2 = plan.clone();
+                    if let DagStep::Swap { v: pv, .. } = &mut p2.steps[li] {
+                        *pv = alt;
+                    }
+                    p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                    let axes = vec!["agent_b".to_owned()];
+                    root_contrasts.push(ContrastLink {
+                        target_episode_id: cf_id,
+                        kind: ContrastKind::RoleSwap,
+                        changed_axes: axes.clone(),
+                        preserves_meaning: false,
+                    });
+                    built = Some((cf_id, p2, ContrastKind::RoleSwap, axes));
+                }
+            }
+            if built.is_none()
+                && let Some(si) = first_swap_idx
+            {
+                let mut p2 = plan.clone();
+                let (pol, modality, ck, axes) = match chosen_kind {
+                    ContrastKind::ModalityFlip => {
+                        let m = if rng.gen_bool() {
+                            Modality::Planned
+                        } else {
+                            Modality::Hypothetical
+                        };
+                        (
+                            Polarity::Positive,
+                            m,
+                            ContrastKind::ModalityFlip,
+                            vec!["modality".to_owned()],
+                        )
+                    }
+                    _ => (
+                        Polarity::Negative,
+                        Modality::Actual,
+                        ContrastKind::PolarityFlip,
+                        vec!["polarity".to_owned()],
+                    ),
+                };
+                if let DagStep::Swap { non_committing, .. } = &mut p2.steps[si] {
+                    *non_committing = Some((pol, modality));
+                }
+                p2.extra_phenomena.push(PhenomenonTag::CounterfactualSibling);
+                root_contrasts.push(ContrastLink {
+                    target_episode_id: cf_id,
+                    kind: ck,
+                    changed_axes: axes.clone(),
+                    preserves_meaning: false,
+                });
+                built = Some((cf_id, p2, ck, axes));
+            }
+            built
         }
     } else {
         None
     };
 
-    let (root, _) = realize_dag_plan(&plan, base_ep_id, group_id, root_contrasts);
+    let para_spec = if variance.emit_paraphrase_sibling {
+        let para_style = SyntacticStyle::ALL
+            .iter()
+            .copied()
+            .find(|&s| s != style)
+            .unwrap_or(SyntacticStyle::Passive);
+        let para_id = next_sib_id;
+        root_contrasts.push(ContrastLink {
+            target_episode_id: para_id,
+            kind: ContrastKind::Paraphrase,
+            changed_axes: vec!["surface_syntax".to_owned()],
+            preserves_meaning: true,
+        });
+        Some((para_id, para_style))
+    } else {
+        None
+    };
+
+    let (root, _) = realize_dag_plan_opts(&plan, base_ep_id, group_id, root_contrasts, opts);
+    let root_en = root.surfaces.iter().find(|s| s.lang == Lang::En).map(|s| s.text.clone());
+    let root_tr = root.surfaces.iter().find(|s| s.lang == Lang::Tr).map(|s| s.text.clone());
+
     let mut out = vec![root];
-    if let Some(p2) = cf_plan {
-        let (sib, _) = realize_dag_plan(
+    if let Some((cf_id, p2, ck, axes)) = cf_spec {
+        let (sib, _) = realize_dag_plan_opts(
             &p2,
             cf_id,
             group_id,
             vec![ContrastLink {
                 target_episode_id: base_ep_id,
-                kind: ContrastKind::PolarityFlip,
-                changed_axes: vec!["polarity".to_owned()],
+                kind: ck,
+                changed_axes: axes,
                 preserves_meaning: false,
             }],
+            opts,
         );
-        out.push(sib);
+        let sib_en = sib.surfaces.iter().find(|s| s.lang == Lang::En).map(|s| s.text.as_str());
+        let sib_tr = sib.surfaces.iter().find(|s| s.lang == Lang::Tr).map(|s| s.text.as_str());
+        debug_assert_ne!(
+            sib_en,
+            root_en.as_deref(),
+            "counterfactual sibling EN surface must differ from root"
+        );
+        debug_assert_ne!(
+            sib_tr,
+            root_tr.as_deref(),
+            "counterfactual sibling TR surface must differ from root"
+        );
+        if sib_en != root_en.as_deref() && sib_tr != root_tr.as_deref() {
+            out.push(sib);
+        }
+    }
+    if let Some((para_id, para_style)) = para_spec {
+        let para_opts = RenderOpts {
+            style: para_style,
+            lexical_verbs: true,
+            verb_seed: verb_seed.wrapping_add(1),
+            reported,
+        };
+        let (para, _) = realize_dag_plan_opts(
+            &plan,
+            para_id,
+            group_id,
+            vec![ContrastLink {
+                target_episode_id: base_ep_id,
+                kind: ContrastKind::Paraphrase,
+                changed_axes: vec!["surface_syntax".to_owned()],
+                preserves_meaning: true,
+            }],
+            para_opts,
+        );
+        out.push(para);
     }
     (out, plan)
 }
@@ -2925,12 +3777,16 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             spec.distractor_count
         };
 
-        let (group, _plan) = build_dag_first_world_group(
+        let mut group_var = spec.variance.clone();
+        if !contrasts {
+            group_var.counterfactual_rate = 0.0;
+        }
+        let (group, _plan) = build_dag_first_world_group_with_variance(
             topo,
             depth,
             d_count,
             &phenomena,
-            contrasts,
+            &group_var,
             group_id,
             next_ep_id,
             &mut rng,
@@ -2959,6 +3815,7 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             continue;
         }
 
+        let root_ep_id = next_ep_id;
         next_ep_id = next_ep_id.wrapping_add(group.len() as u64 + 1);
         for ep in group {
             let mr = ep.minimal_reasoning_fingerprints();
@@ -2972,6 +3829,33 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
             *report.by_topology.entry(topo.as_str().to_owned()).or_default() += 1;
             *report.by_bucket.entry(bucket_label.clone()).or_default() += 1;
             *report.by_depth.entry(depth).or_default() += 1;
+            if let Some(en_s) = ep.surfaces.iter().find(|s| s.lang == Lang::En) {
+                for st_tag in &en_s.style_tags {
+                    if matches!(
+                        st_tag.as_str(),
+                        "active" | "passive" | "inverted" | "object_fronted" | "pronoun_coref"
+                    ) {
+                        *report.by_syntactic_style.entry(st_tag.clone()).or_default() += 1;
+                        break;
+                    }
+                }
+            }
+            if ep.episode_id != root_ep_id {
+                if ep
+                    .contrasts
+                    .iter()
+                    .any(|c| c.kind == ContrastKind::Paraphrase && c.preserves_meaning)
+                {
+                    report.paraphrase_siblings += 1;
+                } else if ep.contrasts.iter().any(|c| !c.preserves_meaning) {
+                    report.counterfactual_siblings += 1;
+                }
+            }
+            report.private_visibility_events += ep
+                .events
+                .iter()
+                .filter(|ev| !matches!(ev.visibility, VisibilitySpec::Global))
+                .count();
             match arm {
                 0 => {
                     done_t += 1;

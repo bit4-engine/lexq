@@ -25,8 +25,8 @@ use lexq_gen::{
     write_episodes_jsonl_file,
 };
 use lexq_gen::curriculum::{
-    CurriculumMixRatios, CurriculumSpec, TopologyKind, build_dag_first_world_group,
-    generate_curriculum_episodes, verify_plan_minimality,
+    CurriculumMixRatios, CurriculumSpec, SyntacticStyle, TopologyKind,
+    build_dag_first_world_group, generate_curriculum_episodes, verify_plan_minimality,
 };
 use lexq_ingest::{IngestConfig, run_ingest};
 use lexq_verify::{
@@ -3296,7 +3296,7 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
 fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--seed N]",
+        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles s1,s2] [--lexical-verbs] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--seed N]",
     ) {
         return rc;
     }
@@ -3391,6 +3391,47 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
                 };
                 spec.split_mode = v;
                 i += 2;
+            }
+            "--syntactic-styles" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("missing --syntactic-styles");
+                    return ExitCode::from(2);
+                };
+                spec.variance.syntactic_styles.clear();
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some(st) = SyntacticStyle::parse(tok) else {
+                        eprintln!("invalid syntactic style: {tok}");
+                        return ExitCode::from(2);
+                    };
+                    if !spec.variance.syntactic_styles.contains(&st) {
+                        spec.variance.syntactic_styles.push(st);
+                    }
+                }
+                i += 2;
+            }
+            "--lexical-verbs" => {
+                spec.variance.lexical_verb_diversity = true;
+                i += 1;
+            }
+            "--epistemic-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --epistemic-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.epistemic_rate = v;
+                i += 2;
+            }
+            "--counterfactual-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --counterfactual-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.counterfactual_rate = v;
+                i += 2;
+            }
+            "--paraphrase" => {
+                spec.variance.emit_paraphrase_sibling = true;
+                i += 1;
             }
             "--out-dir" => {
                 let Some(v) = args.get(i + 1) else {

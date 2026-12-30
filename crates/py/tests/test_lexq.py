@@ -487,6 +487,53 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
     except ValueError:
         pass
 
+    # Stage 2D orthogonal variance controls: counterfactual twins must NEVER share EN/TR text
+    # and visibility.kind == "agents" must always expose non-empty visibility["ids"]
+    v_eps, v_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 2027,
+            "count": 60,
+            "target_depth_min": 3,
+            "target_depth_max": 5,
+            "distractor_count": 1,
+            "variance": {
+                "syntactic_styles": [
+                    "canonical",
+                    "passive",
+                    "inverted",
+                    "object_fronted",
+                    "pronoun_coref",
+                ],
+                "lexical_verb_diversity": True,
+                "epistemic_rate": 0.6,
+                "allow_asymmetric_visibility": True,
+                "counterfactual_rate": 1.0,
+                "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+                "emit_paraphrase_sibling": True,
+            },
+        }
+    )
+    assert v_rep["audit_failed"] == 0
+    assert v_rep["counterfactual_siblings"] > 0
+    assert v_rep["private_visibility_events"] > 0
+    assert len(v_rep["by_syntactic_style"]) >= 4
+    by_id = {ep["episode_id"]: ep for ep in v_eps}
+    saw_private = False
+    for ep in v_eps:
+        for ev in ep["events"]:
+            vis = ev["visibility"]
+            if vis["kind"] == "agents":
+                saw_private = True
+                assert isinstance(vis.get("ids"), list) and len(vis["ids"]) > 0
+        for link in ep["contrasts"]:
+            if not link["preserves_meaning"] and link["target_episode_id"] in by_id:
+                other = by_id[link["target_episode_id"]]
+                for lang in ("en", "tr"):
+                    t1 = next(s["text"] for s in ep["surfaces"] if s["lang"] == lang)
+                    t2 = next(s["text"] for s in other["surfaces"] if s["lang"] == lang)
+                    assert t1 != t2, f"identical {lang} counterfactual surface in Stage 2D!"
+    assert saw_private, "expected private visibility.agents events"
+
 
 if __name__ == "__main__":
     os.environ.setdefault(

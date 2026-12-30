@@ -416,3 +416,222 @@ fn hardening_edge_cases_nan_bounds_truthful_tags_and_determinism() {
     let b4 = p4.install(|| generate_episode_batch_parallel(&ep_cfg, false, None, None));
     assert_eq!(write_lxep_shard(&b1), write_lxep_shard(&b4));
 }
+
+#[test]
+fn counterfactual_siblings_never_share_surface_text_with_root() {
+    use lexq_core::episode::ContrastKind;
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{
+        SyntacticStyle, VarianceControls, build_dag_first_world_group_with_variance,
+    };
+
+    for &topo in &TopologyKind::ALL {
+        for &ck in &[
+            ContrastKind::PolarityFlip,
+            ContrastKind::ModalityFlip,
+            ContrastKind::RoleSwap,
+        ] {
+            for &style in &SyntacticStyle::ALL {
+                let mut rng = SplitMix64::from_coords(4242, topo as u32, ck as u64, style as u32);
+                let var = VarianceControls {
+                    syntactic_styles: vec![style],
+                    lexical_verb_diversity: true,
+                    epistemic_rate: 0.0,
+                    counterfactual_rate: 1.0,
+                    counterfactual_kinds: vec![ck],
+                    ..VarianceControls::default()
+                };
+                let (grp, _) = build_dag_first_world_group_with_variance(
+                    topo,
+                    4,
+                    1,
+                    &[],
+                    &var,
+                    1001,
+                    2001,
+                    &mut rng,
+                );
+                assert_eq!(
+                    grp.len(),
+                    2,
+                    "expected root + counterfactual sibling for topo={} ck={:?} style={:?}",
+                    topo.as_str(),
+                    ck,
+                    style
+                );
+                for ep in &grp {
+                    let audit = audit_world_episode(ep);
+                    assert!(
+                        audit.ok,
+                        "audit failed for topo={} ck={:?} style={:?}: {:?}",
+                        topo.as_str(),
+                        ck,
+                        style,
+                        audit.errors
+                    );
+                }
+                let r_en = grp[0].surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+                let s_en = grp[1].surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+                let r_tr = grp[0].surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap();
+                let s_tr = grp[1].surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap();
+                assert_ne!(
+                    r_en.text, s_en.text,
+                    "EN surface identical for counterfactual sibling: topo={} ck={:?} style={:?}",
+                    topo.as_str(),
+                    ck,
+                    style
+                );
+                assert_ne!(
+                    r_tr.text, s_tr.text,
+                    "TR surface identical for counterfactual sibling: topo={} ck={:?} style={:?}",
+                    topo.as_str(),
+                    ck,
+                    style
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn visibility_agents_json_uses_ids_key_and_roundtrips() {
+    use lexq_core::episode::WorldEpisode;
+    use lexq_gen::curriculum::{VarianceControls, build_dag_first_world_group_with_variance};
+
+    let mut rng = SplitMix64::from_coords(999, 1, 2, 3);
+    let var = VarianceControls {
+        epistemic_rate: 1.0,
+        allow_asymmetric_visibility: true,
+        counterfactual_rate: 0.0,
+        ..VarianceControls::default()
+    };
+    for topo in [TopologyKind::NestedEpistemic, TopologyKind::LinearChain] {
+        let (grp, _) =
+            build_dag_first_world_group_with_variance(topo, 4, 0, &[], &var, 11, 22, &mut rng);
+        let line = grp[0].to_jsonl_line();
+        assert!(
+            line.contains("\"visibility\":{\"kind\":\"agents\",\"ids\":["),
+            "expected visibility.ids wire key for {}: {line}",
+            topo.as_str()
+        );
+        assert!(
+            !line.contains("\"entity_ids\""),
+            "legacy/wrong entity_ids key must not appear"
+        );
+        let rt = WorldEpisode::from_jsonl_line(&line).expect("JSONL round-trip must succeed");
+        assert_eq!(rt, grp[0]);
+    }
+}
+
+#[test]
+fn orthogonal_stage2d_variance_axes_independent_control() {
+    use lexq_core::episode::ContrastKind;
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{SyntacticStyle, VarianceControls};
+
+    // Axis 1 only: syntactic + lexical + paraphrase sibling (epistemic=0, counterfactual=0)
+    let syn_spec = CurriculumSpec {
+        seed: 707,
+        count: 80,
+        topologies: vec![TopologyKind::LinearChain],
+        target_depth_min: 3,
+        target_depth_max: 4,
+        include_contrasts: true,
+        variance: VarianceControls {
+            syntactic_styles: SyntacticStyle::ALL.to_vec(),
+            lexical_verb_diversity: true,
+            emit_paraphrase_sibling: true,
+            epistemic_rate: 0.0,
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (syn_eps, syn_rep) = generate_curriculum_episodes(&syn_spec);
+    assert_eq!(syn_rep.audit_failed, 0);
+    assert_eq!(syn_rep.counterfactual_siblings, 0);
+    assert!(syn_rep.paraphrase_siblings > 0);
+    assert_eq!(syn_rep.private_visibility_events, 0);
+    assert_eq!(syn_rep.by_syntactic_style.len(), 5);
+    // Verify paraphrase sibling preserves gold answer while changing EN/TR text
+    let by_id: std::collections::BTreeMap<u64, &_> =
+        syn_eps.iter().map(|e| (e.episode_id, e)).collect();
+    for ep in &syn_eps {
+        for link in &ep.contrasts {
+            if link.kind == ContrastKind::Paraphrase
+                && link.preserves_meaning
+                && let Some(other) = by_id.get(&link.target_episode_id)
+            {
+                assert_eq!(ep.queries[0].expected_answer, other.queries[0].expected_answer);
+                let a_en = ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+                let b_en = other.surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+                assert_ne!(a_en.text, b_en.text);
+            }
+        }
+    }
+
+    // Axis 2 only: epistemic (canonical syntax, counterfactual=0)
+    let ep_spec = CurriculumSpec {
+        seed: 708,
+        count: 40,
+        topologies: vec![TopologyKind::LinearChain],
+        target_depth_min: 3,
+        target_depth_max: 4,
+        variance: VarianceControls {
+            syntactic_styles: vec![SyntacticStyle::Canonical],
+            epistemic_rate: 1.0,
+            allow_asymmetric_visibility: true,
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (_, ep_rep) = generate_curriculum_episodes(&ep_spec);
+    assert_eq!(ep_rep.audit_failed, 0);
+    assert_eq!(ep_rep.counterfactual_siblings, 0);
+    assert!(ep_rep.private_visibility_events > 0);
+    assert_eq!(ep_rep.by_syntactic_style.len(), 1);
+    assert!(ep_rep.by_syntactic_style.contains_key("active"));
+
+    // Axis 3 only: counterfactuals (canonical syntax, epistemic=0)
+    let cf_spec = CurriculumSpec {
+        seed: 709,
+        count: 60,
+        topologies: vec![TopologyKind::LinearChain],
+        target_depth_min: 3,
+        target_depth_max: 4,
+        variance: VarianceControls {
+            syntactic_styles: vec![SyntacticStyle::Canonical],
+            epistemic_rate: 0.0,
+            counterfactual_rate: 1.0,
+            counterfactual_kinds: vec![
+                ContrastKind::PolarityFlip,
+                ContrastKind::ModalityFlip,
+                ContrastKind::RoleSwap,
+            ],
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (cf_eps, cf_rep) = generate_curriculum_episodes(&cf_spec);
+    assert_eq!(cf_rep.audit_failed, 0);
+    assert!(cf_rep.counterfactual_siblings > 0);
+    assert_eq!(cf_rep.private_visibility_events, 0);
+    assert_eq!(cf_rep.by_syntactic_style.len(), 1);
+    let cf_by_id: std::collections::BTreeMap<u64, &_> =
+        cf_eps.iter().map(|e| (e.episode_id, e)).collect();
+    for ep in &cf_eps {
+        for link in &ep.contrasts {
+            if !link.preserves_meaning
+                && let Some(other) = cf_by_id.get(&link.target_episode_id)
+            {
+                let a_en = ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+                let b_en = other.surfaces.iter().find(|s| s.lang == Lang::En).unwrap();
+                let a_tr = ep.surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap();
+                let b_tr = other.surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap();
+                assert_ne!(a_en.text, b_en.text);
+                assert_ne!(a_tr.text, b_tr.text);
+            }
+        }
+    }
+}

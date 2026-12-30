@@ -55,7 +55,31 @@ with lexq.open_episode_shard("fixtures/world_episode_v1/all_families.lxep") as s
 
 ---
 
-## 3. Orthogonal Epistemic Separation
+## 3. Orthogonal Epistemic Separation & `visibility` Wire Contract
+
+### 3.1 `EventRec.visibility` Exact JSON Wire Contract
+Every `events[]` record encodes `visibility` as one of three exact tagged objects:
+
+```json
+{"kind": "global"}
+{"kind": "hidden"}
+{"kind": "agents", "ids": [0, 1]}
+```
+
+> [!IMPORTANT]
+> When `visibility.kind == "agents"`, the observer entity-ID array key is **`"ids"`** (array of `u32` IDs referencing `entities[].id`) — **never** `"agents"` or `"entity_ids"`.
+>
+> ```python
+> vis = event.get("visibility", {"kind": "global"})
+> if vis["kind"] == "agents":
+>     viewer_ids = list(vis["ids"])  # exact contract key: "ids"
+> elif vis["kind"] == "hidden":
+>     viewer_ids = []
+> else:
+>     viewer_ids = None  # globally visible
+> ```
+
+### 3.2 Orthogonal Epistemic Separation
 
 `EpistemicStatus` strictly separates:
 - `synthetic_world_truth`: closed-world ground truth authored by a simulator/CSP engine.
@@ -132,6 +156,30 @@ The Parametric Curriculum API (`lexq-cli episode-curriculum` / `lexq.generate_cu
   - Per-arm telemetry (`by_bucket_targeted`, `by_bucket_replay`, `max_single_bucket_share`) lets callers monitor bucket concentration directly.
 - **Hard eval-set isolation:** ALWAYS enforces `PackSplit::Train` split routing across **every** episode in a group (root + counterfactual sibling) AND rejects explicit `excluded_eval_group_ids` / `excluded_eval_compound_sigs`.
 - **Sanitization:** Non-finite (`NaN` / `±Inf`) or negative ratios/rates are safely sanitized without panicking.
+
+### 8.1 Orthogonal Stage 2D `variance` Controls
+Syntactic/lexical surface variance, epistemic/visibility complexity, and counterfactual twin generation are independently configurable via `spec.variance` (all optional; defaults preserve legacy behavior):
+
+```json
+{
+  "variance": {
+    "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref"],
+    "lexical_verb_diversity": true,
+    "pronoun_coref_rate": 0.2,
+    "emit_paraphrase_sibling": true,
+    "epistemic_rate": 0.5,
+    "allow_asymmetric_visibility": true,
+    "allow_reported_evidentiality": true,
+    "allow_bitemporal_overlay": false,
+    "allow_source_claim_overlay": false,
+    "counterfactual_rate": 1.0,
+    "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"]
+  }
+}
+```
+
+- **Counterfactual surface guarantee:** Every non-meaning-preserving counterfactual sibling (`preserves_meaning == false`) is guaranteed to have strictly distinct EN **and** TR surface text from its root (explicit negation for `polarity_flip`, planned/hypothetical phrasing for `modality_flip`, mutated agent/partner for `role_swap`).
+- **Telemetry:** `CurriculumBatchReport` exposes `by_syntactic_style`, `counterfactual_siblings`, `paraphrase_siblings`, and `private_visibility_events`.
 
 ---
 
