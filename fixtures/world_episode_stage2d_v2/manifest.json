@@ -20,6 +20,7 @@
       "lexical_verb_diversity": true,
       "opening_style_diversity": true,
       "multiword_entity_rate": 0.45,
+      "entity_name_overlap_rate": 0.15,
       "query_paraphrase_diversity": true,
       "epistemic_rate": 0.5,
       "allow_asymmetric_visibility": true,

@@ -3030,6 +3030,7 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
                 lexical_verb_diversity: true,
                 opening_style_diversity: true,
                 multiword_entity_rate: 0.45,
+                entity_name_overlap_rate: 0.15,
                 query_paraphrase_diversity: true,
                 epistemic_rate: 0.5,
                 allow_asymmetric_visibility: true,
@@ -3078,7 +3079,7 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
 
         let manifest = format!(
-            "{{\n  \"schema_version\": 1,\n  \"pack_version\": \"stage2d_v2\",\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"stage2d_curriculum_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap},\n  \"curriculum_spec\": {{\n    \"seed\": {seed},\n    \"count\": 160,\n    \"target_depth_min\": 2,\n    \"target_depth_max\": 6,\n    \"distractor_count\": 2,\n    \"mix\": {{\"targeted_ratio\": 0.0, \"exploration_ratio\": 1.0, \"replay_ratio\": 0.0}},\n    \"variance\": {{\n      \"syntactic_styles\": [\"canonical\", \"passive\", \"inverted\", \"object_fronted\", \"pronoun_coref\", \"pro_drop\"],\n      \"lexical_verb_diversity\": true,\n      \"opening_style_diversity\": true,\n      \"multiword_entity_rate\": 0.45,\n      \"query_paraphrase_diversity\": true,\n      \"epistemic_rate\": 0.5,\n      \"allow_asymmetric_visibility\": true,\n      \"bitemporal_note_rate\": 0.25,\n      \"external_report_rate\": 0.25,\n      \"evidential_prefix_rate\": 0.30,\n      \"counterfactual_rate\": 1.0,\n      \"counterfactual_kinds\": [\"polarity_flip\", \"modality_flip\", \"role_swap\"],\n      \"emit_paraphrase_sibling\": true,\n      \"emit_order_permutation_sibling\": true,\n      \"emit_equifinal_sibling\": true,\n      \"anti_recency_tail_swaps\": true\n    }}\n  }}\n}}\n",
+            "{{\n  \"schema_version\": 1,\n  \"pack_version\": \"stage2d_v2\",\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"stage2d_curriculum_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap},\n  \"curriculum_spec\": {{\n    \"seed\": {seed},\n    \"count\": 160,\n    \"target_depth_min\": 2,\n    \"target_depth_max\": 6,\n    \"distractor_count\": 2,\n    \"mix\": {{\"targeted_ratio\": 0.0, \"exploration_ratio\": 1.0, \"replay_ratio\": 0.0}},\n    \"variance\": {{\n      \"syntactic_styles\": [\"canonical\", \"passive\", \"inverted\", \"object_fronted\", \"pronoun_coref\", \"pro_drop\"],\n      \"lexical_verb_diversity\": true,\n      \"opening_style_diversity\": true,\n      \"multiword_entity_rate\": 0.45,\n      \"entity_name_overlap_rate\": 0.15,\n      \"query_paraphrase_diversity\": true,\n      \"epistemic_rate\": 0.5,\n      \"allow_asymmetric_visibility\": true,\n      \"bitemporal_note_rate\": 0.25,\n      \"external_report_rate\": 0.25,\n      \"evidential_prefix_rate\": 0.30,\n      \"counterfactual_rate\": 1.0,\n      \"counterfactual_kinds\": [\"polarity_flip\", \"modality_flip\", \"role_swap\"],\n      \"emit_paraphrase_sibling\": true,\n      \"emit_order_permutation_sibling\": true,\n      \"emit_equifinal_sibling\": true,\n      \"anti_recency_tail_swaps\": true\n    }}\n  }}\n}}\n",
             all_eps.len(),
             sample12.len(),
             s2d_eps.len(),
@@ -3632,6 +3633,14 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 spec.variance.multiword_entity_rate = v;
+                i += 2;
+            }
+            "--entity-overlap-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --entity-overlap-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.entity_name_overlap_rate = v;
                 i += 2;
             }
             "--query-diversity" => {

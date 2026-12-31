@@ -677,6 +677,11 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
     for ep in v2_eps:
         en = next(s["text"] for s in ep["surfaces"] if s["lang"] == "en")
         assert "was corrected from" not in en and "external report" not in en.lower() and "According to a report" not in en
+    mv_eps, _ = lexq.generate_curriculum_episodes({"seed": 2028, "count": 4, "view_mask": "surfaces_and_spans"})
+    for mep in mv_eps:
+        assert lexq.audit_episode(mep)["ok"] is True
+        assert any(sp["target"]["kind"] == "event" for sp in mep["surfaces"][0]["spans"])
+        assert any(sp["target"]["kind"] == "fact" for sp in mep["surfaces"][0]["spans"])
 
 
 if __name__ == "__main__":

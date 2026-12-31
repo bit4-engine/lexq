@@ -179,6 +179,7 @@ Syntactic/lexical surface variance, epistemic/visibility complexity, and counter
     "anti_recency_tail_swaps": true,
     "opening_style_diversity": true,
     "multiword_entity_rate": 0.45,
+    "entity_name_overlap_rate": 0.15,
     "query_paraphrase_diversity": true,
     "bitemporal_note_rate": 0.25,
     "external_report_rate": 0.25,
@@ -196,6 +197,9 @@ Syntactic/lexical surface variance, epistemic/visibility complexity, and counter
   - **Stage 2D v2 surface, entity, query & distractor parity controls (all optional with backward-compatible defaults):**
     - `opening_style_diversity`: rotates `step=0` initial `owner` and `gate_level` sentences across 6 agent-fronted & object-fronted/passive EN+TR styles, each emitting an explicit verbatim **`SpanTarget::Fact(fid)`** byte span (eliminates `". "` splitting on `"Dr. Selin"`).
     - `multiword_entity_rate`: per-entity probability (decoupled RNG stream) of titled 2-word actors (`Dr. Selin`, `Captain Burak` / `Kaptan Burak`, etc.) plus 1-word and 3-word objects with clean `tr_morph` case endings.
+    - `entity_name_overlap_rate`: independent per-secondary-object probability (default `0.0`) of intentionally reusing an earlier object's head noun/substring (e.g., `"wooden compass"` + `"carved wooden compass"`) for realistic disambiguation stress-testing; `0.0` guarantees zero substring or head-noun overlap within an episode.
+    - Full-text span coverage: every opening sentence, dynamic event sentence, **and** non-event note (`bitemporal_note`, `external_report`) emits verbatim `SpanTarget::Fact` / `Event` / `SourceEvidence` spans **plus** canonical/inflected `SpanTarget::Entity` spans. `audit_world_episode` validates masked `SURFACES_AND_SPANS` views without stripping span supervision.
+    - Diversified overlays: asymmetric visibility clauses, evidential prefixes, bitemporal corrections/retractions, and external reports each rotate across 3–4 EN/TR templates keyed by `lexical_verbs` & content/verb seed (preserving `order_perm` BoW identity).
     - `query_paraphrase_diversity`: rotates `final_state`, `agent_belief`, `bitemporal_as_of` (preserving exact numeric step tokens), and `epistemic_status` questions across 4–6 EN/TR paraphrases (`para_opts` keeps root `query_seed` so `surface_syntax` paraphrase siblings remain strictly orthogonal).
     - `bitemporal_note_rate`, `external_report_rate`, `evidential_prefix_rate`: explicit `Option<f64>` probabilities replacing implicit exploration/overlay rates whenever specified (passing `0.0` strictly suppresses all non-event notes/prefixes even under `exploration_ratio=1.0`).
 - **Natural Turkish & bilingual completeness:** All Turkish case suffixes use `lexq_core::tr_morph` (vowel harmony, consonant assimilation/softening, loanword exceptions, and possessive buffer `-n-`), including authentic subject `pro_drop`, passive hypothetical verbs, and natural singular-comitative verbs. All pronoun/event/role spans are strictly sentence-scoped with Unicode alphabetic word boundaries. All generated families and auxiliary queries (`q_agent_belief`, `q_bitemporal`, `q_source_epistemic`, `q_mid_state`) populate both EN and TR surfaces/questions.

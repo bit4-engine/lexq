@@ -1395,8 +1395,109 @@ fn stage2d_v2_opening_multiword_query_and_explicit_distractor_controls() {
     assert_eq!(frep.audit_failed, 0);
     for ep in &full_eps {
         let en = &ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap().text;
-        assert!(en.contains("was corrected from"), "expected bitemporal_note: {en}");
-        assert!(en.to_ascii_lowercase().contains("external report"), "expected external_report: {en}");
-        assert!(en.contains("According to a report, at step"), "expected evidential_prefix: {en}");
+        assert!(en.to_ascii_lowercase().contains("corrected") || en.to_ascii_lowercase().contains("revised") || en.to_ascii_lowercase().contains("changed") || en.to_ascii_lowercase().contains("amended"), "expected bitemporal_note: {en}");
+        assert!(en.to_ascii_lowercase().contains("external report") || en.to_ascii_lowercase().contains("outside ") || en.to_ascii_lowercase().contains("third-party") || en.to_ascii_lowercase().contains("bulletin") || en.to_ascii_lowercase().contains("conflicting claims") || en.to_ascii_lowercase().contains("independent memos"), "expected external_report: {en}");
+        assert!(en.contains("According to a report, at step") || en.contains("As a log states, at step") || en.contains("Reportedly, at step") || en.contains("Per an external memo, at step"), "expected evidential_prefix: {en}");
+    }
+
+    // 4. Orthogonal entity_name_overlap_rate axis: 0.0 -> 0 collisions, 0.5 -> >0 collisions
+    let objs_overlap = |a: &str, b: &str| -> bool {
+        let al = a.to_lowercase();
+        let bl = b.to_lowercase();
+        if al == bl || al.contains(&bl) || bl.contains(&al) {
+            return true;
+        }
+        let ah = al.split_whitespace().last().unwrap_or("");
+        let bh = bl.split_whitespace().last().unwrap_or("");
+        !ah.is_empty() && ah == bh
+    };
+    let no_ovl_spec = CurriculumSpec {
+        seed: 5150,
+        count: 80,
+        target_depth_min: 2,
+        target_depth_max: 4,
+        variance: VarianceControls {
+            multiword_entity_rate: 0.6,
+            entity_name_overlap_rate: 0.0,
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (no_ovl_eps, _) = generate_curriculum_episodes(&no_ovl_spec);
+    for ep in &no_ovl_eps {
+        let objs: Vec<&str> = ep
+            .entities
+            .iter()
+            .filter(|e| e.kind == "object" || e.kind == "gate")
+            .map(|e| e.canonical.as_str())
+            .collect();
+        for i in 0..objs.len() {
+            for j in (i + 1)..objs.len() {
+                assert!(!objs_overlap(objs[i], objs[j]), "unexpected overlap {} vs {}", objs[i], objs[j]);
+            }
+        }
+    }
+    let ovl_spec = CurriculumSpec {
+        seed: 5150,
+        count: 80,
+        target_depth_min: 2,
+        target_depth_max: 4,
+        variance: VarianceControls {
+            multiword_entity_rate: 0.6,
+            entity_name_overlap_rate: 0.5,
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (ovl_eps, _) = generate_curriculum_episodes(&ovl_spec);
+    let mut ovl_hits = 0usize;
+    for ep in &ovl_eps {
+        let objs: Vec<&str> = ep
+            .entities
+            .iter()
+            .filter(|e| e.kind == "object" || e.kind == "gate")
+            .map(|e| e.canonical.as_str())
+            .collect();
+        for i in 0..objs.len() {
+            for j in (i + 1)..objs.len() {
+                if objs_overlap(objs[i], objs[j]) {
+                    ovl_hits += 1;
+                }
+            }
+        }
+    }
+    assert!(ovl_hits > 0, "expected controlled head-noun/substring overlaps when entity_name_overlap_rate=0.5");
+
+    // 5. TR q_agent_belief genitive grammar ("görüşüne göre" / "tahminine göre")
+    let belief_spec = CurriculumSpec {
+        seed: 5151,
+        count: 60,
+        topologies: vec![TopologyKind::NestedEpistemic],
+        target_depth_min: 2,
+        target_depth_max: 4,
+        variance: VarianceControls {
+            multiword_entity_rate: 0.5,
+            query_paraphrase_diversity: true,
+            counterfactual_rate: 0.0,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (belief_eps, _) = generate_curriculum_episodes(&belief_spec);
+    for ep in &belief_eps {
+        for q in &ep.queries {
+            if q.query_id == "q_agent_belief" {
+                let tr = q.question_tr.as_deref().unwrap_or("");
+                if let Some(pos) = tr.find(" görüşüne göre").or_else(|| tr.find(" tahminine göre")) {
+                    let prev_tok = tr[..pos].split_whitespace().last().unwrap_or("");
+                    assert!(
+                        prev_tok.contains('\''),
+                        "missing TR genitive before görüşüne/tahminine göre: {tr}"
+                    );
+                }
+            }
+        }
     }
 }

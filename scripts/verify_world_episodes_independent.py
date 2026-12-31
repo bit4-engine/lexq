@@ -1147,6 +1147,78 @@ def main() -> int:
                 if q["query_id"] == "q_primary"
             }
             assert len(q_starts) >= 4, f"low q_primary diversity in stage2d_v2: {q_starts}"
+            # 100% full-text sentence coverage by Event + Fact spans (0 uncovered note sentences!)
+            # AND canonical/inflected SpanTarget::Entity spans present
+            entity_non_pronoun = 0
+            vis_pats = set()
+            evid_pats = set()
+            bt_pats = set()
+            er_pats = set()
+            for e in rows_v2:
+                for s in e["surfaces"]:
+                    raw_len = len(s["text"].encode("utf-8"))
+                    covered = sorted(
+                        (sp["byte_start"], sp["byte_end"])
+                        for sp in s["spans"]
+                        if sp["target"]["kind"] in ("event", "fact")
+                    )
+                    # Merge overlapping Fact spans (e.g. CompositionalWorld owner+loc)
+                    merged: list[list[int]] = []
+                    for bs, be in covered:
+                        if merged and bs <= merged[-1][1]:
+                            merged[-1][1] = max(merged[-1][1], be)
+                        else:
+                            merged.append([bs, be])
+                    cov_bytes = sum(be - bs for bs, be in merged)
+                    assert raw_len - cov_bytes <= max(0, len(merged) - 1), (
+                        f"stage2d_v2 uncovered sentence bytes on ep {e['episode_id']} {s['surface_id']}: "
+                        f"raw={raw_len} cov={cov_bytes} segs={len(merged)}"
+                    )
+                    for sp in s["spans"]:
+                        if sp["target"]["kind"] == "entity" and sp["mention_kind"] in ("canonical", "inflected"):
+                            entity_non_pronoun += 1
+                    if s["lang"] == "en":
+                        txt = s["text"]
+                        for pat in ("privately seen only by", "observed exclusively by", "in private view of", "witnessed only by"):
+                            if pat in txt:
+                                vis_pats.add(pat)
+                        for pat in ("According to a report,", "As a log states,", "Reportedly,", "Per an external memo,"):
+                            if pat in txt:
+                                evid_pats.add(pat)
+                        for pat in ("was corrected from", "calibration log revised", "recorded figure for", "staff amended"):
+                            if pat in txt:
+                                bt_pats.add(pat)
+                        for pat in ("external report", "outside dispatch", "third-party log", "filed bulletin", "outside sources disagreed", "conflicting claims", "independent memos"):
+                            if pat in txt.lower():
+                                er_pats.add(pat)
+                # TR q_agent_belief genitive check
+                for q in e["queries"]:
+                    if q["query_id"] == "q_agent_belief":
+                        qt = q.get("question_tr") or ""
+                        for phrase in (" görüşüne göre", " tahminine göre"):
+                            if phrase in qt:
+                                prev_tok = qt.split(phrase)[0].split()[-1]
+                                assert "'" in prev_tok, f"missing TR genitive in q_agent_belief: {qt}"
+            assert entity_non_pronoun > 0, "expected canonical/inflected Entity spans in stage2d_v2"
+            assert len(vis_pats) >= 2, f"expected >=2 visibility templates, got {vis_pats}"
+            assert len(evid_pats) >= 2, f"expected >=2 evidential templates, got {evid_pats}"
+            assert len(bt_pats) >= 2, f"expected >=2 bitemporal templates, got {bt_pats}"
+            assert len(er_pats) >= 2, f"expected >=2 external-report templates, got {er_pats}"
+        elif rel_stem in ("all_families", "compound_ood/train", "compound_ood/eval_ood"):
+            # Verify step=0 Fact spans exist on observer & compositional worlds in stage2d_v2
+            for e in rows_v2:
+                if e["domain_id"] in ("lexq.world.compositional", "lexq.epistemic.observer"):
+                    init_fids = {
+                        f["id"] for f in e["facts"]
+                        if f["bitemporal"].get("revision_kind") == "initial"
+                        and f["bitemporal"].get("valid_from") == {"step": 0}
+                        and f["predicate"] != "reading_val"
+                    }
+                    for s in e["surfaces"]:
+                        sf = {sp["target"]["id"] for sp in s["spans"] if sp["target"]["kind"] == "fact"}
+                        assert init_fids.issubset(sf), (
+                            f"stage2d_v2 {rel_stem} missing step=0 Fact spans on {e['domain_id']}: {init_fids - sf}"
+                        )
 
     for mv_name in (
         "surfaces_only.jsonl",
@@ -1192,6 +1264,51 @@ def main() -> int:
         assert "was corrected from" not in en_t and "değerine düzeltildi" not in tr_t
         assert "external report" not in en_t.lower() and "dış rapor" not in tr_t.lower()
         assert "According to a report" not in en_t and "Bir rapora göre" not in tr_t
+        assert "As a log states" not in en_t and "Reportedly," not in en_t and "Per an external memo" not in en_t
+        assert "calibration log revised" not in en_t and "recorded figure for" not in en_t and "staff amended" not in en_t
+        assert "outside dispatch" not in en_t.lower() and "third-party log" not in en_t.lower() and "filed bulletin" not in en_t.lower()
+        assert "outside sources disagreed" not in en_t.lower() and "conflicting claims" not in en_t.lower() and "independent memos" not in en_t.lower()
+
+    # Verify masked_view(SURFACES_AND_SPANS) preserves spans AND passes audit_episode
+    mv_span_eps, _ = lexq.generate_curriculum_episodes(
+        {"seed": 2028, "count": 8, "view_mask": "surfaces_and_spans"}
+    )
+    for mep in mv_span_eps:
+        aud = lexq.audit_episode(mep)
+        assert aud["ok"] is True, f"masked SURFACES_AND_SPANS failed audit: {aud}"
+        assert any(sp["target"]["kind"] == "event" for sp in mep["surfaces"][0]["spans"])
+        assert any(sp["target"]["kind"] == "fact" for sp in mep["surfaces"][0]["spans"])
+        assert any(sp["target"]["kind"] == "entity" for sp in mep["surfaces"][0]["spans"])
+
+    # Verify orthogonal entity_name_overlap_rate (0.0 -> 0 collisions, 0.5 -> >0 collisions)
+    def _obj_overlap(a: str, b: str) -> bool:
+        al, bl = a.lower(), b.lower()
+        if al == bl or al in bl or bl in al:
+            return True
+        ah, bh = al.split()[-1], bl.split()[-1]
+        return bool(ah) and ah == bh
+
+    no_ovl_eps, _ = lexq.generate_curriculum_episodes(
+        {"seed": 5150, "count": 60, "target_depth_min": 2, "target_depth_max": 4,
+         "variance": {"multiword_entity_rate": 0.6, "entity_name_overlap_rate": 0.0, "counterfactual_rate": 0.0}}
+    )
+    for ep in no_ovl_eps:
+        objs = [e["canonical"] for e in ep["entities"] if e["kind"] in ("object", "gate")]
+        for i in range(len(objs)):
+            for j in range(i + 1, len(objs)):
+                assert not _obj_overlap(objs[i], objs[j]), f"unexpected overlap {objs[i]!r} vs {objs[j]!r}"
+
+    ovl_eps, _ = lexq.generate_curriculum_episodes(
+        {"seed": 5150, "count": 60, "target_depth_min": 2, "target_depth_max": 4,
+         "variance": {"multiword_entity_rate": 0.6, "entity_name_overlap_rate": 0.5, "counterfactual_rate": 0.0}}
+    )
+    ovl_cnt = sum(
+        1 for ep in ovl_eps
+        for objs in [[e["canonical"] for e in ep["entities"] if e["kind"] in ("object", "gate")]]
+        for i in range(len(objs)) for j in range(i + 1, len(objs))
+        if _obj_overlap(objs[i], objs[j])
+    )
+    assert ovl_cnt > 0, "expected controlled overlaps when entity_name_overlap_rate=0.5"
 
     # 2. Thread-count invariance (RAYON_NUM_THREADS=1 vs 8) & CLI determinism
     with tempfile.TemporaryDirectory(prefix="lexq_indep_") as td:

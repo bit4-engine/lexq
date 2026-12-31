@@ -9,7 +9,7 @@ Full schema details live in [WORLD_EPISODE_INTEGRATION_SPEC.md](WORLD_EPISODE_IN
 
 ## 1. Fixture Packs & SHA-256 Locks
 
-> **Recommended for Stage 2D v2 / MAYA:** Use **`fixtures/world_episode_stage2d_v2/`** (fixes all 5 findings from the 7-stage oracle audit: `0` missing `SpanTarget::Event` spans across ALL families/siblings incl. `transfer` & `order_before`, `opening_style_diversity` with 100% verbatim `step=0` `SpanTarget::Fact(fid)` spans, `multiword_entity_rate=0.45` incl. `Dr. ...` & 1-/3-word objects, `query_paraphrase_diversity`, explicit `bitemporal_note_rate` / `external_report_rate` / `evidential_prefix_rate` saved in `manifest.json["curriculum_spec"]`, and `all_episode_compound_overlap = 0`). Both `fixtures/world_episode_stage2d_v1/` (14 hashes) and `fixtures/world_episode_v1/` (12 hashes) are kept **100% frozen and untouched** for regression compatibility.
+> **Recommended for Stage 2D v2 / MAYA:** Use **`fixtures/world_episode_stage2d_v2/`** (fixes all 5 oracle-audit findings + all 7 red-team hardening items: `0` missing `SpanTarget::Event` spans across ALL families/siblings incl. `transfer` & `order_before`, 100% full-text sentence coverage by `Event`+`Fact` spans incl. non-event notes & `observer`/`compositional` `step=0` openings, canonical/inflected `SpanTarget::Entity` spans, `audit_world_episode` parity on `masked_view(SURFACES_AND_SPANS)` with zero spans stripped, orthogonal `entity_name_overlap_rate=0.15` axis, `opening_style_diversity`, `multiword_entity_rate=0.45` incl. `Dr. ...` & 1-/3-word objects, `query_paraphrase_diversity` with fixed TR `q_agent_belief` genitive, diversified visibility/evidential/bitemporal/external-report overlays, explicit `bitemporal_note_rate` / `external_report_rate` / `evidential_prefix_rate` saved in `manifest.json["curriculum_spec"]`, and `all_episode_compound_overlap = 0`). Both `fixtures/world_episode_stage2d_v1/` (14 hashes) and `fixtures/world_episode_v1/` (12 hashes) are kept **100% frozen and untouched** for regression compatibility.
 
 ### 1.0 Clean Stage 2D v2 Pack (`fixtures/world_episode_stage2d_v2/`)
 
@@ -17,22 +17,22 @@ Verified independently by `scripts/verify_world_episodes_independent.py` (`1,359
 
 | File | SHA-256 |
 |---|---|
-| `manifest.json` | `33a20c4af4c7ad2c56e43fc512c573f43641bfd813bd138a3624644d1026b7fa` |
-| `all_families.jsonl` | `03b28d7089d900af8606d93ab321b59a83263518490b6a618c40276ef69c0124` |
-| `all_families.lxep` | `1e8dea31a9147e6d2b1efa4edf75742d506ac7f15d8f62e4d0bd307a0df1791e` |
-| `stage2d_curriculum.jsonl` | `18e3caa3191ae1e1a1bbaac30d8b9b95a5effafff3f6366a6064e5793a458bf1` |
-| `stage2d_curriculum.lxep` | `2e63840aebe20d8c259d14ba9f021b164c44b86fe1afb8ff3da2e6a6a379704a` |
+| `manifest.json` | `f4eb0b37ffcfa5b71a9fb2e6b4e8d5f8a8b82a1bab466f644138b15597d07d3d` |
+| `all_families.jsonl` | `d429085dc91c894f87a58477b2dec395a540c3c8602532367cccdda970574aaa` |
+| `all_families.lxep` | `b9e98eb586bee335dd216bd439fea8f03062cd9a5fe903179ec55f4e24a42935` |
+| `stage2d_curriculum.jsonl` | `d04eb7467d10a1b17e8bb254fd05c367e64add185fbbe413218cad6f822e2db2` |
+| `stage2d_curriculum.lxep` | `6a1f9827c534d42b22928b2c3d532778787fa1c7f2ecc94f35fd77bd02013573` |
 | `masked_views/surfaces_only.jsonl` | `75e0c1aff9f16ca3e129695d79b1f9d84690beb5cddb705aa69b9f0dde847c33` |
-| `masked_views/surfaces_and_spans.jsonl` | `48a012d348c3bd983edcbf920e544dd516466781396bd7f41d4c5995b8d1c348` |
+| `masked_views/surfaces_and_spans.jsonl` | `6e79c15452b785ca5710226c0a03b15b0d9489c1462a4b8806872f234ba16ad4` |
 | `masked_views/surfaces_and_outcomes.jsonl` | `446d68c674ddbae3c1ad07a0d50d38a0b4ba2e1747432ea70e8c62fa039171fa` |
 | `masked_views/hide_events.jsonl` | `2b3d3ec982d0ffd1232389a3f5ee353b70f2472df1f73a0b2eb048aa5f1f5691` |
-| `compound_ood/train.jsonl` | `2e3eabbf0dcb65411917c1dd2e54f7cc47c8b5066892038cbdb8bd4800b5544e` |
-| `compound_ood/train.lxep` | `20b5a40f1446b778ba6c11f0cf07ddb465490aa92af27975b32194f6ce2ff852` |
-| `compound_ood/eval_ood.jsonl` | `26de7d9651fafdbbcd67c4b6780f2ff0d3ce467ded192df3e9dd4c761f7d89a5` |
-| `compound_ood/eval_ood.lxep` | `9102046b46153d24141cde39a20f63d7d08417daa6a434353365cee61a094423` |
+| `compound_ood/train.jsonl` | `ba80433eb25a280211051bd86971bab42746b5eefeef7b44a6de2524612e03b7` |
+| `compound_ood/train.lxep` | `a292f4de45557f969cf355e423d237cbbff8b40ede63abfe7d730f7a3f92a21e` |
+| `compound_ood/eval_ood.jsonl` | `3ec823a12a5d4a651aee78892df59f7f851317e1e74cede6c50c030f832a852b` |
+| `compound_ood/eval_ood.lxep` | `510f2065a01067f50eac5a15e8b55aa3fe4a8703b0561e94309e6f7995c1cae4` |
 | `compound_ood/split_audit.json` | `06b7bf5619b692f52e2859fb7d184678117f08423bc75847da0e0cf3f06b3a08` |
 
-Stage 2D v2 Compound OOD guarantees: `train = 72 groups` (`133` episodes), `eval_ood = 14 groups` (`30` episodes), `group_overlap = 0`, `compound_overlap = 0`, **`all_episode_compound_overlap = 0`**, `36/36` root atomic tags (`42` total incl. sibling tags) covered in train. `manifest.json["curriculum_spec"]` records the exact `stage2d_curriculum` config (incl. `bitemporal_note_rate: 0.25`, `external_report_rate: 0.25`, `evidential_prefix_rate: 0.30`).
+Stage 2D v2 Compound OOD guarantees: `train = 72 groups` (`133` episodes), `eval_ood = 14 groups` (`30` episodes), `group_overlap = 0`, `compound_overlap = 0`, **`all_episode_compound_overlap = 0`**, `36/36` root atomic tags (`42` total incl. sibling tags) covered in train. `manifest.json["curriculum_spec"]` records the exact `stage2d_curriculum` config (incl. `entity_name_overlap_rate: 0.15`, `bitemporal_note_rate: 0.25`, `external_report_rate: 0.25`, `evidential_prefix_rate: 0.30`).
 
 ### 1.1 Frozen Stage 2D v1 Pack (`fixtures/world_episode_stage2d_v1/`)
 
@@ -123,6 +123,7 @@ eps, report = lexq.generate_curriculum_episodes({
         "anti_recency_tail_swaps": True,
         "opening_style_diversity": True,
         "multiword_entity_rate": 0.45,
+        "entity_name_overlap_rate": 0.15,  # default 0.0 (zero collisions); >0.0 adds realistic head-noun/substring collisions
         "query_paraphrase_diversity": True,
         "bitemporal_note_rate": 0.25,
         "external_report_rate": 0.25,
@@ -172,12 +173,12 @@ twin = lexq.score_twin_probe(orig_ok=True, variants=variant_evals)
 
 - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**.
 - `cargo check -p lexq-wasm` & `wasm32-unknown-unknown` `wasm-release` build: **0 warnings** (`write_lxep_file` gated behind `#[cfg(not(target_arch = "wasm32"))]`).
-- `cargo test --workspace`: **102/102 passed** (incl. adversarial verifier 1,600-case matrix **0.0000 FA / 0.0000 FR**, 0 missing `SpanTarget::Event` spans across all 6 families & `compound_ood`, `opening_style_diversity` + `step=0` `SpanTarget::Fact` spans, `multiword_entity_rate`, `query_paraphrase_diversity`, explicit `0.0`/`1.0` non-event distractor rates, and calibrated `anti_recency_tail_swaps`).
+- `cargo test --workspace`: **102/102 passed** (incl. adversarial verifier 1,600-case matrix **0.0000 FA / 0.0000 FR**, `masked_view(SURFACES_AND_SPANS)` audit parity with zero spans stripped, 0 missing `SpanTarget::Event` spans across all 6 families & `compound_ood`, 100% sentence & canonical/inflected `SpanTarget::Entity` coverage, `entity_name_overlap_rate` `0.0`/`0.5` bounds, TR `q_agent_belief` genitive checks, `opening_style_diversity` + `step=0` `SpanTarget::Fact` spans, `multiword_entity_rate`, `query_paraphrase_diversity`, explicit `0.0`/`1.0` non-event distractor rates, and calibrated `anti_recency_tail_swaps`).
 - `crates/py/tests/test_lexq.py`: **9/9 passed (`ALL_PYTHON_TESTS_OK`)**.
-- `scripts/verify_world_episodes_independent.py`: **1,359/1,359 episodes independently verified** + **296 counterfactual surface pairs** (pure Python `stdlib`, zero shared Rust logic; 0 missing Event spans, 100% `step=0` `SpanTarget::Fact` spans on `stage2d_v2`, `stage2d_v2_ood_all_ep_overlap = 0`, 12/12 `v1` + 14/14 `stage2d_v1` frozen SHA-256 preserved).
+- `scripts/verify_world_episodes_independent.py`: **1,359/1,359 episodes independently verified** + **296 counterfactual surface pairs** (pure Python `stdlib`, zero shared Rust logic; 0 missing Event spans, 100% full-text sentence coverage by `Event`+`Fact` spans on `stage2d_v2` `stage2d_curriculum`, canonical/inflected `Entity` spans present, diversified visibility/evidential/bitemporal/external-report overlays, `masked_view(SURFACES_AND_SPANS)` audit parity, `stage2d_v2_ood_all_ep_overlap = 0`, 12/12 `v1` + 14/14 `stage2d_v1` frozen SHA-256 preserved).
 - **Thread-Count Invariance (`RAYON_NUM_THREADS=1` vs `8`, 200 episodes, seed `2026`):**
-  - `.jsonl` SHA-256: `2099de5c673ce13e7f8b01e5503ba244fa9ba1ec9c7975584dcf9e0a11729b3c`
-  - `.lxep` SHA-256: `7bba89dfaff2893c32c531707b81761f1b7af5ad8e8b849ee22f5f9d9ca9d46e`
+  - `.jsonl` SHA-256: `6f78d1ddf079125449868059d82642076f8bf9fcadcf9a9e7684e7dc99cdb968`
+  - `.lxep` SHA-256: `60f265650ee7bc3a2cdb62da058eb20a89cb92e6b109359fbddf33fd29df9e24`
 - **Release Throughput Snapshot:**
   - `CompositionalWorld` 1M: `84,817 eps/s`, `726,403` unique minimal dep graphs (`71.25%` marginal novelty at 1M).
   - `ConditionalGate` (`distractors=2`): `116K–149K eps/s` (`D=2..6`), `110K eps/s` (`D=8`), `82K eps/s` (`D=16`), `39K eps/s` (`D=32`).

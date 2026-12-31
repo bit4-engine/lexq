@@ -2035,21 +2035,20 @@ fn build_multi_agent_observer_group(
     let obj_tr_gen = tr_genitive(obj_tr, false);
     let l1_tr_loc = tr_locative(l1_tr, false);
     let l2_tr_dat = tr_dative(l2_tr, false);
-    let text_en = format!(
-        "At step 0 both {a} and {b} saw the {obj_en} in the {l1_en}. \
-         After {a} left, {b} moved the {obj_en} to the {l2_en}."
-    );
-    let text_tr = format!(
-        "0. adımda hem {a} hem {b} {obj_tr_acc} {l1_tr_loc} gördü. \
-         {a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr_dat} taşıdı."
-    );
+    let init_en = format!("At step 0 both {a} and {b} saw the {obj_en} in the {l1_en}.");
+    let init_tr = format!("0. adımda hem {a} hem {b} {obj_tr_acc} {l1_tr_loc} gördü.");
     let ev_move_en = format!("After {a} left, {b} moved the {obj_en} to the {l2_en}.");
     let ev_move_tr = format!("{a} ayrıldıktan sonra {b} {obj_tr_acc} {l2_tr_dat} taşıdı.");
+    let text_en = format!("{init_en} {ev_move_en}");
+    let text_tr = format!("{init_tr} {ev_move_tr}");
     let mut spans_en = Vec::new();
     for (nm, eid) in [(a, 0u32), (b, 1), (obj_en, 2), (l1_en, 3), (l2_en, 4)] {
         if let Some(sp) = span_for(&text_en, nm, SpanTarget::Entity(eid), MentionKind::Canonical) {
             spans_en.push(sp);
         }
+    }
+    if let Some(sp) = span_for(&text_en, &init_en, SpanTarget::Fact(1), MentionKind::Verbatim) {
+        spans_en.push(sp);
     }
     if let Some(sp) = span_for(&text_en, &ev_move_en, SpanTarget::Event(10), MentionKind::Verbatim) {
         spans_en.push(sp);
@@ -2059,6 +2058,9 @@ fn build_multi_agent_observer_group(
         if let Some(sp) = span_for(&text_tr, nm, SpanTarget::Entity(eid), MentionKind::Canonical) {
             spans_tr.push(sp);
         }
+    }
+    if let Some(sp) = span_for(&text_tr, &init_tr, SpanTarget::Fact(1), MentionKind::Verbatim) {
+        spans_tr.push(sp);
     }
     if let Some(sp) = span_for(&text_tr, &ev_move_tr, SpanTarget::Event(10), MentionKind::Verbatim) {
         spans_tr.push(sp);
@@ -2805,26 +2807,76 @@ fn simulate_compositional_episode(
         let ot = &entities[oid as usize].aliases[0];
         let le = &entities[loc as usize].canonical;
         let lt = &entities[loc as usize].aliases[0];
+        let (init_en, init_tr) = match (ep_id as usize + oi) % 4 {
+            0 => (
+                format!("{ae} initially held the {oe} in the {le}."),
+                format!("Başlangıçta {at} {} {} tutuyordu.", tr_accusative(ot, false), tr_locative(lt, false)),
+            ),
+            1 => (
+                format!("The {oe} was initially kept by {ae} in the {le}."),
+                format!("Başlangıçta {ot} {} {} elindeydi.", tr_locative(lt, false), tr_genitive(at, true)),
+            ),
+            2 => (
+                format!("At the start, {ae} carried the {oe} at the {le}."),
+                format!("Açılışta {at} {} {} taşıyordu.", tr_accusative(ot, false), tr_locative(lt, false)),
+            ),
+            _ => (
+                format!("Starting out, the {oe} lay with {ae} in the {le}."),
+                format!("İlk durumda {ot} {} {} sorumluluğundaydı.", tr_locative(lt, false), tr_genitive(at, true)),
+            ),
+        };
+        let init_en_base = if sents_en.is_empty() { 0 } else { off_en + 1 };
+        let init_tr_base = if sents_tr.is_empty() { 0 } else { off_tr + 1 };
+        let init_en_len = init_en.len();
+        let init_tr_len = init_tr.len();
         push_comp_sent(
             &mut sents_en,
             &mut off_en,
             &mut spans_en,
-            format!("{ae} initially held the {oe} in the {le}."),
+            init_en,
             None,
-            &[],
+            &[
+                (ae.as_str(), SpanTarget::Entity(own), MentionKind::Canonical),
+                (oe.as_str(), SpanTarget::Entity(oid), MentionKind::Canonical),
+                (le.as_str(), SpanTarget::Entity(loc), MentionKind::Canonical),
+            ],
         );
+        spans_en.push(TextSpan {
+            byte_start: init_en_base,
+            byte_end: init_en_base + init_en_len,
+            target: SpanTarget::Fact(fo_id),
+            mention_kind: MentionKind::Verbatim,
+        });
+        spans_en.push(TextSpan {
+            byte_start: init_en_base,
+            byte_end: init_en_base + init_en_len,
+            target: SpanTarget::Fact(fl_id),
+            mention_kind: MentionKind::Verbatim,
+        });
         push_comp_sent(
             &mut sents_tr,
             &mut off_tr,
             &mut spans_tr,
-            format!(
-                "Başlangıçta {at} {} {} tutuyordu.",
-                tr_accusative(ot, false),
-                tr_locative(lt, false)
-            ),
+            init_tr,
             None,
-            &[],
+            &[
+                (at.as_str(), SpanTarget::Entity(own), MentionKind::Canonical),
+                (ot.as_str(), SpanTarget::Entity(oid), MentionKind::Canonical),
+                (lt.as_str(), SpanTarget::Entity(loc), MentionKind::Canonical),
+            ],
         );
+        spans_tr.push(TextSpan {
+            byte_start: init_tr_base,
+            byte_end: init_tr_base + init_tr_len,
+            target: SpanTarget::Fact(fo_id),
+            mention_kind: MentionKind::Verbatim,
+        });
+        spans_tr.push(TextSpan {
+            byte_start: init_tr_base,
+            byte_end: init_tr_base + init_tr_len,
+            target: SpanTarget::Fact(fl_id),
+            mention_kind: MentionKind::Verbatim,
+        });
     }
 
     let mut tags: Vec<String> = vec![
@@ -3212,22 +3264,16 @@ fn simulate_compositional_episode(
                 });
                 let oe = &entities[oid as usize].canonical;
                 let ot = &entities[oid as usize].aliases[0];
-                push_comp_sent(
-                    &mut sents_en,
-                    &mut off_en,
-                    &mut spans_en,
-                    format!("At step {step_num}, the logged reading for the {oe} was corrected from {wrong_val} to {right_val}."),
-                    None,
-                    &[],
-                );
-                push_comp_sent(
-                    &mut sents_tr,
-                    &mut off_tr,
-                    &mut spans_tr,
-                    format!("{step_num}. adımda {ot} ölçüm kaydı {wrong_val} değerinden {right_val} değerine düzeltildi."),
-                    None,
-                    &[],
-                );
+                let bt_en = format!("At step {step_num}, the logged reading for the {oe} was corrected from {wrong_val} to {right_val}.");
+                let bt_tr = format!("{step_num}. adımda {ot} ölçüm kaydı {wrong_val} değerinden {right_val} değerine düzeltildi.");
+                let b_en = if sents_en.is_empty() { 0 } else { off_en + 1 };
+                let b_tr = if sents_tr.is_empty() { 0 } else { off_tr + 1 };
+                let l_en = bt_en.len();
+                let l_tr = bt_tr.len();
+                push_comp_sent(&mut sents_en, &mut off_en, &mut spans_en, bt_en, None, &[]);
+                spans_en.push(TextSpan { byte_start: b_en, byte_end: b_en + l_en, target: SpanTarget::Fact(f_corr), mention_kind: MentionKind::Verbatim });
+                push_comp_sent(&mut sents_tr, &mut off_tr, &mut spans_tr, bt_tr, None, &[]);
+                spans_tr.push(TextSpan { byte_start: b_tr, byte_end: b_tr + l_tr, target: SpanTarget::Fact(f_corr), mention_kind: MentionKind::Verbatim });
             }
             CompStepKind::BitemporalRetraction { agent } => {
                 has_bitemporal = true;
@@ -3259,22 +3305,16 @@ fn simulate_compositional_episode(
                 });
                 let ae = &entities[a_id as usize].canonical;
                 let at = &entities[a_id as usize].aliases[0];
-                push_comp_sent(
-                    &mut sents_en,
-                    &mut off_en,
-                    &mut spans_en,
-                    format!("At step {step_num}, an earlier alert about {ae} was retracted."),
-                    None,
-                    &[],
-                );
-                push_comp_sent(
-                    &mut sents_tr,
-                    &mut off_tr,
-                    &mut spans_tr,
-                    format!("{step_num}. adımda {at} hakkındaki önceki uyarı geri çekildi."),
-                    None,
-                    &[],
-                );
+                let rt_en = format!("At step {step_num}, an earlier alert about {ae} was retracted.");
+                let rt_tr = format!("{step_num}. adımda {at} hakkındaki önceki uyarı geri çekildi.");
+                let b_en = if sents_en.is_empty() { 0 } else { off_en + 1 };
+                let b_tr = if sents_tr.is_empty() { 0 } else { off_tr + 1 };
+                let l_en = rt_en.len();
+                let l_tr = rt_tr.len();
+                push_comp_sent(&mut sents_en, &mut off_en, &mut spans_en, rt_en, None, &[]);
+                spans_en.push(TextSpan { byte_start: b_en, byte_end: b_en + l_en, target: SpanTarget::Fact(fid), mention_kind: MentionKind::Verbatim });
+                push_comp_sent(&mut sents_tr, &mut off_tr, &mut spans_tr, rt_tr, None, &[]);
+                spans_tr.push(TextSpan { byte_start: b_tr, byte_end: b_tr + l_tr, target: SpanTarget::Fact(fid), mention_kind: MentionKind::Verbatim });
             }
             CompStepKind::SourceClaim { obj, conflicting } => {
                 let oid = obj_ids[obj as usize];
@@ -3322,6 +3362,10 @@ fn simulate_compositional_episode(
                 } else {
                     format!("Bir dış rapor {ot} hakkında kayıt düştü.")
                 };
+                let b_en = if sents_en.is_empty() { 0 } else { off_en + 1 };
+                let b_tr = if sents_tr.is_empty() { 0 } else { off_tr + 1 };
+                let l_en = en_s.len();
+                let l_tr = tr_s.len();
                 push_comp_sent(
                     &mut sents_en,
                     &mut off_en,
@@ -3330,6 +3374,7 @@ fn simulate_compositional_episode(
                     None,
                     &[(oe.as_str(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim)],
                 );
+                spans_en.push(TextSpan { byte_start: b_en, byte_end: b_en + l_en, target: SpanTarget::Fact(fid), mention_kind: MentionKind::Verbatim });
                 push_comp_sent(
                     &mut sents_tr,
                     &mut off_tr,
@@ -3338,6 +3383,7 @@ fn simulate_compositional_episode(
                     None,
                     &[(ot.as_str(), SpanTarget::SourceEvidence(fid), MentionKind::Verbatim)],
                 );
+                spans_tr.push(TextSpan { byte_start: b_tr, byte_end: b_tr + l_tr, target: SpanTarget::Fact(fid), mention_kind: MentionKind::Verbatim });
             }
         }
     }

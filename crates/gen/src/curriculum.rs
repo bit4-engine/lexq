@@ -402,6 +402,10 @@ pub struct VarianceControls {
     /// Explicit probability `[0, 1]` of adding `"According to a report, ..."` / `"Bir rapora göre ..."`.
     /// `None` preserves legacy `epistemic_rate && allow_reported_evidentiality` behavior.
     pub evidential_prefix_rate: Option<f64>,
+    /// Independent probability `[0, 1]` per secondary object of intentionally reusing an earlier
+    /// object's head noun / substring (e.g. `"wooden compass"` + `"carved wooden compass"`).
+    /// `0.0` guarantees zero substring or head-noun overlap within an episode.
+    pub entity_name_overlap_rate: f64,
 }
 
 impl Default for VarianceControls {
@@ -427,6 +431,7 @@ impl Default for VarianceControls {
             bitemporal_note_rate: None,
             external_report_rate: None,
             evidential_prefix_rate: None,
+            entity_name_overlap_rate: 0.0,
         }
     }
 }
@@ -725,6 +730,9 @@ impl CurriculumSpec {
             }
             if let Some(x) = vv.get("evidential_prefix_rate").and_then(JsonVal::as_f64) {
                 spec.variance.evidential_prefix_rate = Some(sanitize_unit(x));
+            }
+            if let Some(x) = vv.get("entity_name_overlap_rate").and_then(JsonVal::as_f64) {
+                spec.variance.entity_name_overlap_rate = sanitize_unit(x);
             }
         }
         if let Some(s) = v.get("split_mode").and_then(JsonVal::as_str) {
@@ -1280,6 +1288,42 @@ fn find_word_span_in_sentence(
     None
 }
 
+fn objects_overlap(a: &str, b: &str) -> bool {
+    let al = a.to_lowercase();
+    let bl = b.to_lowercase();
+    if al == bl || al.contains(&bl) || bl.contains(&al) {
+        return true;
+    }
+    let ah = al.split_whitespace().last().unwrap_or("");
+    let bh = bl.split_whitespace().last().unwrap_or("");
+    !ah.is_empty() && ah == bh
+}
+
+fn push_entity_mentions_in_sentence(
+    sent: &str,
+    base_offset: usize,
+    spans: &mut Vec<TextSpan>,
+    mentions: &[(String, u32, MentionKind)],
+) {
+    let mut seen: BTreeSet<(usize, usize, u32)> = BTreeSet::new();
+    for (needle, eid, mk) in mentions {
+        if let Some(sp) =
+            find_word_span_in_sentence(sent, base_offset, needle, SpanTarget::Entity(*eid), *mk)
+            && seen.insert((sp.byte_start, sp.byte_end, *eid))
+        {
+            let overlaps_same_ent = spans.iter().any(|ex| {
+                matches!(ex.target, SpanTarget::Entity(x) if x == *eid)
+                    && ex.byte_start < sp.byte_end
+                    && sp.byte_start < ex.byte_end
+                    && ex.byte_start >= base_offset
+            });
+            if !overlaps_same_ent {
+                spans.push(sp);
+            }
+        }
+    }
+}
+
 fn push_init_sent_with_fact_span(
     sents: &mut Vec<String>,
     byte_offset: &mut usize,
@@ -1300,6 +1344,102 @@ fn push_init_sent_with_fact_span(
         mention_kind: MentionKind::Verbatim,
     });
     sents.push(sent);
+}
+
+fn push_init_sent_with_spans(
+    sents: &mut Vec<String>,
+    byte_offset: &mut usize,
+    spans: &mut Vec<TextSpan>,
+    sent: String,
+    fact_id: u32,
+    mentions: &[(String, u32, MentionKind)],
+) {
+    let base = if sents.is_empty() { 0 } else { *byte_offset + 1 };
+    push_init_sent_with_fact_span(sents, byte_offset, spans, sent, fact_id);
+    if let Some(s_ref) = sents.last() {
+        push_entity_mentions_in_sentence(s_ref, base, spans, mentions);
+    }
+}
+
+fn push_note_sent_with_spans(
+    sents: &mut Vec<String>,
+    byte_offset: &mut usize,
+    spans: &mut Vec<TextSpan>,
+    sent: String,
+    fact_id: u32,
+    source_evidence: bool,
+    mentions: &[(String, u32, MentionKind)],
+) {
+    if !sents.is_empty() {
+        *byte_offset += 1;
+    }
+    let base = *byte_offset;
+    let slen = sent.len();
+    *byte_offset += slen;
+    spans.push(TextSpan {
+        byte_start: base,
+        byte_end: base + slen,
+        target: SpanTarget::Fact(fact_id),
+        mention_kind: MentionKind::Verbatim,
+    });
+    if source_evidence {
+        spans.push(TextSpan {
+            byte_start: base,
+            byte_end: base + slen,
+            target: SpanTarget::SourceEvidence(fact_id),
+            mention_kind: MentionKind::Verbatim,
+        });
+    }
+    push_entity_mentions_in_sentence(&sent, base, spans, mentions);
+    sents.push(sent);
+}
+
+fn push_event_sent_with_entity_spans(
+    sents: &mut Vec<String>,
+    byte_offset: &mut usize,
+    spans: &mut Vec<TextSpan>,
+    sent: String,
+    event_id: u32,
+    pronouns: &[(&str, SpanTarget)],
+    mentions: &[(String, u32, MentionKind)],
+) {
+    let base = if sents.is_empty() { 0 } else { *byte_offset + 1 };
+    push_sent_with_spans(sents, byte_offset, spans, sent, Some(event_id), pronouns);
+    if let Some(s_ref) = sents.last() {
+        push_entity_mentions_in_sentence(s_ref, base, spans, mentions);
+    }
+}
+
+fn format_reported_prefix(step_num: i64, en_body: &str, tr_body: &str, opts: RenderOpts) -> (String, String) {
+    if !opts.reported {
+        return (
+            format!("At step {step_num}, {en_body}"),
+            format!("{step_num}. adımda {tr_body}"),
+        );
+    }
+    let pick = if opts.lexical_verbs {
+        opts.verb_seed % 4
+    } else {
+        0
+    };
+    match pick {
+        0 => (
+            format!("According to a report, at step {step_num}, {en_body}"),
+            format!("Bir rapora göre {step_num}. adımda {tr_body}"),
+        ),
+        1 => (
+            format!("As a log states, at step {step_num}, {en_body}"),
+            format!("Bir kayda göre {step_num}. adımda {tr_body}"),
+        ),
+        2 => (
+            format!("Reportedly, at step {step_num}, {en_body}"),
+            format!("Aktarıldığına göre {step_num}. adımda {tr_body}"),
+        ),
+        _ => (
+            format!("Per an external memo, at step {step_num}, {en_body}"),
+            format!("Bir dış nota göre {step_num}. adımda {tr_body}"),
+        ),
+    }
 }
 
 fn render_owner_opening_sentence(
@@ -1467,6 +1607,7 @@ fn render_agent_belief_query(
         0
     };
     let obj_tr_gen = tr_genitive(obj_tr, false);
+    let obs_tr_gen = tr_genitive(obs_tr, true);
     match pick {
         0 => (
             format!("Who does {obs_en} believe holds the {obj_en}?"),
@@ -1474,7 +1615,7 @@ fn render_agent_belief_query(
         ),
         1 => (
             format!("According to {obs_en}'s belief, who has the {obj_en}?"),
-            format!("{obs_tr} görüşüne göre {obj_tr} kimin elindedir?"),
+            format!("{obs_tr_gen} görüşüne göre {obj_tr} kimin elindedir?"),
         ),
         2 => (
             format!("In {obs_en}'s view, who is holding the {obj_en}?"),
@@ -1486,7 +1627,7 @@ fn render_agent_belief_query(
         ),
         _ => (
             format!("Which person does {obs_en} assume carries the {obj_en}?"),
-            format!("{obs_tr} tahminine göre {obj_tr} hangi kişidedir?"),
+            format!("{obs_tr_gen} tahminine göre {obj_tr} hangi kişidedir?"),
         ),
     }
 }
@@ -2162,28 +2303,34 @@ fn render_swap_sentence(
         ),
     };
 
-    let (en_s, mut tr_s) = if let Some((vn_en, vn_tr)) = viewers {
-        (
-            if opts.reported {
-                format!("According to a report, at step {step_num}, privately seen only by {vn_en}, {en_body}")
-            } else {
-                format!("At step {step_num}, privately seen only by {vn_en}, {en_body}")
-            },
-            format!("{step_num}. adımda yalnızca {vn_tr} görürken {tr_body}"),
-        )
+    let (en_s, tr_s) = if let Some((vn_en, vn_tr)) = viewers {
+        let vp = if opts.lexical_verbs {
+            opts.verb_seed.wrapping_add(content_key) % 4
+        } else {
+            0
+        };
+        let (ve_clause, vt_clause) = match vp {
+            0 => (
+                format!("privately seen only by {vn_en}, {en_body}"),
+                format!("yalnızca {vn_tr} görürken {tr_body}"),
+            ),
+            1 => (
+                format!("observed exclusively by {vn_en}, {en_body}"),
+                format!("sadece {vn_tr} tanık olurken {tr_body}"),
+            ),
+            2 => (
+                format!("in private view of {vn_en} alone, {en_body}"),
+                format!("yalnız {vn_tr} tarafından görülerek {tr_body}"),
+            ),
+            _ => (
+                format!("witnessed only by {vn_en}, {en_body}"),
+                format!("başka kimse görmeden yalnızca {vn_tr} önünde {tr_body}"),
+            ),
+        };
+        format_reported_prefix(step_num, &ve_clause, &vt_clause, opts)
     } else {
-        (
-            if opts.reported {
-                format!("According to a report, at step {step_num}, {en_body}")
-            } else {
-                format!("At step {step_num}, {en_body}")
-            },
-            format!("{step_num}. adımda {tr_body}"),
-        )
+        format_reported_prefix(step_num, &en_body, &tr_body, opts)
     };
-    if opts.reported {
-        tr_s = format!("Bir rapora göre {tr_s}");
-    }
     (en_s, tr_s, en_pr, tr_pr)
 }
 
@@ -2255,16 +2402,7 @@ fn render_join_sentence(
             Some("ona"),
         ),
     };
-    let en_s = if opts.reported {
-        format!("According to a report, at step {step_num}, {en_b}")
-    } else {
-        format!("At step {step_num}, {en_b}")
-    };
-    let tr_s = if opts.reported {
-        format!("Bir rapora göre {step_num}. adımda {tr_b}")
-    } else {
-        format!("{step_num}. adımda {tr_b}")
-    };
+    let (en_s, tr_s) = format_reported_prefix(step_num, &en_b, &tr_b, opts);
     (en_s, tr_s, pr_en, pr_tr)
 }
 
@@ -2530,8 +2668,19 @@ fn realize_dag_plan_opts(
         let oe = &entities[oid as usize].canonical;
         let ot = &entities[oid as usize].aliases[0];
         let (en_init, tr_init) = render_owner_opening_sentence(ae, at, oe, ot, oi, opts);
-        push_init_sent_with_fact_span(&mut sents_en, &mut off_en, &mut spans_en, en_init, fid);
-        push_init_sent_with_fact_span(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_init, fid);
+        let init_en_m = vec![
+            (ae.clone(), ag, MentionKind::Canonical),
+            (oe.clone(), oid, MentionKind::Canonical),
+        ];
+        let init_tr_m = vec![
+            (tr_genitive(at, true), ag, MentionKind::Inflected),
+            (tr_locative(at, true), ag, MentionKind::Inflected),
+            (at.clone(), ag, MentionKind::Canonical),
+            (tr_accusative(ot, false), oid, MentionKind::Inflected),
+            (ot.clone(), oid, MentionKind::Canonical),
+        ];
+        push_init_sent_with_spans(&mut sents_en, &mut off_en, &mut spans_en, en_init, fid, &init_en_m);
+        push_init_sent_with_spans(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_init, fid, &init_tr_m);
     }
 
     let mut has_bitemporal = false;
@@ -2801,21 +2950,32 @@ fn realize_dag_plan_opts(
                     en_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
                 let pr_tr_t: Vec<(&str, SpanTarget)> =
                     tr_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
-                push_sent_with_spans(
+                let sw_en_m = vec![
+                    (ue.clone(), *u, MentionKind::Canonical),
+                    (ve.clone(), *v, MentionKind::Canonical),
+                ];
+                let sw_tr_m = vec![
+                    (ut.clone(), *u, MentionKind::Canonical),
+                    (tr_genitive(vt, true), *v, MentionKind::Inflected),
+                    (vt.clone(), *v, MentionKind::Canonical),
+                ];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &sw_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &sw_tr_m,
                 );
             }
             DagStep::JoinTransfer { donor, marker_obj } => {
@@ -2921,21 +3081,33 @@ fn realize_dag_plan_opts(
                         (s, tgt)
                     })
                     .collect();
-                push_sent_with_spans(
+                let jt_en_m = vec![
+                    (de.clone(), *donor, MentionKind::Canonical),
+                    (me.clone(), obj_base + *marker_obj, MentionKind::Canonical),
+                ];
+                let jt_tr_m = vec![
+                    (tr_genitive(dt, true), *donor, MentionKind::Inflected),
+                    (dt.clone(), *donor, MentionKind::Canonical),
+                    (tr_accusative(mt, false), obj_base + *marker_obj, MentionKind::Inflected),
+                    (mt.clone(), obj_base + *marker_obj, MentionKind::Canonical),
+                ];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &jt_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &jt_tr_m,
                 );
             }
             DagStep::DistractorSwap { u, v } => {
@@ -3101,21 +3273,32 @@ fn realize_dag_plan_opts(
                     en_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
                 let pr_tr_t: Vec<(&str, SpanTarget)> =
                     tr_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
-                push_sent_with_spans(
+                let sw_en_m = vec![
+                    (ue.clone(), *u, MentionKind::Canonical),
+                    (ve.clone(), *v, MentionKind::Canonical),
+                ];
+                let sw_tr_m = vec![
+                    (ut.clone(), *u, MentionKind::Canonical),
+                    (tr_genitive(vt, true), *v, MentionKind::Inflected),
+                    (vt.clone(), *v, MentionKind::Canonical),
+                ];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &sw_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &sw_tr_m,
                 );
             }
             DagStep::DistractorNonCommit { u, v, pol, modality } => {
@@ -3172,21 +3355,32 @@ fn realize_dag_plan_opts(
                     en_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
                 let pr_tr_t: Vec<(&str, SpanTarget)> =
                     tr_pr.into_iter().map(|(s, r)| (s, map_pr(r))).collect();
-                push_sent_with_spans(
+                let sw_en_m = vec![
+                    (ue.clone(), *u, MentionKind::Canonical),
+                    (ve.clone(), *v, MentionKind::Canonical),
+                ];
+                let sw_tr_m = vec![
+                    (ut.clone(), *u, MentionKind::Canonical),
+                    (tr_genitive(vt, true), *v, MentionKind::Inflected),
+                    (vt.clone(), *v, MentionKind::Canonical),
+                ];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &sw_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &sw_tr_m,
                 );
             }
             DagStep::BitemporalNote {
@@ -3224,21 +3418,42 @@ fn realize_dag_plan_opts(
                     });
                     let oe = &entities[oid as usize].canonical;
                     let ot = &entities[oid as usize].aliases[0];
-                    push_sent_with_spans(
+                    let ret_pick = if opts.lexical_verbs {
+                        opts.verb_seed.wrapping_add(*obj as usize) % 3
+                    } else {
+                        0
+                    };
+                    let (ret_en, ret_tr) = match ret_pick {
+                        0 => (
+                            format!("At step {step_num}, a tentative note about the {oe} was retracted."),
+                            format!("{step_num}. adımda {ot} hakkındaki geçici not geri çekildi."),
+                        ),
+                        1 => (
+                            format!("At step {step_num}, a provisional remark on the {oe} was withdrawn."),
+                            format!("{step_num}. adımda {ot} ile ilgili taslak kayıt iptal edildi."),
+                        ),
+                        _ => (
+                            format!("At step {step_num}, an earlier memo concerning the {oe} was revoked."),
+                            format!("{step_num}. adımda {ot} için düşülen eski not geri alındı."),
+                        ),
+                    };
+                    push_note_sent_with_spans(
                         &mut sents_en,
                         &mut off_en,
                         &mut spans_en,
-                        format!("At step {step_num}, a tentative note about the {oe} was retracted."),
-                        None,
-                        &[],
+                        ret_en,
+                        fid,
+                        false,
+                        &[(oe.clone(), oid, MentionKind::Canonical)],
                     );
-                    push_sent_with_spans(
+                    push_note_sent_with_spans(
                         &mut sents_tr,
                         &mut off_tr,
                         &mut spans_tr,
-                        format!("{step_num}. adımda {ot} hakkındaki geçici not geri çekildi."),
-                        None,
-                        &[],
+                        ret_tr,
+                        fid,
+                        false,
+                        &[(ot.clone(), oid, MentionKind::Canonical)],
                     );
                 } else {
                     let f_err = next_fact_id;
@@ -3289,21 +3504,46 @@ fn realize_dag_plan_opts(
                     });
                     let oe = &entities[oid as usize].canonical;
                     let ot = &entities[oid as usize].aliases[0];
-                    push_sent_with_spans(
+                    let bt_pick = if opts.lexical_verbs {
+                        opts.verb_seed.wrapping_add(*wrong_val as usize) % 4
+                    } else {
+                        0
+                    };
+                    let (bt_en, bt_tr) = match bt_pick {
+                        0 => (
+                            format!("At step {step_num}, the reading for the {oe} was corrected from {wrong_val} to {right_val}."),
+                            format!("{step_num}. adımda {ot} ölçümü {wrong_val} değerinden {right_val} değerine düzeltildi."),
+                        ),
+                        1 => (
+                            format!("At step {step_num}, a calibration log revised the {oe} value from {wrong_val} to {right_val}."),
+                            format!("{step_num}. adımda {ot} için kayıtlı değer {wrong_val} iken {right_val} olarak güncellendi."),
+                        ),
+                        2 => (
+                            format!("At step {step_num}, the recorded figure for the {oe} changed from {wrong_val} to {right_val}."),
+                            format!("{step_num}. adımda {ot} verisi {wrong_val} yerine {right_val} şeklinde revize edildi."),
+                        ),
+                        _ => (
+                            format!("At step {step_num}, staff amended the {oe} log entry from {wrong_val} to {right_val}."),
+                            format!("{step_num}. adımda {ot} defter kaydı {wrong_val} sayısından {right_val} sayısına düzeltildi."),
+                        ),
+                    };
+                    push_note_sent_with_spans(
                         &mut sents_en,
                         &mut off_en,
                         &mut spans_en,
-                        format!("At step {step_num}, the reading for the {oe} was corrected from {wrong_val} to {right_val}."),
-                        None,
-                        &[],
+                        bt_en,
+                        f_corr,
+                        false,
+                        &[(oe.clone(), oid, MentionKind::Canonical)],
                     );
-                    push_sent_with_spans(
+                    push_note_sent_with_spans(
                         &mut sents_tr,
                         &mut off_tr,
                         &mut spans_tr,
-                        format!("{step_num}. adımda {ot} ölçümü {wrong_val} değerinden {right_val} değerine düzeltildi."),
-                        None,
-                        &[],
+                        bt_tr,
+                        f_corr,
+                        false,
+                        &[(ot.clone(), oid, MentionKind::Canonical)],
                     );
                 }
             }
@@ -3341,41 +3581,68 @@ fn realize_dag_plan_opts(
                 source_claim_fids.push(fid);
                 let oe = &entities[oid as usize].canonical;
                 let ot = &entities[oid as usize].aliases[0];
-                if *conflicting {
-                    push_sent_with_spans(
-                        &mut sents_en,
-                        &mut off_en,
-                        &mut spans_en,
-                        format!("Two external reports conflicted on the {oe}."),
-                        None,
-                        &[],
-                    );
-                    push_sent_with_spans(
-                        &mut sents_tr,
-                        &mut off_tr,
-                        &mut spans_tr,
-                        format!("İki dış rapor {ot} hakkında çelişti."),
-                        None,
-                        &[],
-                    );
+                let er_pick = if opts.lexical_verbs {
+                    opts.verb_seed.wrapping_add(*obj as usize) % 4
                 } else {
-                    push_sent_with_spans(
-                        &mut sents_en,
-                        &mut off_en,
-                        &mut spans_en,
-                        format!("An external report tagged the {oe}."),
-                        None,
-                        &[],
-                    );
-                    push_sent_with_spans(
-                        &mut sents_tr,
-                        &mut off_tr,
-                        &mut spans_tr,
-                        format!("Bir dış rapor {ot} hakkında kayıt düştü."),
-                        None,
-                        &[],
-                    );
-                }
+                    0
+                };
+                let (er_en, er_tr) = if *conflicting {
+                    match er_pick {
+                        0 => (
+                            format!("Two external reports conflicted on the {oe}."),
+                            format!("İki dış rapor {ot} hakkında çelişti."),
+                        ),
+                        1 => (
+                            format!("Outside sources disagreed about the {oe}."),
+                            format!("Dış kaynaklar {ot} konusunda uyuşmadı."),
+                        ),
+                        2 => (
+                            format!("Conflicting claims were filed regarding the {oe}."),
+                            format!("{ot} üzerine çelişen iddialar bildirildi."),
+                        ),
+                        _ => (
+                            format!("Independent memos contradicted each other on the {oe}."),
+                            format!("Bağımsız notlar {ot} hakkında birbirini yalanladı."),
+                        ),
+                    }
+                } else {
+                    match er_pick {
+                        0 => (
+                            format!("An external report tagged the {oe}."),
+                            format!("Bir dış rapor {ot} hakkında kayıt düştü."),
+                        ),
+                        1 => (
+                            format!("An outside dispatch referenced the {oe}."),
+                            format!("Bir dış bildirim {ot} nesnesine atıf yaptı."),
+                        ),
+                        2 => (
+                            format!("A third-party log noted the {oe}."),
+                            format!("Üçüncü taraf kaydı {ot} hakkında not ekledi."),
+                        ),
+                        _ => (
+                            format!("A filed bulletin mentioned the {oe}."),
+                            format!("Bir bülten {ot} hakkında bilgi paylaştı."),
+                        ),
+                    }
+                };
+                push_note_sent_with_spans(
+                    &mut sents_en,
+                    &mut off_en,
+                    &mut spans_en,
+                    er_en,
+                    fid,
+                    true,
+                    &[(oe.clone(), oid, MentionKind::Canonical)],
+                );
+                push_note_sent_with_spans(
+                    &mut sents_tr,
+                    &mut off_tr,
+                    &mut spans_tr,
+                    er_tr,
+                    fid,
+                    true,
+                    &[(ot.clone(), oid, MentionKind::Canonical)],
+                );
             }
             DagStep::CondTransition { .. }
             | DagStep::CondJoin { .. }
@@ -3651,8 +3918,22 @@ fn realize_conditional_gate_plan(
         let oe = &entities[oi].canonical;
         let ot = &entities[oi].aliases[0];
         let (en_init, tr_init) = render_gate_opening_sentence(oe, ot, oi, opts);
-        push_init_sent_with_fact_span(&mut sents_en, &mut off_en, &mut spans_en, en_init, fid);
-        push_init_sent_with_fact_span(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_init, fid);
+        push_init_sent_with_spans(
+            &mut sents_en,
+            &mut off_en,
+            &mut spans_en,
+            en_init,
+            fid,
+            &[(oe.clone(), oi as u32, MentionKind::Canonical)],
+        );
+        push_init_sent_with_spans(
+            &mut sents_tr,
+            &mut off_tr,
+            &mut spans_tr,
+            tr_init,
+            fid,
+            &[(ot.clone(), oi as u32, MentionKind::Canonical)],
+        );
     }
 
     let mut tags: Vec<String> = vec![
@@ -3760,21 +4041,25 @@ fn realize_conditional_gate_plan(
                     .into_iter()
                     .map(|(_, pt)| (pt, SpanTarget::Entity(*gate_obj)))
                     .collect();
-                push_sent_with_spans(
+                let g_en_m = vec![(ge.clone(), *gate_obj, MentionKind::Canonical)];
+                let g_tr_m = vec![(gt.clone(), *gate_obj, MentionKind::Canonical)];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &g_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &g_tr_m,
                 );
             }
             DagStep::CondJoin {
@@ -3886,21 +4171,34 @@ fn realize_conditional_gate_plan(
                     .into_iter()
                     .map(|(_, pt)| (pt, SpanTarget::Entity(*target_obj)))
                     .collect();
-                push_sent_with_spans(
+                let cj_en_m = vec![
+                    (gae.clone(), *gate_a, MentionKind::Canonical),
+                    (gbe.clone(), *gate_b, MentionKind::Canonical),
+                    (te.clone(), *target_obj, MentionKind::Canonical),
+                ];
+                let cj_tr_m = vec![
+                    (gat.clone(), *gate_a, MentionKind::Canonical),
+                    (gbt.clone(), *gate_b, MentionKind::Canonical),
+                    (tr_accusative(tt, false), *target_obj, MentionKind::Inflected),
+                    (tt.clone(), *target_obj, MentionKind::Canonical),
+                ];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &cj_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &cj_tr_m,
                 );
             }
             DagStep::CondBlockedDistractor {
@@ -3959,21 +4257,25 @@ fn realize_conditional_gate_plan(
                     .into_iter()
                     .map(|(_, pt)| (pt, SpanTarget::Entity(*gate_obj)))
                     .collect();
-                push_sent_with_spans(
+                let g_en_m = vec![(ge.clone(), *gate_obj, MentionKind::Canonical)];
+                let g_tr_m = vec![(gt.clone(), *gate_obj, MentionKind::Canonical)];
+                push_event_sent_with_entity_spans(
                     &mut sents_en,
                     &mut off_en,
                     &mut spans_en,
                     en_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_en_t,
+                    &g_en_m,
                 );
-                push_sent_with_spans(
+                push_event_sent_with_entity_spans(
                     &mut sents_tr,
                     &mut off_tr,
                     &mut spans_tr,
                     tr_s,
-                    Some(ev_id),
+                    ev_id,
                     &pr_tr_t,
+                    &g_tr_m,
                 );
             }
             _ => {}
@@ -4497,9 +4799,11 @@ pub fn build_dag_first_world_group_with_variance(
     let mut rng_cf = SplitMix64::from_coords(base_mix, 3, group_id, 0xCF01);
     let mut rng_min = SplitMix64::from_coords(base_mix, 4, group_id, 0xA1B2);
     let mut rng_ent = SplitMix64::from_coords(base_mix, 5, group_id, 0xE471);
+    let mut rng_ovl = SplitMix64::from_coords(base_mix, 6, group_id, 0x07E7);
 
     // 0. Variable-length / multiword entity axis (strictly decoupled RNG stream)
     let mw_rate = sanitize_unit(variance.multiword_entity_rate);
+    let ovl_rate = sanitize_unit(variance.entity_name_overlap_rate);
     if mw_rate > 0.0 {
         for (a_en, a_tr) in &mut plan.actor_names {
             if ((rng_ent.next_u64() as f64) / (u64::MAX as f64)) < mw_rate {
@@ -4508,8 +4812,8 @@ pub fn build_dag_first_world_group_with_variance(
                 *a_tr = format!("{tt} {a_tr}");
             }
         }
-        let mut used_en: BTreeSet<String> = plan.obj_tuples.iter().map(|(_, e, _)| e.clone()).collect();
-        let mut used_tr: BTreeSet<String> = plan.obj_tuples.iter().map(|(_, _, t)| t.clone()).collect();
+        let mut used_en: Vec<String> = plan.obj_tuples.iter().map(|(_, e, _)| e.clone()).collect();
+        let mut used_tr: Vec<String> = plan.obj_tuples.iter().map(|(_, _, t)| t.clone()).collect();
         for oi in 0..plan.obj_tuples.len() {
             if ((rng_ent.next_u64() as f64) / (u64::MAX as f64)) < mw_rate {
                 let pool = if rng_ent.gen_bool() {
@@ -4521,18 +4825,65 @@ pub fn build_dag_first_world_group_with_variance(
                 let mut picked = None;
                 for off in 0..pool.len() {
                     let (oe, ot) = pool[(start + off) % pool.len()];
-                    if !used_en.contains(oe) && !used_tr.contains(ot) {
+                    let conflict = (0..used_en.len()).any(|j| {
+                        j != oi
+                            && if ovl_rate > 0.0 {
+                                used_en[j].eq_ignore_ascii_case(oe)
+                                    || used_tr[j].eq_ignore_ascii_case(ot)
+                            } else {
+                                objects_overlap(&used_en[j], oe) || objects_overlap(&used_tr[j], ot)
+                            }
+                    });
+                    if !conflict {
                         picked = Some((oe, ot));
                         break;
                     }
                 }
                 if let Some((oe, ot)) = picked {
-                    used_en.remove(&plan.obj_tuples[oi].1);
-                    used_tr.remove(&plan.obj_tuples[oi].2);
                     plan.obj_tuples[oi].1 = oe.to_owned();
                     plan.obj_tuples[oi].2 = ot.to_owned();
-                    used_en.insert(oe.to_owned());
-                    used_tr.insert(ot.to_owned());
+                    used_en[oi] = oe.to_owned();
+                    used_tr[oi] = ot.to_owned();
+                }
+            }
+        }
+    }
+
+    // 0b. Orthogonal entity-name overlap axis: when ovl_rate > 0.0, intentionally introduce
+    // realistic substring / shared-head-noun pairs (e.g. "wooden compass" + "carved wooden compass"
+    // or "red book" + "book") on secondary objects using an independent RNG stream.
+    if ovl_rate > 0.0 && plan.obj_tuples.len() >= 2 {
+        let combined: Vec<(&str, &str)> = OBJECTS_1WORD
+            .iter()
+            .chain(OBJECTS_3WORD.iter())
+            .chain(OBJECTS_BILINGUAL.iter())
+            .copied()
+            .collect();
+        for oi in 1..plan.obj_tuples.len() {
+            if ((rng_ovl.next_u64() as f64) / (u64::MAX as f64)) < ovl_rate {
+                let target_j = rng_ovl.gen_range_usize(oi);
+                let ref_en = plan.obj_tuples[target_j].1.clone();
+                let ref_tr = plan.obj_tuples[target_j].2.clone();
+                let start = rng_ovl.gen_range_usize(combined.len());
+                let mut picked = None;
+                for off in 0..combined.len() {
+                    let (oe, ot) = combined[(start + off) % combined.len()];
+                    if oe.eq_ignore_ascii_case(&ref_en) || ot.eq_ignore_ascii_case(&ref_tr) {
+                        continue;
+                    }
+                    let exact_dup = (0..plan.obj_tuples.len()).any(|j| {
+                        j != oi
+                            && (plan.obj_tuples[j].1.eq_ignore_ascii_case(oe)
+                                || plan.obj_tuples[j].2.eq_ignore_ascii_case(ot))
+                    });
+                    if !exact_dup && (objects_overlap(&ref_en, oe) || objects_overlap(&ref_tr, ot)) {
+                        picked = Some((oe, ot));
+                        break;
+                    }
+                }
+                if let Some((oe, ot)) = picked {
+                    plan.obj_tuples[oi].1 = oe.to_owned();
+                    plan.obj_tuples[oi].2 = ot.to_owned();
                 }
             }
         }

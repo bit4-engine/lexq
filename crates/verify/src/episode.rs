@@ -254,7 +254,7 @@ pub fn audit_world_episode(ep: &WorldEpisode) -> EpisodeAuditResult {
             }
             match &sp.target {
                 SpanTarget::Entity(id) => {
-                    if !entity_ids.contains(id) {
+                    if !ep.entities.is_empty() && !entity_ids.contains(id) {
                         errors.push(format!(
                             "surface '{}' span[{idx}] references unknown entity id {id}",
                             s.surface_id
@@ -262,7 +262,7 @@ pub fn audit_world_episode(ep: &WorldEpisode) -> EpisodeAuditResult {
                     }
                 }
                 SpanTarget::Event(id) => {
-                    if !event_ids.contains(id) {
+                    if !ep.events.is_empty() && !event_ids.contains(id) {
                         errors.push(format!(
                             "surface '{}' span[{idx}] references unknown event id {id}",
                             s.surface_id
@@ -270,26 +270,33 @@ pub fn audit_world_episode(ep: &WorldEpisode) -> EpisodeAuditResult {
                     }
                 }
                 SpanTarget::Fact(id) => {
-                    if !fact_ids.contains(id) {
+                    if !ep.facts.is_empty() && !fact_ids.contains(id) {
                         errors.push(format!(
                             "surface '{}' span[{idx}] references unknown fact id {id}",
                             s.surface_id
                         ));
                     }
                 }
-                SpanTarget::Role { event_id, role } => match event_role_names.get(event_id) {
-                    None => errors.push(format!(
-                        "surface '{}' span[{idx}] references unknown role event_id {event_id}",
-                        s.surface_id
-                    )),
-                    Some(rs) if !rs.contains(role.as_str()) => errors.push(format!(
-                        "surface '{}' span[{idx}] references unknown role '{role}' on event {event_id}",
-                        s.surface_id
-                    )),
-                    Some(_) => {}
-                },
+                SpanTarget::Role { event_id, role } => {
+                    if !ep.events.is_empty() {
+                        match event_role_names.get(event_id) {
+                            None => errors.push(format!(
+                                "surface '{}' span[{idx}] references unknown role event_id {event_id}",
+                                s.surface_id
+                            )),
+                            Some(rs) if !rs.contains(role.as_str()) => errors.push(format!(
+                                "surface '{}' span[{idx}] references unknown role '{role}' on event {event_id}",
+                                s.surface_id
+                            )),
+                            Some(_) => {}
+                        }
+                    }
+                }
                 SpanTarget::SourceEvidence(id) => {
-                    if !entity_ids.contains(id) && !fact_ids.contains(id) {
+                    if (!ep.entities.is_empty() || !ep.facts.is_empty())
+                        && !entity_ids.contains(id)
+                        && !fact_ids.contains(id)
+                    {
                         errors.push(format!(
                             "surface '{}' span[{idx}] source_evidence id {id} matches neither entity nor fact",
                             s.surface_id

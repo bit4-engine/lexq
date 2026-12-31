@@ -75,7 +75,8 @@ eps, report = lexq.generate_curriculum_episodes({
     "variance": {
         "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
         "lexical_verb_diversity": True, "opening_style_diversity": True, "multiword_entity_rate": 0.45,
-        "query_paraphrase_diversity": True, "epistemic_rate": 0.5, "allow_asymmetric_visibility": True,
+        "entity_name_overlap_rate": 0.15, "query_paraphrase_diversity": True,
+        "epistemic_rate": 0.5, "allow_asymmetric_visibility": True,
         "bitemporal_note_rate": 0.25, "external_report_rate": 0.25, "evidential_prefix_rate": 0.30,
         "counterfactual_rate": 1.0, "emit_order_permutation_sibling": True, "emit_equifinal_sibling": True,
         "anti_recency_tail_swaps": True,  # calibrated (0:50%, 1:25%, 2:25%)

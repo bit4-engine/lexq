@@ -195,6 +195,36 @@ fn audit_accepts_valid_and_rejects_violations() {
     bad_unsat.info_trace[0].world_entropy_after_bits = None;
     bad_unsat.info_trace[0].role = InfoStepRole::Informative;
     assert!(!audit_world_episode(&bad_unsat).ok);
+
+    // 8. Masked view SURFACES_AND_SPANS MUST preserve all spans AND pass audit_world_episode
+    let mut ep_with_fact_ev_spans = ep.clone();
+    ep_with_fact_ev_spans.surfaces[0].spans.push(TextSpan {
+        byte_start: 0,
+        byte_end: ep.surfaces[0].text.len(),
+        target: SpanTarget::Event(20),
+        mention_kind: MentionKind::Verbatim,
+    });
+    ep_with_fact_ev_spans.surfaces[0].spans.push(TextSpan {
+        byte_start: 0,
+        byte_end: ep.surfaces[0].text.len(),
+        target: SpanTarget::Fact(10),
+        mention_kind: MentionKind::Verbatim,
+    });
+    let masked = ep_with_fact_ev_spans.masked_view(lexq_core::episode::EpisodeViewMask::SURFACES_AND_SPANS);
+    assert!(masked.facts.is_empty() && masked.events.is_empty());
+    assert_eq!(masked.surfaces[0].spans.len(), ep_with_fact_ev_spans.surfaces[0].spans.len());
+    let mr = audit_world_episode(&masked);
+    assert!(mr.ok, "masked SURFACES_AND_SPANS must pass audit preserving spans: {:?}", mr.errors);
+
+    // Full episode with unknown Fact/Event span ID MUST still fail audit
+    let mut bad_full_span = ep_with_fact_ev_spans;
+    bad_full_span.surfaces[0].spans.push(TextSpan {
+        byte_start: 0,
+        byte_end: 4,
+        target: SpanTarget::Fact(999),
+        mention_kind: MentionKind::Verbatim,
+    });
+    assert!(!audit_world_episode(&bad_full_span).ok);
 }
 
 #[test]
