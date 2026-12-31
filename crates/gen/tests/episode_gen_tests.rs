@@ -454,6 +454,50 @@ fn compositional_world_multi_phenomenon_and_large_compound_ood() {
             "unnatural Turkish locative in {}: {tr}",
             ep.domain_id
         );
+        for s in &ep.surfaces {
+            let sp_eids: BTreeSet<u32> = s
+                .spans
+                .iter()
+                .filter_map(|sp| match sp.target {
+                    SpanTarget::Event(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            for ev in &ep.events {
+                assert!(
+                    sp_eids.contains(&ev.id),
+                    "missing Event({}) span ({}) on {} ep {} surf {}",
+                    ev.id,
+                    ev.relation,
+                    ep.domain_id,
+                    ep.episode_id,
+                    s.surface_id
+                );
+            }
+        }
+    }
+    for ep in train.iter().chain(eval.iter()) {
+        for s in &ep.surfaces {
+            let sp_eids: BTreeSet<u32> = s
+                .spans
+                .iter()
+                .filter_map(|sp| match sp.target {
+                    SpanTarget::Event(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            for ev in &ep.events {
+                assert!(
+                    sp_eids.contains(&ev.id),
+                    "missing Event({}) span ({}) in compound_ood {} ep {} surf {}",
+                    ev.id,
+                    ev.relation,
+                    ep.domain_id,
+                    ep.episode_id,
+                    s.surface_id
+                );
+            }
+        }
     }
 }
 

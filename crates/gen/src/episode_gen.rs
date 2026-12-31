@@ -775,8 +775,36 @@ fn build_csp_info_gain_group(
             unresolved_vars: Vec::new(),
             optimal_next_queries: Vec::new(),
         });
-        let c_en = format!("{text_en} {} arrives before {}.", names[d], names[a]);
-        let c_tr = format!("{text_tr} {} {} önce gelir.", names[d], tr_ablative(names[a], true));
+        let bad_en_sent = format!("{} arrives before {}.", names[d], names[a]);
+        let bad_tr_sent = format!("{} {} önce gelir.", names[d], tr_ablative(names[a], true));
+        let c_en = format!("{text_en} {bad_en_sent}");
+        let c_tr = format!("{text_tr} {bad_tr_sent}");
+        let mut c_spans_en = Vec::new();
+        let mut c_spans_tr = Vec::new();
+        for (i, nm) in names.iter().enumerate() {
+            if let Some(sp) = span_for(&c_en, nm, SpanTarget::Entity(i as u32), MentionKind::Canonical) {
+                c_spans_en.push(sp);
+            }
+            if let Some(sp) = span_for(&c_tr, nm, SpanTarget::Entity(i as u32), MentionKind::Canonical) {
+                c_spans_tr.push(sp);
+            }
+        }
+        for (i, ev_line) in clue_en.iter().enumerate() {
+            if let Some(sp) = span_for(&c_en, ev_line, SpanTarget::Event((i + 1) as u32), MentionKind::Verbatim) {
+                c_spans_en.push(sp);
+            }
+        }
+        for (i, ev_line) in clue_tr.iter().enumerate() {
+            if let Some(sp) = span_for(&c_tr, ev_line, SpanTarget::Event((i + 1) as u32), MentionKind::Verbatim) {
+                c_spans_tr.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&c_en, &bad_en_sent, SpanTarget::Event(5), MentionKind::Verbatim) {
+            c_spans_en.push(sp);
+        }
+        if let Some(sp) = span_for(&c_tr, &bad_tr_sent, SpanTarget::Event(5), MentionKind::Verbatim) {
+            c_spans_tr.push(sp);
+        }
         out.push(WorldEpisode {
             schema_version: WORLD_EPISODE_SCHEMA_VERSION,
             episode_id: contra_id,
@@ -803,14 +831,14 @@ fn build_csp_info_gain_group(
                     lang: Lang::En,
                     text: c_en,
                     style_tags: vec!["contradiction".to_owned()],
-                    spans: Vec::new(),
+                    spans: c_spans_en,
                 },
                 SurfaceRealization {
                     surface_id: "s_tr".to_owned(),
                     lang: Lang::Tr,
                     text: c_tr,
                     style_tags: vec!["contradiction".to_owned()],
-                    spans: Vec::new(),
+                    spans: c_spans_tr,
                 },
             ],
             queries: vec![EpisodeQuery {
@@ -1000,11 +1028,13 @@ fn build_state_transfer_group(
 
     let ev1_en_sent = format!("{a_en} gave the {obj_en} to {b_en}.");
     let text_en_active = format!("{ev1_en_sent} {ev2_en}");
-    let text_en_converse = format!("{b_en} received the {obj_en} from {a_en}. {ev2_en}");
+    let ev1_en_conv = format!("{b_en} received the {obj_en} from {a_en}.");
+    let text_en_converse = format!("{ev1_en_conv} {ev2_en}");
     let ev1_en_coref = format!("{a_en} held the {obj_en} and handed it to {b_en}.");
     let text_en_coref = format!("{ev1_en_coref} {ev2_en}");
     let ev1_tr_sent = format!("{a_tr} {obj_tr_acc} {b_tr_dat} verdi.");
     let text_tr_sov = format!("{ev1_tr_sent} {ev2_tr}");
+    let ev1_tr_conv = format!("{b_tr} {obj_tr_acc} {} aldı.", tr_ablative(a_tr, true));
     let ev1_tr_coref = format!("{a_tr} {obj_tr_acc} aldı ve onu {b_tr_dat} verdi.");
     let text_tr_coref = format!("{ev1_tr_coref} {ev2_tr}");
 
@@ -1027,6 +1057,11 @@ fn build_state_transfer_group(
         spans_en.push(sp);
     }
     let mut spans_coref = Vec::new();
+    for (needle, eid) in [(a_en, 0u32), (b_en, 1), (c_en, 2), (obj_en, 3)] {
+        if let Some(sp) = span_for(&text_en_coref, needle, SpanTarget::Entity(eid), MentionKind::Canonical) {
+            spans_coref.push(sp);
+        }
+    }
     if let Some(sp) = span_for(&text_en_coref, " it ", SpanTarget::Entity(3), MentionKind::Pronoun) {
         spans_coref.push(TextSpan {
             byte_start: sp.byte_start + 1,
@@ -1036,6 +1071,9 @@ fn build_state_transfer_group(
         });
     }
     if let Some(sp) = span_for(&text_en_coref, &ev1_en_coref, SpanTarget::Event(10), MentionKind::Verbatim) {
+        spans_coref.push(sp);
+    }
+    if let Some(sp) = span_for(&text_en_coref, &ev2_en, SpanTarget::Event(11), MentionKind::Verbatim) {
         spans_coref.push(sp);
     }
     let mut spans_tr = Vec::new();
@@ -1056,10 +1094,23 @@ fn build_state_transfer_group(
         spans_tr.push(sp);
     }
     let mut spans_tr_coref = Vec::new();
+    for (needle, eid, mk) in [
+        (a_tr, 0u32, MentionKind::Canonical),
+        (b_tr, 1, MentionKind::Inflected),
+        (c_tr, 2, MentionKind::Inflected),
+        (obj_tr, 3, MentionKind::Inflected),
+    ] {
+        if let Some(sp) = span_for(&text_tr_coref, needle, SpanTarget::Entity(eid), mk) {
+            spans_tr_coref.push(sp);
+        }
+    }
     if let Some(sp) = span_for(&text_tr_coref, "onu", SpanTarget::Entity(3), MentionKind::Pronoun) {
         spans_tr_coref.push(sp);
     }
     if let Some(sp) = span_for(&text_tr_coref, &ev1_tr_coref, SpanTarget::Event(10), MentionKind::Verbatim) {
+        spans_tr_coref.push(sp);
+    }
+    if let Some(sp) = span_for(&text_tr_coref, &ev2_tr, SpanTarget::Event(11), MentionKind::Verbatim) {
         spans_tr_coref.push(sp);
     }
 
@@ -1158,6 +1209,50 @@ fn build_state_transfer_group(
     let mut out = vec![root];
     if include_contrasts {
         // 1. Paraphrase sibling (preserves meaning, same final owner = b)
+        let text_tr_converse = format!("{ev1_tr_conv} {ev2_tr}");
+        let mut p_spans_en = Vec::new();
+        for (needle, eid) in [(a_en, 0u32), (b_en, 1), (c_en, 2), (obj_en, 3)] {
+            if let Some(sp) = span_for(&text_en_converse, needle, SpanTarget::Entity(eid), MentionKind::Canonical) {
+                p_spans_en.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&text_en_converse, &ev1_en_conv, SpanTarget::Event(10), MentionKind::Verbatim) {
+            p_spans_en.push(sp);
+        }
+        if let Some(sp) = span_for(&text_en_converse, &ev2_en, SpanTarget::Event(11), MentionKind::Verbatim) {
+            p_spans_en.push(sp);
+        }
+        for (needle, role) in [(a_en, "agent"), (b_en, "recipient"), (obj_en, "theme")] {
+            if let Some(sp) = span_for(&text_en_converse, needle, SpanTarget::Role { event_id: 10, role: role.to_owned() }, MentionKind::Canonical) {
+                p_spans_en.push(sp);
+            }
+        }
+        let mut p_spans_tr = Vec::new();
+        for (needle, eid, mk) in [
+            (a_tr, 0u32, MentionKind::Inflected),
+            (b_tr, 1, MentionKind::Canonical),
+            (c_tr, 2, MentionKind::Inflected),
+            (obj_tr, 3, MentionKind::Inflected),
+        ] {
+            if let Some(sp) = span_for(&text_tr_converse, needle, SpanTarget::Entity(eid), mk) {
+                p_spans_tr.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&text_tr_converse, &ev1_tr_conv, SpanTarget::Event(10), MentionKind::Verbatim) {
+            p_spans_tr.push(sp);
+        }
+        if let Some(sp) = span_for(&text_tr_converse, &ev2_tr, SpanTarget::Event(11), MentionKind::Verbatim) {
+            p_spans_tr.push(sp);
+        }
+        for (needle, role, mk) in [
+            (a_tr, "agent", MentionKind::Inflected),
+            (b_tr, "recipient", MentionKind::Canonical),
+            (obj_tr, "theme", MentionKind::Inflected),
+        ] {
+            if let Some(sp) = span_for(&text_tr_converse, needle, SpanTarget::Role { event_id: 10, role: role.to_owned() }, mk) {
+                p_spans_tr.push(sp);
+            }
+        }
         out.push(WorldEpisode {
             schema_version: WORLD_EPISODE_SCHEMA_VERSION,
             episode_id: para_id,
@@ -1183,14 +1278,14 @@ fn build_state_transfer_group(
                     lang: Lang::En,
                     text: text_en_converse,
                     style_tags: vec!["converse".to_owned()],
-                    spans: Vec::new(),
+                    spans: p_spans_en,
                 },
                 SurfaceRealization {
                     surface_id: "s_tr_converse".to_owned(),
                     lang: Lang::Tr,
-                    text: format!("{b_tr} {obj_tr_acc} {} aldı. {ev2_tr}", tr_ablative(a_tr, true)),
+                    text: text_tr_converse,
                     style_tags: vec!["converse".to_owned()],
-                    spans: Vec::new(),
+                    spans: p_spans_tr,
                 },
             ],
             queries: vec![EpisodeQuery {
@@ -1247,6 +1342,44 @@ fn build_state_transfer_group(
             ("theme".to_owned(), SemanticValue::Entity(3)),
         ];
         ev1_swap.unchanged_entity_ids = vec![1];
+        let swap_en = format!("{a_en} gave the {obj_en} to {c_en}.");
+        let swap_tr = format!("{a_tr} {obj_tr_acc} {c_tr_dat} verdi.");
+        let mut s_spans_en = Vec::new();
+        for (needle, eid) in [(a_en, 0u32), (c_en, 2), (obj_en, 3)] {
+            if let Some(sp) = span_for(&swap_en, needle, SpanTarget::Entity(eid), MentionKind::Canonical) {
+                s_spans_en.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&swap_en, &swap_en, SpanTarget::Event(10), MentionKind::Verbatim) {
+            s_spans_en.push(sp);
+        }
+        for (needle, role) in [(a_en, "agent"), (c_en, "recipient"), (obj_en, "theme")] {
+            if let Some(sp) = span_for(&swap_en, needle, SpanTarget::Role { event_id: 10, role: role.to_owned() }, MentionKind::Canonical) {
+                s_spans_en.push(sp);
+            }
+        }
+        let mut s_spans_tr = Vec::new();
+        for (needle, eid, mk) in [
+            (a_tr, 0u32, MentionKind::Canonical),
+            (c_tr, 2, MentionKind::Inflected),
+            (obj_tr, 3, MentionKind::Inflected),
+        ] {
+            if let Some(sp) = span_for(&swap_tr, needle, SpanTarget::Entity(eid), mk) {
+                s_spans_tr.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&swap_tr, &swap_tr, SpanTarget::Event(10), MentionKind::Verbatim) {
+            s_spans_tr.push(sp);
+        }
+        for (needle, role, mk) in [
+            (a_tr, "agent", MentionKind::Canonical),
+            (c_tr, "recipient", MentionKind::Inflected),
+            (obj_tr, "theme", MentionKind::Inflected),
+        ] {
+            if let Some(sp) = span_for(&swap_tr, needle, SpanTarget::Role { event_id: 10, role: role.to_owned() }, mk) {
+                s_spans_tr.push(sp);
+            }
+        }
         out.push(WorldEpisode {
             schema_version: WORLD_EPISODE_SCHEMA_VERSION,
             episode_id: swap_id,
@@ -1270,16 +1403,16 @@ fn build_state_transfer_group(
                 SurfaceRealization {
                     surface_id: "s_en_swap".to_owned(),
                     lang: Lang::En,
-                    text: format!("{a_en} gave the {obj_en} to {c_en}."),
+                    text: swap_en,
                     style_tags: vec!["role_swap".to_owned()],
-                    spans: Vec::new(),
+                    spans: s_spans_en,
                 },
                 SurfaceRealization {
                     surface_id: "s_tr_swap".to_owned(),
                     lang: Lang::Tr,
-                    text: format!("{a_tr} {obj_tr_acc} {c_tr_dat} verdi."),
+                    text: swap_tr,
                     style_tags: vec!["role_swap".to_owned()],
-                    spans: Vec::new(),
+                    spans: s_spans_tr,
                 },
             ],
             queries: vec![EpisodeQuery {
@@ -1316,6 +1449,44 @@ fn build_state_transfer_group(
                 revision_kind: RevisionKind::Initial,
             },
         );
+        let neg_en = format!("{a_en} did not give the {obj_en} to {b_en}.");
+        let neg_tr = format!("{a_tr} {obj_tr_acc} {b_tr_dat} vermedi.");
+        let mut n_spans_en = Vec::new();
+        for (needle, eid) in [(a_en, 0u32), (b_en, 1), (obj_en, 3)] {
+            if let Some(sp) = span_for(&neg_en, needle, SpanTarget::Entity(eid), MentionKind::Canonical) {
+                n_spans_en.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&neg_en, &neg_en, SpanTarget::Event(10), MentionKind::Verbatim) {
+            n_spans_en.push(sp);
+        }
+        for (needle, role) in [(a_en, "agent"), (b_en, "recipient"), (obj_en, "theme")] {
+            if let Some(sp) = span_for(&neg_en, needle, SpanTarget::Role { event_id: 10, role: role.to_owned() }, MentionKind::Canonical) {
+                n_spans_en.push(sp);
+            }
+        }
+        let mut n_spans_tr = Vec::new();
+        for (needle, eid, mk) in [
+            (a_tr, 0u32, MentionKind::Canonical),
+            (b_tr, 1, MentionKind::Inflected),
+            (obj_tr, 3, MentionKind::Inflected),
+        ] {
+            if let Some(sp) = span_for(&neg_tr, needle, SpanTarget::Entity(eid), mk) {
+                n_spans_tr.push(sp);
+            }
+        }
+        if let Some(sp) = span_for(&neg_tr, &neg_tr, SpanTarget::Event(10), MentionKind::Verbatim) {
+            n_spans_tr.push(sp);
+        }
+        for (needle, role, mk) in [
+            (a_tr, "agent", MentionKind::Canonical),
+            (b_tr, "recipient", MentionKind::Inflected),
+            (obj_tr, "theme", MentionKind::Inflected),
+        ] {
+            if let Some(sp) = span_for(&neg_tr, needle, SpanTarget::Role { event_id: 10, role: role.to_owned() }, mk) {
+                n_spans_tr.push(sp);
+            }
+        }
         out.push(WorldEpisode {
             schema_version: WORLD_EPISODE_SCHEMA_VERSION,
             episode_id: pol_id,
@@ -1365,16 +1536,16 @@ fn build_state_transfer_group(
                 SurfaceRealization {
                     surface_id: "s_en_neg".to_owned(),
                     lang: Lang::En,
-                    text: format!("{a_en} did not give the {obj_en} to {b_en}."),
+                    text: neg_en,
                     style_tags: vec!["negated".to_owned()],
-                    spans: Vec::new(),
+                    spans: n_spans_en,
                 },
                 SurfaceRealization {
                     surface_id: "s_tr_neg".to_owned(),
                     lang: Lang::Tr,
-                    text: format!("{a_tr} {obj_tr_acc} {b_tr_dat} vermedi."),
+                    text: neg_tr,
                     style_tags: vec!["negated".to_owned()],
-                    spans: Vec::new(),
+                    spans: n_spans_tr,
                 },
             ],
             queries: vec![EpisodeQuery {

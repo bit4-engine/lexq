@@ -1,0 +1,14 @@
+{
+  "seed": 2028,
+  "train_episodes": 133,
+  "eval_episodes": 30,
+  "train_groups": 72,
+  "eval_groups": 14,
+  "train_compound_sigs": 34,
+  "eval_compound_sigs": 9,
+  "atomic_tags_in_eval": 36,
+  "atomic_tags_covered_in_train": 36,
+  "group_overlap": 0,
+  "compound_overlap": 0,
+  "all_episode_compound_overlap": 0
+}

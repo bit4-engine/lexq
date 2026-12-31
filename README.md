@@ -153,8 +153,8 @@ distill_batch = session.distill_records
 `WorldEpisode` (`schema_version = 1`) exports grounded worlds, orthogonal semantic/epistemic axes (`Polarity`, `Modality`, `Tense`, `Evidentiality`, `EpistemicStatus`, `SourceReliability`), bitemporal intervals (`valid_from`/`valid_until` and `recorded_from`/`recorded_until`), observer visibility (`{"kind": "agents", "ids": [...]}`), observation, and dynamic nested belief tracking (including post-private global swaps via `EpistemicStatus::AgentBelief`), exact-or-bounded `InfoGainTrace` (world + target EIG, query cost, minimal UNSAT core), bilingual EN+TR surfaces with UTF-8 byte spans, and linked contrast siblings sharing a single `episode_group_id`. It imposes no downstream opcodes, registers, or VM format.
 
 - **Specs & Handoff:** [docs/WORLD_EPISODE_INTEGRATION_SPEC.md](docs/WORLD_EPISODE_INTEGRATION_SPEC.md) · [docs/MAYA_INTEGRATION_HANDOFF.md](docs/MAYA_INTEGRATION_HANDOFF.md)
-- **Stage 2D Orthogonal Variance & DAG-First Topologies:** 6 controlled-depth topologies (`linear_chain`, `fork_join`, `branching_tree`, `cycle_return`, `nested_epistemic`, `conditional_gate`), 6 EN+TR syntactic styles (`canonical`, `passive`, `inverted`, `object_fronted`, `pronoun_coref`, `pro_drop`), BoW-invariant `order_perm`, 6-topology `equifinal`, and calibrated `(0: 50%, 1: 25%, 2: 25%)` `anti_recency_tail_swaps` eliminating both positive and inverse recency shortcuts.
-- **Fixture Packs:** Recommended clean Stage 2D pack [`fixtures/world_episode_stage2d_v1/`](fixtures/world_episode_stage2d_v1/README.md) (`all_episode_compound_overlap == 0`, `32/32` root atomic tags covered); frozen legacy [`fixtures/world_episode_v1/`](fixtures/world_episode_v1/README.md) preserved untouched for backward compatibility.
+- **Stage 2D v2 Orthogonal Variance & DAG-First Topologies:** 6 controlled-depth topologies (`linear_chain`, `fork_join`, `branching_tree`, `cycle_return`, `nested_epistemic`, `conditional_gate`), 6 EN+TR syntactic styles (`canonical`, `passive`, `inverted`, `object_fronted`, `pronoun_coref`, `pro_drop`), `opening_style_diversity` with verbatim `step=0` `SpanTarget::Fact(fid)` spans, `multiword_entity_rate` (titled 2-word actors + 1-/3-word objects), `query_paraphrase_diversity`, explicit `bitemporal_note_rate` / `external_report_rate` / `evidential_prefix_rate`, BoW-invariant `order_perm`, 6-topology `equifinal`, and calibrated `(0: 50%, 1: 25%, 2: 25%)` `anti_recency_tail_swaps`.
+- **Fixture Packs:** Recommended clean Stage 2D v2 pack [`fixtures/world_episode_stage2d_v2/`](fixtures/world_episode_stage2d_v2/README.md) (`0` missing `SpanTarget::Event` spans across ALL families & siblings, `all_episode_compound_overlap == 0`, `36/36` root atomic tags covered, full `curriculum_spec` recorded in `manifest.json`); frozen [`fixtures/world_episode_stage2d_v1/`](fixtures/world_episode_stage2d_v1/README.md) and [`fixtures/world_episode_v1/`](fixtures/world_episode_v1/README.md) preserved untouched for regression comparison.
 
 ```bash
 # Generate JSONL + zero-copy .lxep binary shards across all 6 families
@@ -166,9 +166,9 @@ lexq-cli episode-eval ./data/episodes/episodes_shard_0000.lxep ./preds.jsonl
 
 # Generate failure-driven Stage 2D curriculum or clean versioned fixture pack
 lexq-cli episode-curriculum --count 200 --depths 2,4,6 --distractors 2 --anti-recency --order-perm --equifinal --out-dir ./data/curr
-lexq-cli episode-fixture-pack --stage2d --out-dir ./fixtures/world_episode_stage2d_v1 --seed 2027
+lexq-cli episode-fixture-pack --stage2d-v2 --out-dir ./fixtures/world_episode_stage2d_v2 --seed 2028
 
-# Independent pure-Python cross-verifier (988 episodes, 296 counterfactual pairs, shortcut audit gate)
+# Independent pure-Python cross-verifier (1,359 episodes across 3 packs, 296 counterfactual pairs, shortcut audit gate)
 python3 scripts/verify_world_episodes_independent.py
 ```
 

@@ -550,10 +550,10 @@ const bibtex = `@software{bit4_lexq_2026,
 
         <div class="rounded-lg border border-[var(--border-hair)] bg-[var(--surface)] p-4 sm:p-5 space-y-1.5">
           <div class="font-mono-code text-xs font-semibold text-[var(--amber)]">
-            3 · Stage 2D Orthogonal Variance &amp; Shortcut Hygiene
+            3 · Stage 2D v2 Orthogonal Variance &amp; Shortcut Hygiene
           </div>
           <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
-            Decoupled RNG streams drive 6 EN+TR syntactic styles (incl. natural <code class="font-mono-code text-xs">pro_drop</code> and spoken foreign silent-<code class="font-mono-code text-xs">e</code>/<code class="font-mono-code text-xs">-x</code> morphology), BoW-invariant <code class="font-mono-code text-xs">order_perm</code> pairs, 6-topology <code class="font-mono-code text-xs">equifinal</code> pairs, dynamic <code class="font-mono-code text-xs">obs_belief_holder</code> tracking across post-private global swaps, and calibrated <code class="font-mono-code text-xs">(0:50%, 1:25%, 2:25%)</code> <code class="font-mono-code text-xs">anti_recency_tail_swaps</code> eliminating both positive (<code class="font-mono-code text-xs">27.0%</code>) and inverse (<code class="font-mono-code text-xs">22.3%</code>) recency shortcuts.
+            Decoupled RNG streams drive 6 EN+TR syntactic styles (incl. <code class="font-mono-code text-xs">pro_drop</code> and foreign silent-<code class="font-mono-code text-xs">e</code>/<code class="font-mono-code text-xs">-x</code> phonology), 6 balanced <code class="font-mono-code text-xs">step=0</code> openings with verbatim <code class="font-mono-code text-xs">SpanTarget::Fact</code> spans, titled multiword actors &amp; 1/2/3-word objects, 4–6 query paraphrases, explicit non-event distractor rates, and calibrated <code class="font-mono-code text-xs">(0:50%, 1:25%, 2:25%)</code> <code class="font-mono-code text-xs">anti_recency_tail_swaps</code> (<code class="font-mono-code text-xs">pick=27.0%</code>, <code class="font-mono-code text-xs">elim=22.3%</code>).
           </p>
         </div>
 
@@ -562,7 +562,7 @@ const bibtex = `@software{bit4_lexq_2026,
             4 · Clean Fixtures &amp; Pure-Python Cross-Verification
           </div>
           <p class="text-xs sm:text-sm leading-relaxed text-[var(--ink-muted)]">
-            Clean versioned <code class="font-mono-code text-xs">fixtures/world_episode_stage2d_v1/</code> ships with <code class="font-mono-code text-xs">all_episode_compound_overlap == 0</code> and 32/32 root atomic tags covered (frozen legacy <code class="font-mono-code text-xs">world_episode_v1/</code> untouched). Audited by <code class="font-mono-code text-xs">scripts/verify_world_episodes_independent.py</code> (<strong>988/988 episodes</strong>, 296 counterfactual pairs, AFLite-style shortcut gate, <strong>101/101 Rust tests</strong>, <strong>9/9 Python tests</strong>).
+            Clean versioned <code class="font-mono-code text-xs">fixtures/world_episode_stage2d_v2/</code> ships with <strong>0 missing Event spans</strong> across all 6 families &amp; siblings, <code class="font-mono-code text-xs">all_episode_compound_overlap == 0</code>, and exact <code class="font-mono-code text-xs">curriculum_spec</code> in <code class="font-mono-code text-xs">manifest.json</code> (frozen <code class="font-mono-code text-xs">v1</code> &amp; <code class="font-mono-code text-xs">stage2d_v1</code> untouched). Audited by <code class="font-mono-code text-xs">scripts/verify_world_episodes_independent.py</code> (<strong>1,359/1,359 episodes</strong>, 296 counterfactual pairs, <strong>102/102 Rust tests</strong>, <strong>9/9 Python tests</strong>).
           </p>
         </div>
       </div>
@@ -637,7 +637,7 @@ const bibtex = `@software{bit4_lexq_2026,
                 </tr>
                 <tr>
                   <td class="px-4 py-2.5 text-[var(--ink)] font-semibold">Adversarial Episode Verifier</td>
-                  <td class="px-4 py-2.5 text-[var(--ink-muted)]">1,600-case mutation matrix + 988 py cross-verify</td>
+                  <td class="px-4 py-2.5 text-[var(--ink-muted)]">1,600-case mutation matrix + 1,359 py cross-verify</td>
                   <td class="px-4 py-2.5 text-[var(--emerald)]">0.0000 FA · 0.0000 FR · 0 sibling leak</td>
                 </tr>
               </tbody>

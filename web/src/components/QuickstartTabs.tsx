@@ -62,19 +62,21 @@ rep = lexq.audit_dataset("./data/pstage0/shard_00000.txt.zst", mode="pretrain")`
     lang: 'python',
     code: `import lexq
 
-# 1. Zero-copy mmap read over clean Stage 2D .lxep v1 shard (0 sibling sig leak)
-with lexq.open_episode_shard("fixtures/world_episode_stage2d_v1/stage2d_curriculum.lxep") as shard:
+# 1. Zero-copy mmap read over clean Stage 2D v2 .lxep v1 shard (0 missing Event spans, 0 sibling sig leak)
+with lexq.open_episode_shard("fixtures/world_episode_stage2d_v2/stage2d_curriculum.lxep") as shard:
     ep = shard[0]
     for ev in ep["events"]:
         vis = ev["visibility"]
         viewers = vis["ids"] if vis["kind"] == "agents" else ([] if vis["kind"] == "hidden" else None)
 
-# 2. Failure-driven DAG-first curriculum with calibrated anti-recency equilibrium
+# 2. Failure-driven DAG-first curriculum with Stage 2D v2 orthogonal controls
 eps, report = lexq.generate_curriculum_episodes({
     "seed": 42, "count": 200, "target_depth_min": 2, "target_depth_max": 6, "distractor_count": 2,
     "variance": {
         "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
-        "lexical_verb_diversity": True, "epistemic_rate": 0.5, "allow_asymmetric_visibility": True,
+        "lexical_verb_diversity": True, "opening_style_diversity": True, "multiword_entity_rate": 0.45,
+        "query_paraphrase_diversity": True, "epistemic_rate": 0.5, "allow_asymmetric_visibility": True,
+        "bitemporal_note_rate": 0.25, "external_report_rate": 0.25, "evidential_prefix_rate": 0.30,
         "counterfactual_rate": 1.0, "emit_order_permutation_sibling": True, "emit_equifinal_sibling": True,
         "anti_recency_tail_swaps": True,  # calibrated (0:50%, 1:25%, 2:25%)
     },
@@ -134,7 +136,7 @@ assert!(!hint.answer_leaked);`,
 
 # 4. Stage 2D WorldEpisode curriculum, fixture pack & independent pure-Python verifier
 ./target/release/lexq-cli episode-curriculum --count 200 --depths 2,4,6 --distractors 2 --anti-recency --order-perm --equifinal --out-dir ./data/curr
-./target/release/lexq-cli episode-fixture-pack --stage2d --out-dir ./fixtures/world_episode_stage2d_v1 --seed 2027
+./target/release/lexq-cli episode-fixture-pack --stage2d-v2 --out-dir ./fixtures/world_episode_stage2d_v2 --seed 2028
 python3 scripts/verify_world_episodes_independent.py`,
   },
 };

@@ -15,7 +15,7 @@ use lexq_core::episode::{
     allows_episode_split,
 };
 use lexq_core::json::{JsonVal, parse_json_bytes, write_json_str};
-use lexq_core::tr_morph::{tr_accusative, tr_genitive};
+use lexq_core::tr_morph::{tr_accusative, tr_genitive, tr_locative};
 use lexq_core::types::{Lang, PackSplit};
 use lexq_core::SplitMix64;
 use lexq_verify::audit_world_episode;
@@ -47,6 +47,52 @@ const OBJECTS_BILINGUAL: &[(&str, &str)] = &[
     ("iron lantern", "demir fener"),
     ("silk pouch", "ipek kese"),
     ("oak flute", "meşe flüt"),
+];
+const ACTOR_TITLES: &[(&str, &str)] = &[
+    ("Dr.", "Dr."),
+    ("Captain", "Kaptan"),
+    ("Professor", "Profesör"),
+    ("Inspector", "Müfettiş"),
+    ("Chief", "Şef"),
+    ("Director", "Müdür"),
+    ("Agent", "Ajan"),
+    ("Officer", "Memur"),
+];
+const OBJECTS_1WORD: &[(&str, &str)] = &[
+    ("key", "anahtar"),
+    ("lantern", "fener"),
+    ("compass", "pusula"),
+    ("ring", "yüzük"),
+    ("coin", "sikke"),
+    ("vial", "şişe"),
+    ("flute", "flüt"),
+    ("notebook", "defter"),
+    ("pouch", "kese"),
+    ("medal", "madalya"),
+    ("watch", "saat"),
+    ("badge", "rozet"),
+    ("lamp", "lamba"),
+    ("letter", "mektup"),
+    ("token", "jeton"),
+    ("book", "kitap"),
+];
+const OBJECTS_3WORD: &[(&str, &str)] = &[
+    ("old brass key", "eski bakır anahtar"),
+    ("small red book", "küçük kırmızı kitap"),
+    ("heavy iron lantern", "ağır demir fener"),
+    ("carved wooden compass", "oyma ahşap pusula"),
+    ("bright silver coin", "parlak gümüş sikke"),
+    ("sealed glass vial", "mühürlü cam şişe"),
+    ("blue silk pouch", "mavi ipek kese"),
+    ("bright bronze medal", "parlak bronz madalya"),
+    ("thin steel watch", "ince çelik saat"),
+    ("worn leather satchel", "eski deri çanta"),
+    ("dark amber lens", "koyu kehribar mercek"),
+    ("tall clay lamp", "uzun toprak lamba"),
+    ("green jade token", "yeşil yeşim taş"),
+    ("round copper ring", "yuvarlak bakır yüzük"),
+    ("folded wax letter", "katlı balmumu mektup"),
+    ("long oak flute", "uzun meşe flüt"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -341,6 +387,21 @@ pub struct VarianceControls {
     pub emit_equifinal_sibling: bool,
     /// Append a non-interfering active-agent tail swap (breaks `d=0` last-swap recency shortcut).
     pub anti_recency_tail_swaps: bool,
+    /// Rotate `step=0` opening sentences across 6 agent-fronted & object-fronted/passive styles.
+    pub opening_style_diversity: bool,
+    /// Probability `[0, 1]` per entity of using titled 2-word actors and 1- or 3-word objects.
+    pub multiword_entity_rate: f64,
+    /// Rotate `question_en`/`question_tr` across 4-6 natural paraphrases per query kind.
+    pub query_paraphrase_diversity: bool,
+    /// Explicit probability `[0, 1]` of appending a non-event `bitemporal_note` distractor.
+    /// `None` preserves legacy implicit exploration/overlay behavior.
+    pub bitemporal_note_rate: Option<f64>,
+    /// Explicit probability `[0, 1]` of appending a non-event `external_report` distractor.
+    /// `None` preserves legacy implicit exploration/overlay behavior.
+    pub external_report_rate: Option<f64>,
+    /// Explicit probability `[0, 1]` of adding `"According to a report, ..."` / `"Bir rapora göre ..."`.
+    /// `None` preserves legacy `epistemic_rate && allow_reported_evidentiality` behavior.
+    pub evidential_prefix_rate: Option<f64>,
 }
 
 impl Default for VarianceControls {
@@ -360,6 +421,12 @@ impl Default for VarianceControls {
             emit_order_permutation_sibling: false,
             emit_equifinal_sibling: false,
             anti_recency_tail_swaps: false,
+            opening_style_diversity: false,
+            multiword_entity_rate: 0.0,
+            query_paraphrase_diversity: false,
+            bitemporal_note_rate: None,
+            external_report_rate: None,
+            evidential_prefix_rate: None,
         }
     }
 }
@@ -370,6 +437,10 @@ struct RenderOpts {
     lexical_verbs: bool,
     verb_seed: usize,
     reported: bool,
+    opening_diversity: bool,
+    opening_seed: usize,
+    query_diversity: bool,
+    query_seed: usize,
 }
 
 impl Default for RenderOpts {
@@ -379,6 +450,10 @@ impl Default for RenderOpts {
             lexical_verbs: false,
             verb_seed: 0,
             reported: false,
+            opening_diversity: false,
+            opening_seed: 0,
+            query_diversity: false,
+            query_seed: 0,
         }
     }
 }
@@ -629,6 +704,27 @@ impl CurriculumSpec {
             }
             if let Some(b) = vv.get("anti_recency_tail_swaps").and_then(JsonVal::as_bool) {
                 spec.variance.anti_recency_tail_swaps = b;
+            }
+            if let Some(b) = vv.get("opening_style_diversity").and_then(JsonVal::as_bool) {
+                spec.variance.opening_style_diversity = b;
+            }
+            if let Some(x) = vv.get("multiword_entity_rate").and_then(JsonVal::as_f64) {
+                spec.variance.multiword_entity_rate = sanitize_unit(x);
+            }
+            if let Some(b) = vv
+                .get("query_paraphrase_diversity")
+                .and_then(JsonVal::as_bool)
+            {
+                spec.variance.query_paraphrase_diversity = b;
+            }
+            if let Some(x) = vv.get("bitemporal_note_rate").and_then(JsonVal::as_f64) {
+                spec.variance.bitemporal_note_rate = Some(sanitize_unit(x));
+            }
+            if let Some(x) = vv.get("external_report_rate").and_then(JsonVal::as_f64) {
+                spec.variance.external_report_rate = Some(sanitize_unit(x));
+            }
+            if let Some(x) = vv.get("evidential_prefix_rate").and_then(JsonVal::as_f64) {
+                spec.variance.evidential_prefix_rate = Some(sanitize_unit(x));
             }
         }
         if let Some(s) = v.get("split_mode").and_then(JsonVal::as_str) {
@@ -901,6 +997,8 @@ pub struct DagSimPlan {
     pub n_agents: usize,
     pub n_objects: usize,
     pub actor_idxs: Vec<usize>,
+    /// Bilingual actor display names `(en, tr)` (supports optional multiword/titled names).
+    pub actor_names: Vec<(String, String)>,
     pub obj_tuples: Vec<(usize, String, String)>,
     /// Initial owner agent index for each object index `0..n_objects`.
     pub init_owners: Vec<u32>,
@@ -1182,6 +1280,217 @@ fn find_word_span_in_sentence(
     None
 }
 
+fn push_init_sent_with_fact_span(
+    sents: &mut Vec<String>,
+    byte_offset: &mut usize,
+    spans: &mut Vec<TextSpan>,
+    sent: String,
+    fact_id: u32,
+) {
+    if !sents.is_empty() {
+        *byte_offset += 1;
+    }
+    let base = *byte_offset;
+    let slen = sent.len();
+    *byte_offset += slen;
+    spans.push(TextSpan {
+        byte_start: base,
+        byte_end: base + slen,
+        target: SpanTarget::Fact(fact_id),
+        mention_kind: MentionKind::Verbatim,
+    });
+    sents.push(sent);
+}
+
+fn render_owner_opening_sentence(
+    ae: &str,
+    at: &str,
+    oe: &str,
+    ot: &str,
+    obj_idx: usize,
+    opts: RenderOpts,
+) -> (String, String) {
+    let pick = if opts.opening_diversity {
+        opts.opening_seed.wrapping_add(obj_idx) % 6
+    } else {
+        0
+    };
+    let ot_acc = tr_accusative(ot, false);
+    let at_gen = tr_genitive(at, true);
+    let at_loc = tr_locative(at, true);
+    match pick {
+        0 => (
+            format!("Initially, {ae} held the {oe}."),
+            format!("Başlangıçta {at} {ot_acc} tutuyordu."),
+        ),
+        1 => (
+            format!("The {oe} was initially held by {ae}."),
+            format!("Başlangıçta {ot} {at_gen} elindeydi."),
+        ),
+        2 => (
+            format!("At the start, {ae} carried the {oe}."),
+            format!("Açılışta {at} {ot_acc} taşıyordu."),
+        ),
+        3 => (
+            format!("Starting out, the {oe} belonged to {ae}."),
+            format!("İlk durumda {ot} {at_gen} sorumluluğundaydı."),
+        ),
+        4 => (
+            format!("Before the first step, {ae} had the {oe}."),
+            format!("İlk adımdan önce {at} {ot_acc} yanında bulunduruyordu."),
+        ),
+        _ => (
+            format!("At step 0, the {oe} was carried by {ae}."),
+            format!("0. adımda {ot} {at_loc} bulunuyordu."),
+        ),
+    }
+}
+
+fn render_gate_opening_sentence(
+    oe: &str,
+    ot: &str,
+    obj_idx: usize,
+    opts: RenderOpts,
+) -> (String, String) {
+    let pick = if opts.opening_diversity {
+        opts.opening_seed.wrapping_add(obj_idx) % 6
+    } else {
+        0
+    };
+    match pick {
+        0 => (
+            format!("Initially, the {oe} is at level 0."),
+            format!("Başlangıçta {ot} seviye 0 durumundadır."),
+        ),
+        1 => (
+            format!("Level 0 is the starting state of the {oe}."),
+            format!("Açılışta seviye 0 konumunda {ot} yer alır."),
+        ),
+        2 => (
+            format!("At the start, the {oe} begins at level 0."),
+            format!("İlk durumda {ot} seviye 0 noktasından başlar."),
+        ),
+        3 => (
+            format!("Starting out, the {oe} stands at level 0."),
+            format!("Başlangıçta {ot} için seviye 0 geçerlidir."),
+        ),
+        4 => (
+            format!("Before the first step, the {oe} sits at level 0."),
+            format!("İlk adımdan önce {ot} seviye 0 değerindedir."),
+        ),
+        _ => (
+            format!("At step 0, the {oe} is set to level 0."),
+            format!("0. adımda {ot} seviye 0 olarak ayarlanmıştır."),
+        ),
+    }
+}
+
+fn render_final_owner_query(
+    obj_en: &str,
+    obj_tr: &str,
+    slot_offset: usize,
+    opts: RenderOpts,
+) -> (String, String) {
+    let pick = if opts.query_diversity {
+        opts.query_seed.wrapping_add(slot_offset) % 6
+    } else {
+        0
+    };
+    match pick {
+        0 => (
+            format!("Who holds the {obj_en} at the end?"),
+            format!("Senaryo sonunda {obj_tr} kimdedir?"),
+        ),
+        1 => (
+            format!("At the end, who has the {obj_en}?"),
+            format!("En sonunda {obj_tr} kimin elindedir?"),
+        ),
+        2 => (
+            format!("Which person ends up holding the {obj_en}?"),
+            format!("Sonuçta {obj_tr} hangi kişide kalır?"),
+        ),
+        3 => (
+            format!("Who is carrying the {obj_en} after the final step?"),
+            format!("Son adımdan sonra {obj_tr} kimde bulunur?"),
+        ),
+        4 => (
+            format!("After all steps, who possesses the {obj_en}?"),
+            format!("Tüm adımlardan sonra {obj_tr} kime aittir?"),
+        ),
+        _ => (
+            format!("To whom does the {obj_en} belong at the end?"),
+            format!("Süreç bittiğinde {obj_tr} kimin üzerindedir?"),
+        ),
+    }
+}
+
+fn render_final_gate_query(obj_en: &str, obj_tr: &str, opts: RenderOpts) -> (String, String) {
+    let pick = if opts.query_diversity {
+        opts.query_seed % 5
+    } else {
+        0
+    };
+    match pick {
+        0 => (
+            format!("What is the final level of the {obj_en}?"),
+            format!("Senaryo sonunda {obj_tr} hangi seviyededir?"),
+        ),
+        1 => (
+            format!("Which level does the {obj_en} reach at the end?"),
+            format!("En sonunda {obj_tr} kaçıncı seviyeye ulaşır?"),
+        ),
+        2 => (
+            format!("After all steps, what level is the {obj_en} at?"),
+            format!("Tüm adımlardan sonra {obj_tr} seviyesi nedir?"),
+        ),
+        3 => (
+            format!("At the end, what is the status level of the {obj_en}?"),
+            format!("Son adımda {obj_tr} hangi düzeydedir?"),
+        ),
+        _ => (
+            format!("What level does the {obj_en} finish on?"),
+            format!("Süreç bittiğinde {obj_tr} hangi seviyede kalır?"),
+        ),
+    }
+}
+
+fn render_agent_belief_query(
+    obs_en: &str,
+    obs_tr: &str,
+    obj_en: &str,
+    obj_tr: &str,
+    opts: RenderOpts,
+) -> (String, String) {
+    let pick = if opts.query_diversity {
+        opts.query_seed % 5
+    } else {
+        0
+    };
+    let obj_tr_gen = tr_genitive(obj_tr, false);
+    match pick {
+        0 => (
+            format!("Who does {obs_en} believe holds the {obj_en}?"),
+            format!("{obs_tr} {obj_tr_gen} kimde olduğuna inanıyor?"),
+        ),
+        1 => (
+            format!("According to {obs_en}'s belief, who has the {obj_en}?"),
+            format!("{obs_tr} görüşüne göre {obj_tr} kimin elindedir?"),
+        ),
+        2 => (
+            format!("In {obs_en}'s view, who is holding the {obj_en}?"),
+            format!("{obs_tr} açısından {obj_tr} şu an kimdedir?"),
+        ),
+        3 => (
+            format!("Who does {obs_en} think ends up with the {obj_en}?"),
+            format!("{obs_tr} {obj_tr_gen} kimde olduğunu sanıyor?"),
+        ),
+        _ => (
+            format!("Which person does {obs_en} assume carries the {obj_en}?"),
+            format!("{obs_tr} tahminine göre {obj_tr} hangi kişidedir?"),
+        ),
+    }
+}
+
 fn push_sent_with_spans(
     sents: &mut Vec<String>,
     byte_offset: &mut usize,
@@ -1434,12 +1743,17 @@ pub fn build_dag_sim_plan(
         if let Some(jt) = join_tail {
             steps.push(jt);
         }
+        let actor_names: Vec<(String, String)> = actor_idxs
+            .iter()
+            .map(|&ai| (ACTORS_EN[ai].to_owned(), ACTORS_TR[ai].to_owned()))
+            .collect();
         return DagSimPlan {
             topology: TopologyKind::ConditionalGate,
             target_depth: d,
             n_agents,
             n_objects,
             actor_idxs,
+            actor_names,
             obj_tuples,
             init_owners,
             primary_obj: 0,
@@ -1674,12 +1988,17 @@ pub fn build_dag_sim_plan(
         steps.push(jt);
     }
 
+    let actor_names: Vec<(String, String)> = actor_idxs
+        .iter()
+        .map(|&ai| (ACTORS_EN[ai].to_owned(), ACTORS_TR[ai].to_owned()))
+        .collect();
     DagSimPlan {
         topology: eff_topo,
         target_depth: d,
         n_agents,
         n_objects,
         actor_idxs,
+        actor_names,
         obj_tuples,
         init_owners: final_init_owners,
         primary_obj: 0,
@@ -2100,12 +2419,17 @@ fn realize_dag_plan_opts(
     }
     let mut entities: Vec<EntityNode> = Vec::with_capacity(plan.n_agents + plan.n_objects);
     for (i, &ai) in plan.actor_idxs.iter().enumerate() {
+        let (a_en, a_tr) = plan
+            .actor_names
+            .get(i)
+            .map(|(e, t)| (e.clone(), t.clone()))
+            .unwrap_or_else(|| (ACTORS_EN[ai].to_owned(), ACTORS_TR[ai].to_owned()));
         entities.push(EntityNode {
             id: i as u32,
             kind: "person".to_owned(),
             anchor: AnchorMode::Anchored,
-            canonical: ACTORS_EN[ai].to_owned(),
-            aliases: vec![ACTORS_TR[ai].to_owned()],
+            canonical: a_en,
+            aliases: vec![a_tr],
             external_ref: Some(format!("agent:{ai}")),
         });
     }
@@ -2205,22 +2529,9 @@ fn realize_dag_plan_opts(
         let at = &entities[ag as usize].aliases[0];
         let oe = &entities[oid as usize].canonical;
         let ot = &entities[oid as usize].aliases[0];
-        push_sent_with_spans(
-            &mut sents_en,
-            &mut off_en,
-            &mut spans_en,
-            format!("Initially, {ae} held the {oe}."),
-            None,
-            &[],
-        );
-        push_sent_with_spans(
-            &mut sents_tr,
-            &mut off_tr,
-            &mut spans_tr,
-            format!("Başlangıçta {at} {} tutuyordu.", tr_accusative(ot, false)),
-            None,
-            &[],
-        );
+        let (en_init, tr_init) = render_owner_opening_sentence(ae, at, oe, ot, oi, opts);
+        push_init_sent_with_fact_span(&mut sents_en, &mut off_en, &mut spans_en, en_init, fid);
+        push_init_sent_with_fact_span(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_init, fid);
     }
 
     let mut has_bitemporal = false;
@@ -3084,11 +3395,12 @@ fn realize_dag_plan_opts(
     let p_obj_en = &entities[(obj_base + plan.primary_obj as u32) as usize].canonical;
     let p_obj_tr = &entities[(obj_base + plan.primary_obj as u32) as usize].aliases[0];
 
+    let (q_en, q_tr) = render_final_owner_query(p_obj_en, p_obj_tr, 0, opts);
     let mut queries = vec![EpisodeQuery {
         query_id: "q_primary".to_owned(),
         kind: QueryKind::FinalState,
-        question_en: format!("Who holds the {p_obj_en} at the end?"),
-        question_tr: Some(format!("Senaryo sonunda {p_obj_tr} kimdedir?")),
+        question_en: q_en,
+        question_tr: Some(q_tr),
         expected_facts: vec![p_fact],
         expected_answer: Some(p_owner_name),
         expected_best_query_id: None,
@@ -3099,11 +3411,12 @@ fn realize_dag_plan_opts(
         if let Some(sf) = facts.iter().find(|f| f.id == sfid).cloned() {
             let so_en = &entities[(obj_base + sec_oi as u32) as usize].canonical;
             let so_tr = &entities[(obj_base + sec_oi as u32) as usize].aliases[0];
+            let (sq_en, sq_tr) = render_final_owner_query(so_en, so_tr, 1, opts);
             queries.push(EpisodeQuery {
                 query_id: "q_branch_marker".to_owned(),
                 kind: QueryKind::FinalState,
-                question_en: format!("Who holds the {so_en} at the end?"),
-                question_tr: Some(format!("Senaryo sonunda {so_tr} kimdedir?")),
+                question_en: sq_en,
+                question_tr: Some(sq_tr),
                 expected_facts: vec![sf],
                 expected_answer: Some(entities[owner_of_obj[sec_oi] as usize].canonical.clone()),
                 expected_best_query_id: None,
@@ -3122,6 +3435,13 @@ fn realize_dag_plan_opts(
                 SemanticValue::Entity(eid) => entities.get(*eid as usize).map(|e| e.canonical.clone()),
                 _ => None,
             });
+        let (bq_en, bq_tr) = render_agent_belief_query(
+            &entities[obs_ag as usize].canonical,
+            &entities[obs_ag as usize].aliases[0],
+            p_obj_en,
+            p_obj_tr,
+            opts,
+        );
         queries.push(EpisodeQuery {
             query_id: "q_agent_belief".to_owned(),
             kind: QueryKind::AgentBelief {
@@ -3129,15 +3449,8 @@ fn realize_dag_plan_opts(
                 valid_at: TimePoint::Step(plan.steps.len() as i64),
                 recorded_at: TimePoint::Step(plan.steps.len() as i64),
             },
-            question_en: format!(
-                "Who does {} believe holds the {p_obj_en}?",
-                entities[obs_ag as usize].canonical
-            ),
-            question_tr: Some(format!(
-                "{} {} kimde olduğuna inanıyor?",
-                entities[obs_ag as usize].aliases[0],
-                tr_genitive(p_obj_tr, false)
-            )),
+            question_en: bq_en,
+            question_tr: Some(bq_tr),
             expected_facts: vec![bf],
             expected_answer: believed_holder_name,
             expected_best_query_id: None,
@@ -3203,14 +3516,36 @@ fn realize_dag_plan_opts(
             .collect::<Vec<_>>()
             .join(",");
         let bt_ans = format!("{} active facts (ids: {ids_csv})", bt_facts.len());
+        let (btq_en, btq_tr) = match if opts.query_diversity {
+            opts.query_seed % 4
+        } else {
+            0
+        } {
+            0 => (
+                format!("Which facts were active for valid=0 as recorded at step {last_bitemp_step}?"),
+                format!("{last_bitemp_step}. adımdaki kayda göre valid=0 için hangi olgular geçerliydi?"),
+            ),
+            1 => (
+                format!("As recorded at step {last_bitemp_step}, which facts held for valid=0?"),
+                format!("Adım {last_bitemp_step} kayıtlarına göre valid=0 anında hangi olgular aktifti?"),
+            ),
+            2 => (
+                format!("List the facts valid at step 0 according to the record at step {last_bitemp_step}."),
+                format!("{last_bitemp_step}. adımda bilinen kayda göre 0. adımda geçerli olgular hangileridir?"),
+            ),
+            _ => (
+                format!("What facts applied at valid=0 under step {last_bitemp_step}'s record?"),
+                format!("{last_bitemp_step}. adım kaydı altında valid=0 için geçerli olguları belirt."),
+            ),
+        };
         queries.push(EpisodeQuery {
             query_id: "q_bitemporal".to_owned(),
             kind: QueryKind::BitemporalAsOf {
                 valid_at: TimePoint::Step(0),
                 recorded_at: TimePoint::Step(last_bitemp_step),
             },
-            question_en: format!("Which facts were active for valid=0 as recorded at step {last_bitemp_step}?"),
-            question_tr: Some(format!("{last_bitemp_step}. adımdaki kayda göre valid=0 için hangi olgular geçerliydi?")),
+            question_en: btq_en,
+            question_tr: Some(btq_tr),
             expected_facts: bt_facts,
             expected_answer: Some(bt_ans),
             expected_best_query_id: None,
@@ -3226,11 +3561,33 @@ fn realize_dag_plan_opts(
             .map(|f| f.epistemic.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let (epq_en, epq_tr) = match if opts.query_diversity {
+            opts.query_seed % 4
+        } else {
+            0
+        } {
+            0 => (
+                "What is the epistemic status of the external reports?",
+                "Dış raporların epistemik durumu nedir?",
+            ),
+            1 => (
+                "How should the external reports be classified epistemically?",
+                "Dış raporlar epistemik açıdan nasıl sınıflandırılır?",
+            ),
+            2 => (
+                "Which epistemic status applies to the external report records?",
+                "Dış rapor kayıtları hangi epistemik statüdedir?",
+            ),
+            _ => (
+                "Report the epistemic status assigned to external claims.",
+                "Dış iddialara atanan epistemik durum nedir?",
+            ),
+        };
         queries.push(EpisodeQuery {
             query_id: "q_source_epistemic".to_owned(),
             kind: QueryKind::EpistemicStatus,
-            question_en: "What is the epistemic status of the external reports?".to_owned(),
-            question_tr: Some("Dış raporların epistemik durumu nedir?".to_owned()),
+            question_en: epq_en.to_owned(),
+            question_tr: Some(epq_tr.to_owned()),
             expected_facts: claim_facts,
             expected_answer: Some(statuses_csv),
             expected_best_query_id: None,
@@ -3293,22 +3650,9 @@ fn realize_conditional_gate_plan(
         cur_fact[oi] = fid;
         let oe = &entities[oi].canonical;
         let ot = &entities[oi].aliases[0];
-        push_sent_with_spans(
-            &mut sents_en,
-            &mut off_en,
-            &mut spans_en,
-            format!("Initially, the {oe} is at level 0."),
-            None,
-            &[],
-        );
-        push_sent_with_spans(
-            &mut sents_tr,
-            &mut off_tr,
-            &mut spans_tr,
-            format!("Başlangıçta {ot} seviye 0 durumundadır."),
-            None,
-            &[],
-        );
+        let (en_init, tr_init) = render_gate_opening_sentence(oe, ot, oi, opts);
+        push_init_sent_with_fact_span(&mut sents_en, &mut off_en, &mut spans_en, en_init, fid);
+        push_init_sent_with_fact_span(&mut sents_tr, &mut off_tr, &mut spans_tr, tr_init, fid);
     }
 
     let mut tags: Vec<String> = vec![
@@ -3681,14 +4025,17 @@ fn realize_conditional_gate_plan(
                 spans: spans_tr,
             },
         ],
-        queries: vec![EpisodeQuery {
-            query_id: "q_primary".to_owned(),
-            kind: QueryKind::FinalState,
-            question_en: format!("What is the final level of the {p_en}?"),
-            question_tr: Some(format!("Senaryo sonunda {p_tr} hangi seviyededir?")),
-            expected_facts: vec![p_fact],
-            expected_answer: Some(format!("level_{}", cur_level[0])),
-            expected_best_query_id: None,
+        queries: vec![{
+            let (gq_en, gq_tr) = render_final_gate_query(&p_en, &p_tr, opts);
+            EpisodeQuery {
+                query_id: "q_primary".to_owned(),
+                kind: QueryKind::FinalState,
+                question_en: gq_en,
+                question_tr: Some(gq_tr),
+                expected_facts: vec![p_fact],
+                expected_answer: Some(format!("level_{}", cur_level[0])),
+                expected_best_query_id: None,
+            }
         }],
         contrasts,
         descriptive_hints: DescriptiveHints {
@@ -4016,18 +4363,42 @@ fn build_equifinal_swap_plan(
     }
 }
 
-fn attach_mid_state_query(ep: &mut WorldEpisode, plan: &DagSimPlan, mid_step_idx: usize) {
+fn attach_mid_state_query(
+    ep: &mut WorldEpisode,
+    plan: &DagSimPlan,
+    mid_step_idx: usize,
+    opts: RenderOpts,
+) {
     let step_num = (mid_step_idx + 1) as i64;
     let tp = TimePoint::Step(step_num);
     let mid_facts: Vec<FactRec> = ep.facts_as_of(&tp, &tp).into_iter().cloned().collect();
+    let pick = if opts.query_diversity {
+        opts.query_seed
+    } else {
+        0
+    };
     let (question_en, question_tr, expected_answer) = match plan.topology {
         TopologyKind::ConditionalGate => {
             let (lv1, lv2) = helper_cond_levels_at_step(plan, mid_step_idx);
-            (
-                format!("What were the levels of the two input gates right after step {step_num}?"),
-                format!("{step_num}. adımdan hemen sonra iki giriş kapısının seviyeleri neydi?"),
-                format!("gate1=level_{lv1},gate2=level_{lv2}"),
-            )
+            let (qe, qt) = match pick % 4 {
+                0 => (
+                    format!("What were the levels of the two input gates right after step {step_num}?"),
+                    format!("{step_num}. adımdan hemen sonra iki giriş kapısının seviyeleri neydi?"),
+                ),
+                1 => (
+                    format!("Right after step {step_num}, at what levels stood the two input gates?"),
+                    format!("Adım {step_num} tamamlandığında iki giriş kapısı hangi seviyelerdeydi?"),
+                ),
+                2 => (
+                    format!("As of step {step_num}, report the levels of both input gates."),
+                    format!("{step_num}. adım itibarıyla her iki giriş kapısının seviyeleri nedir?"),
+                ),
+                _ => (
+                    format!("Following step {step_num}, what were the two input gates' levels?"),
+                    format!("{step_num}. adımı takiben iki giriş kapısının seviye değerleri neydi?"),
+                ),
+            };
+            (qe, qt, format!("gate1=level_{lv1},gate2=level_{lv2}"))
         }
         TopologyKind::ForkJoin | TopologyKind::BranchingTree => {
             let h0 = helper_obj_owner_at_step(plan, mid_step_idx, 0);
@@ -4038,11 +4409,25 @@ fn attach_mid_state_query(ep: &mut WorldEpisode, plan: &DagSimPlan, mid_step_idx
             let o1_en = &ep.entities[plan.n_agents + 1].canonical;
             let o0_tr = &ep.entities[plan.n_agents].aliases[0];
             let o1_tr = &ep.entities[plan.n_agents + 1].aliases[0];
-            (
-                format!("Who held the {o0_en} and the {o1_en} right after step {step_num}?"),
-                format!("{step_num}. adımdan hemen sonra {o0_tr} ve {o1_tr} kimdeydi?"),
-                format!("obj0={h0_nm},obj1={h1_nm}"),
-            )
+            let (qe, qt) = match pick % 4 {
+                0 => (
+                    format!("Who held the {o0_en} and the {o1_en} right after step {step_num}?"),
+                    format!("{step_num}. adımdan hemen sonra {o0_tr} ve {o1_tr} kimdeydi?"),
+                ),
+                1 => (
+                    format!("Right after step {step_num}, who had the {o0_en} and the {o1_en}?"),
+                    format!("Adım {step_num} sonunda {o0_tr} ile {o1_tr} kimlerin elindeydi?"),
+                ),
+                2 => (
+                    format!("As of step {step_num}, who possessed the {o0_en} and the {o1_en}?"),
+                    format!("{step_num}. adım itibarıyla {o0_tr} ve {o1_tr} kimlerde bulunuyordu?"),
+                ),
+                _ => (
+                    format!("Following step {step_num}, who carried the {o0_en} and the {o1_en}?"),
+                    format!("{step_num}. adımı takiben {o0_tr} ve {o1_tr} kimin üzerindeydi?"),
+                ),
+            };
+            (qe, qt, format!("obj0={h0_nm},obj1={h1_nm}"))
         }
         _ => {
             let holder_id = helper_owner_at_step(plan, mid_step_idx);
@@ -4050,11 +4435,29 @@ fn attach_mid_state_query(ep: &mut WorldEpisode, plan: &DagSimPlan, mid_step_idx
             let obj_ent_id = plan.n_agents + plan.primary_obj;
             let obj_en = ep.entities[obj_ent_id].canonical.clone();
             let obj_tr = ep.entities[obj_ent_id].aliases[0].clone();
-            (
-                format!("Who held the {obj_en} right after step {step_num}?"),
-                format!("{step_num}. adımdan hemen sonra {obj_tr} kimdeydi?"),
-                holder_name,
-            )
+            let (qe, qt) = match pick % 5 {
+                0 => (
+                    format!("Who held the {obj_en} right after step {step_num}?"),
+                    format!("{step_num}. adımdan hemen sonra {obj_tr} kimdeydi?"),
+                ),
+                1 => (
+                    format!("Right after step {step_num}, who had the {obj_en}?"),
+                    format!("Adım {step_num} bittiğinde {obj_tr} kimin elindeydi?"),
+                ),
+                2 => (
+                    format!("As of step {step_num}, who was holding the {obj_en}?"),
+                    format!("{step_num}. adım itibarıyla {obj_tr} kimde bulunuyordu?"),
+                ),
+                3 => (
+                    format!("Following step {step_num}, who possessed the {obj_en}?"),
+                    format!("{step_num}. adımı takiben {obj_tr} kimdeydi?"),
+                ),
+                _ => (
+                    format!("At step {step_num}, which person held the {obj_en}?"),
+                    format!("{step_num}. adımda {obj_tr} hangi kişideydi?"),
+                ),
+            };
+            (qe, qt, holder_name)
         }
     };
     ep.queries.push(EpisodeQuery {
@@ -4093,6 +4496,47 @@ pub fn build_dag_first_world_group_with_variance(
     let mut rng_epi = SplitMix64::from_coords(base_mix, 2, group_id, 0xE915);
     let mut rng_cf = SplitMix64::from_coords(base_mix, 3, group_id, 0xCF01);
     let mut rng_min = SplitMix64::from_coords(base_mix, 4, group_id, 0xA1B2);
+    let mut rng_ent = SplitMix64::from_coords(base_mix, 5, group_id, 0xE471);
+
+    // 0. Variable-length / multiword entity axis (strictly decoupled RNG stream)
+    let mw_rate = sanitize_unit(variance.multiword_entity_rate);
+    if mw_rate > 0.0 {
+        for (a_en, a_tr) in &mut plan.actor_names {
+            if ((rng_ent.next_u64() as f64) / (u64::MAX as f64)) < mw_rate {
+                let (te, tt) = ACTOR_TITLES[rng_ent.gen_range_usize(ACTOR_TITLES.len())];
+                *a_en = format!("{te} {a_en}");
+                *a_tr = format!("{tt} {a_tr}");
+            }
+        }
+        let mut used_en: BTreeSet<String> = plan.obj_tuples.iter().map(|(_, e, _)| e.clone()).collect();
+        let mut used_tr: BTreeSet<String> = plan.obj_tuples.iter().map(|(_, _, t)| t.clone()).collect();
+        for oi in 0..plan.obj_tuples.len() {
+            if ((rng_ent.next_u64() as f64) / (u64::MAX as f64)) < mw_rate {
+                let pool = if rng_ent.gen_bool() {
+                    OBJECTS_1WORD
+                } else {
+                    OBJECTS_3WORD
+                };
+                let start = rng_ent.gen_range_usize(pool.len());
+                let mut picked = None;
+                for off in 0..pool.len() {
+                    let (oe, ot) = pool[(start + off) % pool.len()];
+                    if !used_en.contains(oe) && !used_tr.contains(ot) {
+                        picked = Some((oe, ot));
+                        break;
+                    }
+                }
+                if let Some((oe, ot)) = picked {
+                    used_en.remove(&plan.obj_tuples[oi].1);
+                    used_tr.remove(&plan.obj_tuples[oi].2);
+                    plan.obj_tuples[oi].1 = oe.to_owned();
+                    plan.obj_tuples[oi].2 = ot.to_owned();
+                    used_en.insert(oe.to_owned());
+                    used_tr.insert(ot.to_owned());
+                }
+            }
+        }
+    }
 
     // 1. Syntactic/lexical axis (independent of epistemic and counterfactual axes)
     let active_styles: &[SyntacticStyle] = if variance.syntactic_styles.is_empty() {
@@ -4106,62 +4550,78 @@ pub fn build_dag_first_world_group_with_variance(
         style = SyntacticStyle::PronounCoref;
     }
     let verb_seed = rng_syn.next_u64() as usize;
+    let opening_seed = rng_syn.next_u64() as usize;
+    let query_seed = rng_syn.next_u64() as usize;
 
     // 2. Epistemic axis (independent of syntactic and counterfactual axes)
     let ep_rate = sanitize_unit(variance.epistemic_rate);
     let enable_epistemic =
         ep_rate > 0.0 && ((rng_epi.next_u64() as f64) / (u64::MAX as f64)) < ep_rate;
     let mut reported = false;
-    if enable_epistemic {
-        if variance.allow_asymmetric_visibility
-            && !matches!(
-                plan.topology,
-                TopologyKind::NestedEpistemic | TopologyKind::ConditionalGate
-            )
-            && let Some(last_swap) = plan
-                .steps
-                .iter_mut()
-                .rev()
-                .find(|s| matches!(s, DagStep::Swap { non_committing: None, asymmetric_viewers: None, .. }))
-            && let DagStep::Swap {
-                u,
-                v,
-                asymmetric_viewers,
-                ..
-            } = last_swap
-        {
-            *asymmetric_viewers = Some(vec![*u, *v]);
-        }
-        if variance.allow_reported_evidentiality {
-            reported = true;
-        }
-        if variance.allow_bitemporal_overlay
-            && plan.topology != TopologyKind::ConditionalGate
-            && !plan
-                .steps
-                .iter()
-                .any(|s| matches!(s, DagStep::BitemporalNote { .. }))
-        {
-            let wv = 10 + rng_epi.gen_range_usize(20) as i64;
-            plan.steps.push(DagStep::BitemporalNote {
-                obj: 0,
-                wrong_val: wv,
-                right_val: wv + 1 + rng_epi.gen_range_usize(10) as i64,
-                is_retraction: false,
-            });
-        }
-        if variance.allow_source_claim_overlay
-            && plan.topology != TopologyKind::ConditionalGate
-            && !plan
-                .steps
-                .iter()
-                .any(|s| matches!(s, DagStep::SourceClaimNote { .. }))
-        {
-            plan.steps.push(DagStep::SourceClaimNote {
-                obj: 0,
-                conflicting: rng_epi.gen_bool(),
-            });
-        }
+    if enable_epistemic
+        && variance.allow_asymmetric_visibility
+        && !matches!(
+            plan.topology,
+            TopologyKind::NestedEpistemic | TopologyKind::ConditionalGate
+        )
+        && let Some(last_swap) = plan
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| matches!(s, DagStep::Swap { non_committing: None, asymmetric_viewers: None, .. }))
+        && let DagStep::Swap {
+            u,
+            v,
+            asymmetric_viewers,
+            ..
+        } = last_swap
+    {
+        *asymmetric_viewers = Some(vec![*u, *v]);
+    }
+    if let Some(ev_r) = variance.evidential_prefix_rate {
+        let r = sanitize_unit(ev_r);
+        reported = r > 0.0 && ((rng_epi.next_u64() as f64) / (u64::MAX as f64)) < r;
+    } else if enable_epistemic && variance.allow_reported_evidentiality {
+        reported = true;
+    }
+    let add_bitemp = if let Some(bt_r) = variance.bitemporal_note_rate {
+        let r = sanitize_unit(bt_r);
+        r > 0.0 && ((rng_epi.next_u64() as f64) / (u64::MAX as f64)) < r
+    } else {
+        enable_epistemic && variance.allow_bitemporal_overlay
+    };
+    if add_bitemp
+        && plan.topology != TopologyKind::ConditionalGate
+        && !plan
+            .steps
+            .iter()
+            .any(|s| matches!(s, DagStep::BitemporalNote { .. }))
+    {
+        let wv = 10 + rng_epi.gen_range_usize(20) as i64;
+        plan.steps.push(DagStep::BitemporalNote {
+            obj: 0,
+            wrong_val: wv,
+            right_val: wv + 1 + rng_epi.gen_range_usize(10) as i64,
+            is_retraction: false,
+        });
+    }
+    let add_ext_rep = if let Some(er_r) = variance.external_report_rate {
+        let r = sanitize_unit(er_r);
+        r > 0.0 && ((rng_epi.next_u64() as f64) / (u64::MAX as f64)) < r
+    } else {
+        enable_epistemic && variance.allow_source_claim_overlay
+    };
+    if add_ext_rep
+        && plan.topology != TopologyKind::ConditionalGate
+        && !plan
+            .steps
+            .iter()
+            .any(|s| matches!(s, DagStep::SourceClaimNote { .. }))
+    {
+        plan.steps.push(DagStep::SourceClaimNote {
+            obj: 0,
+            conflicting: rng_epi.gen_bool(),
+        });
     }
 
     let opts = RenderOpts {
@@ -4169,6 +4629,10 @@ pub fn build_dag_first_world_group_with_variance(
         lexical_verbs: variance.lexical_verb_diversity,
         verb_seed,
         reported,
+        opening_diversity: variance.opening_style_diversity,
+        opening_seed,
+        query_diversity: variance.query_paraphrase_diversity,
+        query_seed,
     };
 
     // Optional anti-recency tail swaps calibrated to exact equilibrium (0: 50%, 1: 25%, 2: 25%):
@@ -4592,7 +5056,7 @@ pub fn build_dag_first_world_group_with_variance(
 
     let (mut root, _) = realize_dag_plan_opts(&plan, base_ep_id, group_id, root_contrasts, opts);
     if let Some((_, _, mid_idx, _)) = &eq_spec {
-        attach_mid_state_query(&mut root, &plan, *mid_idx);
+        attach_mid_state_query(&mut root, &plan, *mid_idx, opts);
     }
     let root_en = root
         .surfaces
@@ -4620,7 +5084,7 @@ pub fn build_dag_first_world_group_with_variance(
             opts,
         );
         if let Some((_, _, mid_idx, _)) = &eq_spec {
-            attach_mid_state_query(&mut sib, &p2, *mid_idx);
+            attach_mid_state_query(&mut sib, &p2, *mid_idx, opts);
         }
         let sib_en = sib
             .surfaces
@@ -4652,6 +5116,14 @@ pub fn build_dag_first_world_group_with_variance(
             lexical_verbs: true,
             verb_seed: verb_seed.wrapping_add(1),
             reported,
+            opening_diversity: variance.opening_style_diversity,
+            opening_seed: if variance.opening_style_diversity {
+                opening_seed.wrapping_add(1)
+            } else {
+                opening_seed
+            },
+            query_diversity: variance.query_paraphrase_diversity,
+            query_seed,
         };
         let (mut para, _) = realize_dag_plan_opts(
             &plan,
@@ -4666,7 +5138,7 @@ pub fn build_dag_first_world_group_with_variance(
             para_opts,
         );
         if let Some((_, _, mid_idx, _)) = &eq_spec {
-            attach_mid_state_query(&mut para, &plan, *mid_idx);
+            attach_mid_state_query(&mut para, &plan, *mid_idx, para_opts);
         }
         out.push(para);
     }
@@ -4684,7 +5156,7 @@ pub fn build_dag_first_world_group_with_variance(
             opts,
         );
         if let Some((_, _, mid_idx, _)) = &eq_spec {
-            attach_mid_state_query(&mut ord_ep, &p_ord, *mid_idx);
+            attach_mid_state_query(&mut ord_ep, &p_ord, *mid_idx, opts);
         }
         out.push(ord_ep);
     }
@@ -4701,7 +5173,7 @@ pub fn build_dag_first_world_group_with_variance(
             }],
             opts,
         );
-        attach_mid_state_query(&mut eq_ep, &p_eq, mid_idx);
+        attach_mid_state_query(&mut eq_ep, &p_eq, mid_idx, opts);
         out.push(eq_ep);
     }
     (out, plan)
@@ -4981,10 +5453,10 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                 let tp = active_topos[rng.gen_range_usize(active_topos.len())];
                 let dp = d_min + rng.gen_range_usize(d_max - d_min + 1);
                 let mut ph = Vec::new();
-                if rng.gen_bool() {
+                if spec.variance.bitemporal_note_rate.is_none() && rng.gen_bool() {
                     ph.push(PhenomenonTag::BitemporalCorrection);
                 }
-                if rng.gen_bool() {
+                if spec.variance.external_report_rate.is_none() && rng.gen_bool() {
                     ph.push(PhenomenonTag::SourceClaim);
                 }
                 (tp, dp, ph, spec.include_contrasts, "exploration".to_owned(), false)
@@ -5136,6 +5608,10 @@ pub fn generate_curriculum_episodes(spec: &CurriculumSpec) -> (Vec<WorldEpisode>
                     lexical_verbs: group_var.lexical_verb_diversity,
                     verb_seed: slot as usize,
                     reported: false,
+                    opening_diversity: group_var.opening_style_diversity,
+                    opening_seed: slot as usize,
+                    query_diversity: group_var.query_paraphrase_diversity,
+                    query_seed: slot as usize,
                 };
                 let old_id = group[0].episode_id;
                 let old_contrasts = group[0].contrasts.clone();

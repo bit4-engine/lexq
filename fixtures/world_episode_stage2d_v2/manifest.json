@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "pack_version": "stage2d_v2",
+  "seed": 2028,
+  "all_families_count": 48,
+  "masked_view_count": 12,
+  "stage2d_curriculum_count": 160,
+  "compound_ood_train": 133,
+  "compound_ood_eval": 30,
+  "all_episode_compound_overlap": 0,
+  "curriculum_spec": {
+    "seed": 2028,
+    "count": 160,
+    "target_depth_min": 2,
+    "target_depth_max": 6,
+    "distractor_count": 2,
+    "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+    "variance": {
+      "syntactic_styles": ["canonical", "passive", "inverted", "object_fronted", "pronoun_coref", "pro_drop"],
+      "lexical_verb_diversity": true,
+      "opening_style_diversity": true,
+      "multiword_entity_rate": 0.45,
+      "query_paraphrase_diversity": true,
+      "epistemic_rate": 0.5,
+      "allow_asymmetric_visibility": true,
+      "bitemporal_note_rate": 0.25,
+      "external_report_rate": 0.25,
+      "evidential_prefix_rate": 0.30,
+      "counterfactual_rate": 1.0,
+      "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
+      "emit_paraphrase_sibling": true,
+      "emit_order_permutation_sibling": true,
+      "emit_equifinal_sibling": true,
+      "anti_recency_tail_swaps": true
+    }
+  }
+}

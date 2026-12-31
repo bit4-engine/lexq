@@ -2918,13 +2918,14 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
 fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-fixture-pack --out-dir DIR [--seed N] [--stage2d]",
+        "Usage: lexq-cli episode-fixture-pack --out-dir DIR [--seed N] [--stage2d | --stage2d-v2]",
     ) {
         return rc;
     }
     let mut out_dir = PathBuf::from("./fixtures/world_episode_v1");
     let mut seed = 2026u64;
     let mut stage2d = false;
+    let mut stage2d_v2 = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2946,6 +2947,10 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
             }
             "--stage2d" => {
                 stage2d = true;
+                i += 1;
+            }
+            "--stage2d-v2" => {
+                stage2d_v2 = true;
                 i += 1;
             }
             other => {
@@ -3003,6 +3008,87 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
     let tr_all_sigs: std::collections::BTreeSet<Vec<String>> = train_ood.iter().map(sig_of).collect();
     let ev_all_sigs: std::collections::BTreeSet<Vec<String>> = eval_ood.iter().map(sig_of).collect();
     let all_ep_overlap = tr_all_sigs.intersection(&ev_all_sigs).count();
+
+    if stage2d_v2 {
+        assert_eq!(
+            all_ep_overlap, 0,
+            "stage2d_v2 pack requires zero ALL-episode compound signature overlap"
+        );
+        let s2d_spec = CurriculumSpec {
+            seed,
+            count: 160,
+            target_depth_min: 2,
+            target_depth_max: 6,
+            distractor_count: 2,
+            mix: CurriculumMixRatios {
+                targeted_ratio: 0.0,
+                exploration_ratio: 1.0,
+                replay_ratio: 0.0,
+            },
+            variance: VarianceControls {
+                syntactic_styles: SyntacticStyle::ALL.to_vec(),
+                lexical_verb_diversity: true,
+                opening_style_diversity: true,
+                multiword_entity_rate: 0.45,
+                query_paraphrase_diversity: true,
+                epistemic_rate: 0.5,
+                allow_asymmetric_visibility: true,
+                bitemporal_note_rate: Some(0.25),
+                external_report_rate: Some(0.25),
+                evidential_prefix_rate: Some(0.30),
+                counterfactual_rate: 1.0,
+                counterfactual_kinds: vec![
+                    ContrastKind::PolarityFlip,
+                    ContrastKind::ModalityFlip,
+                    ContrastKind::RoleSwap,
+                ],
+                emit_paraphrase_sibling: true,
+                emit_order_permutation_sibling: true,
+                emit_equifinal_sibling: true,
+                anti_recency_tail_swaps: true,
+                ..VarianceControls::default()
+            },
+            ..CurriculumSpec::default()
+        };
+        let (s2d_eps, s2d_rep) = generate_curriculum_episodes(&s2d_spec);
+        assert_eq!(s2d_rep.audit_failed, 0, "stage2d_v2 curriculum audit failed");
+        let _ = write_episodes_jsonl_file(
+            &out_dir.join("stage2d_curriculum.jsonl"),
+            &s2d_eps,
+            Compression::None,
+        );
+        if let Err(e) = write_lxep_file(&out_dir.join("stage2d_curriculum.lxep"), &s2d_eps) {
+            eprintln!("write stage2d_curriculum.lxep failed: {e}");
+            return ExitCode::from(3);
+        }
+
+        let split_audit = format!(
+            "{{\n  \"seed\": {seed},\n  \"train_episodes\": {},\n  \"eval_episodes\": {},\n  \"train_groups\": {},\n  \"eval_groups\": {},\n  \"train_compound_sigs\": {},\n  \"eval_compound_sigs\": {},\n  \"atomic_tags_in_eval\": {},\n  \"atomic_tags_covered_in_train\": {},\n  \"group_overlap\": {},\n  \"compound_overlap\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap}\n}}\n",
+            rep.train_episodes,
+            rep.eval_episodes,
+            rep.train_groups,
+            rep.eval_groups,
+            rep.train_compound_sigs,
+            rep.eval_compound_sigs,
+            rep.atomic_tags_in_eval,
+            rep.atomic_tags_covered_in_train,
+            rep.group_overlap,
+            rep.compound_overlap,
+        );
+        let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
+
+        let manifest = format!(
+            "{{\n  \"schema_version\": 1,\n  \"pack_version\": \"stage2d_v2\",\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"stage2d_curriculum_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap},\n  \"curriculum_spec\": {{\n    \"seed\": {seed},\n    \"count\": 160,\n    \"target_depth_min\": 2,\n    \"target_depth_max\": 6,\n    \"distractor_count\": 2,\n    \"mix\": {{\"targeted_ratio\": 0.0, \"exploration_ratio\": 1.0, \"replay_ratio\": 0.0}},\n    \"variance\": {{\n      \"syntactic_styles\": [\"canonical\", \"passive\", \"inverted\", \"object_fronted\", \"pronoun_coref\", \"pro_drop\"],\n      \"lexical_verb_diversity\": true,\n      \"opening_style_diversity\": true,\n      \"multiword_entity_rate\": 0.45,\n      \"query_paraphrase_diversity\": true,\n      \"epistemic_rate\": 0.5,\n      \"allow_asymmetric_visibility\": true,\n      \"bitemporal_note_rate\": 0.25,\n      \"external_report_rate\": 0.25,\n      \"evidential_prefix_rate\": 0.30,\n      \"counterfactual_rate\": 1.0,\n      \"counterfactual_kinds\": [\"polarity_flip\", \"modality_flip\", \"role_swap\"],\n      \"emit_paraphrase_sibling\": true,\n      \"emit_order_permutation_sibling\": true,\n      \"emit_equifinal_sibling\": true,\n      \"anti_recency_tail_swaps\": true\n    }}\n  }}\n}}\n",
+            all_eps.len(),
+            sample12.len(),
+            s2d_eps.len(),
+            rep.train_episodes,
+            rep.eval_episodes,
+        );
+        let _ = fs::write(out_dir.join("manifest.json"), manifest);
+        print!("{split_audit}");
+        return ExitCode::from(0);
+    }
 
     if stage2d {
         assert_eq!(
@@ -3535,6 +3621,46 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
             "--anti-recency" => {
                 spec.variance.anti_recency_tail_swaps = true;
                 i += 1;
+            }
+            "--opening-diversity" => {
+                spec.variance.opening_style_diversity = true;
+                i += 1;
+            }
+            "--multiword-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --multiword-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.multiword_entity_rate = v;
+                i += 2;
+            }
+            "--query-diversity" => {
+                spec.variance.query_paraphrase_diversity = true;
+                i += 1;
+            }
+            "--bitemporal-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --bitemporal-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.bitemporal_note_rate = Some(v);
+                i += 2;
+            }
+            "--external-report-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --external-report-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.external_report_rate = Some(v);
+                i += 2;
+            }
+            "--evidential-rate" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("invalid --evidential-rate");
+                    return ExitCode::from(2);
+                };
+                spec.variance.evidential_prefix_rate = Some(v);
+                i += 2;
             }
             "--out-dir" => {
                 let Some(v) = args.get(i + 1) else {

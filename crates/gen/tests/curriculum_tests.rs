@@ -1210,3 +1210,193 @@ fn all_11_fixes_grammar_cond_join_roles_mid_state_tr_antirecency_and_coverage() 
         "anti_recency inverse-recency elim_last_acc too high: {elim_acc:.4}"
     );
 }
+
+#[test]
+fn stage2d_v2_opening_multiword_query_and_explicit_distractor_controls() {
+    use std::collections::BTreeMap;
+    use lexq_core::episode::{SpanTarget, TimePoint};
+    use lexq_core::types::Lang;
+    use lexq_gen::curriculum::{SyntacticStyle, VarianceControls};
+
+    // 1. Opening diversity + explicit step=0 Fact spans + multiword entities + query paraphrases
+    let v2_spec = CurriculumSpec {
+        seed: 2028,
+        count: 160,
+        target_depth_min: 2,
+        target_depth_max: 6,
+        distractor_count: 2,
+        mix: lexq_gen::curriculum::CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            syntactic_styles: SyntacticStyle::ALL.to_vec(),
+            lexical_verb_diversity: true,
+            opening_style_diversity: true,
+            multiword_entity_rate: 0.45,
+            query_paraphrase_diversity: true,
+            epistemic_rate: 0.5,
+            allow_asymmetric_visibility: true,
+            bitemporal_note_rate: Some(0.25),
+            external_report_rate: Some(0.25),
+            evidential_prefix_rate: Some(0.30),
+            counterfactual_rate: 1.0,
+            emit_paraphrase_sibling: true,
+            emit_order_permutation_sibling: true,
+            emit_equifinal_sibling: true,
+            anti_recency_tail_swaps: true,
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (eps, rep) = generate_curriculum_episodes(&v2_spec);
+    assert_eq!(rep.audit_failed, 0);
+    assert_eq!(eps.len(), 160);
+
+    let mut openings_en = BTreeSet::new();
+    let mut openings_tr = BTreeSet::new();
+    let mut q_primary_en = BTreeSet::new();
+    let mut q_primary_tr = BTreeSet::new();
+    let mut q_mid_en = BTreeSet::new();
+    let mut q_mid_tr = BTreeSet::new();
+    let mut seen_titled_actor = false;
+    let mut seen_dr_actor = false;
+    let mut seen_obj_1w = false;
+    let mut seen_obj_3w = false;
+
+    for ep in &eps {
+        for ent in &ep.entities {
+            if ent.kind == "person" && ent.canonical.contains(' ') {
+                seen_titled_actor = true;
+                if ent.canonical.starts_with("Dr. ") {
+                    seen_dr_actor = true;
+                }
+            }
+            if ent.kind == "object" || ent.kind == "gate" {
+                let wc = ent.canonical.split_whitespace().count();
+                if wc == 1 {
+                    seen_obj_1w = true;
+                } else if wc == 3 {
+                    seen_obj_3w = true;
+                }
+            }
+        }
+        // Every step=0 initial fact must have an exact verbatim SpanTarget::Fact span in EN and TR
+        let init_fids: Vec<u32> = ep
+            .facts
+            .iter()
+            .filter(|f| {
+                f.bitemporal.revision_kind == lexq_core::episode::RevisionKind::Initial
+                    && matches!(f.bitemporal.valid_from, Some(TimePoint::Step(0)))
+                    && (f.predicate == "owner" || f.predicate == "gate_level")
+            })
+            .map(|f| f.id)
+            .collect();
+        for s in &ep.surfaces {
+            let fact_spans: BTreeMap<u32, &str> = s
+                .spans
+                .iter()
+                .filter_map(|sp| match sp.target {
+                    SpanTarget::Fact(fid) => Some((fid, &s.text[sp.byte_start..sp.byte_end])),
+                    _ => None,
+                })
+                .collect();
+            for &fid in &init_fids {
+                let txt = fact_spans.get(&fid).copied().expect("missing step=0 Fact span");
+                assert!(txt.ends_with('.'), "init Fact span must be full sentence: {txt}");
+                if s.lang == Lang::En {
+                    openings_en.insert(txt.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
+                } else {
+                    openings_tr.insert(txt.split_whitespace().next().unwrap_or("").to_owned());
+                }
+            }
+            let ev_spans: BTreeSet<u32> = s
+                .spans
+                .iter()
+                .filter_map(|sp| match sp.target {
+                    SpanTarget::Event(eid) => Some(eid),
+                    _ => None,
+                })
+                .collect();
+            for ev in &ep.events {
+                assert!(ev_spans.contains(&ev.id), "missing Event({}) span on ep {}", ev.id, ep.episode_id);
+            }
+        }
+        for q in &ep.queries {
+            if q.query_id == "q_primary" {
+                q_primary_en.insert(q.question_en.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
+                q_primary_tr.insert(q.question_tr.as_deref().unwrap_or("").split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+            } else if q.query_id == "q_mid_state" {
+                if let lexq_core::episode::QueryKind::BitemporalAsOf { valid_at: TimePoint::Step(sn), .. } = &q.kind {
+                    assert!(q.question_en.contains(&sn.to_string()), "missing step {sn} in EN: {}", q.question_en);
+                    assert!(q.question_tr.as_deref().unwrap_or("").contains(&sn.to_string()), "missing step {sn} in TR");
+                }
+                q_mid_en.insert(q.question_en.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+                q_mid_tr.insert(q.question_tr.as_deref().unwrap_or("").split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    assert!(openings_en.len() >= 4 && openings_tr.len() >= 3, "low opening diversity: {openings_en:?} / {openings_tr:?}");
+    assert!(seen_titled_actor && seen_dr_actor && seen_obj_1w && seen_obj_3w, "expected multiword actors/objects");
+    assert!(q_primary_en.len() >= 4 && q_primary_tr.len() >= 3, "low q_primary diversity: {q_primary_en:?} / {q_primary_tr:?}");
+    assert!(q_mid_en.len() >= 3 && q_mid_tr.len() >= 3, "low q_mid_state diversity: {q_mid_en:?} / {q_mid_tr:?}");
+
+    // 2. Explicit 0.0 non-event distractor rates MUST suppress ALL non-event sentences & prefixes
+    let zero_spec = CurriculumSpec {
+        seed: 777,
+        count: 80,
+        target_depth_min: 2,
+        target_depth_max: 5,
+        distractor_count: 1,
+        mix: lexq_gen::curriculum::CurriculumMixRatios {
+            targeted_ratio: 0.0,
+            exploration_ratio: 1.0,
+            replay_ratio: 0.0,
+        },
+        variance: VarianceControls {
+            epistemic_rate: 0.8,
+            allow_asymmetric_visibility: true,
+            allow_reported_evidentiality: true,
+            bitemporal_note_rate: Some(0.0),
+            external_report_rate: Some(0.0),
+            evidential_prefix_rate: Some(0.0),
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (zero_eps, zrep) = generate_curriculum_episodes(&zero_spec);
+    assert_eq!(zrep.audit_failed, 0);
+    for ep in &zero_eps {
+        let en = &ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap().text;
+        let tr = &ep.surfaces.iter().find(|s| s.lang == Lang::Tr).unwrap().text;
+        assert!(!en.contains("was corrected from") && !tr.contains("değerine düzeltildi"), "bitemporal_note leaked");
+        assert!(!en.to_ascii_lowercase().contains("external report") && !tr.to_lowercase().contains("dış rapor"), "external_report leaked");
+        assert!(!en.contains("According to a report") && !tr.contains("Bir rapora göre"), "evidential_prefix leaked");
+    }
+
+    // 3. Explicit 1.0 non-event distractor rates emit on 100% of non-CG episodes
+    let full_spec = CurriculumSpec {
+        seed: 778,
+        count: 40,
+        topologies: vec![TopologyKind::LinearChain],
+        target_depth_min: 2,
+        target_depth_max: 4,
+        variance: VarianceControls {
+            counterfactual_rate: 0.0,
+            bitemporal_note_rate: Some(1.0),
+            external_report_rate: Some(1.0),
+            evidential_prefix_rate: Some(1.0),
+            ..VarianceControls::default()
+        },
+        ..CurriculumSpec::default()
+    };
+    let (full_eps, frep) = generate_curriculum_episodes(&full_spec);
+    assert_eq!(frep.audit_failed, 0);
+    for ep in &full_eps {
+        let en = &ep.surfaces.iter().find(|s| s.lang == Lang::En).unwrap().text;
+        assert!(en.contains("was corrected from"), "expected bitemporal_note: {en}");
+        assert!(en.to_ascii_lowercase().contains("external report"), "expected external_report: {en}");
+        assert!(en.contains("According to a report, at step"), "expected evidential_prefix: {en}");
+    }
+}

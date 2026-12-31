@@ -637,6 +637,47 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
             assert q.get("question_tr") is not None
             assert q.get("expected_answer") is not None
 
+    # Stage 2D v2 fixture pack integrity (0 missing Event spans, explicit curriculum_spec, 0 sibling leak)
+    s2v2 = Path(__file__).resolve().parents[3] / "fixtures" / "world_episode_stage2d_v2"
+    assert s2v2.is_dir(), f"stage2d_v2 fixture pack missing: {s2v2}"
+    v2_manifest = json.loads((s2v2 / "manifest.json").read_text(encoding="utf-8"))
+    assert v2_manifest["pack_version"] == "stage2d_v2"
+    assert v2_manifest["all_episode_compound_overlap"] == 0
+    assert "curriculum_spec" in v2_manifest and "variance" in v2_manifest["curriculum_spec"]
+    for stem in ("all_families", "stage2d_curriculum", "compound_ood/train", "compound_ood/eval_ood"):
+        with lexq.open_episode_shard(s2v2 / f"{stem}.lxep") as sh:
+            for i in range(len(sh)):
+                ep = sh[i]
+                assert lexq.audit_episode(ep)["ok"] is True
+                ev_ids = {ev["id"] for ev in ep["events"]}
+                for surf in ep["surfaces"]:
+                    sp_eids = {sp["target"]["id"] for sp in surf["spans"] if sp["target"].get("kind") == "event"}
+                    assert ev_ids.issubset(sp_eids), f"missing event spans in {stem}[{i}]/{surf['surface_id']}"
+
+    # Python API round-trip of all 6 new Stage 2D v2 variance flags (0.0 suppresses non-event distractors)
+    v2_eps, v2_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 2028,
+            "count": 40,
+            "target_depth_min": 2,
+            "target_depth_max": 4,
+            "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+            "variance": {
+                "opening_style_diversity": True,
+                "multiword_entity_rate": 0.5,
+                "query_paraphrase_diversity": True,
+                "epistemic_rate": 0.5,
+                "bitemporal_note_rate": 0.0,
+                "external_report_rate": 0.0,
+                "evidential_prefix_rate": 0.0,
+            },
+        }
+    )
+    assert len(v2_eps) == 40 and v2_rep["audit_failed"] == 0
+    for ep in v2_eps:
+        en = next(s["text"] for s in ep["surfaces"] if s["lang"] == "en")
+        assert "was corrected from" not in en and "external report" not in en.lower() and "According to a report" not in en
+
 
 if __name__ == "__main__":
     os.environ.setdefault(

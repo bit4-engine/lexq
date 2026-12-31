@@ -176,7 +176,13 @@ Syntactic/lexical surface variance, epistemic/visibility complexity, and counter
     "counterfactual_kinds": ["polarity_flip", "modality_flip", "role_swap"],
     "emit_order_permutation_sibling": true,
     "emit_equifinal_sibling": true,
-    "anti_recency_tail_swaps": true
+    "anti_recency_tail_swaps": true,
+    "opening_style_diversity": true,
+    "multiword_entity_rate": 0.45,
+    "query_paraphrase_diversity": true,
+    "bitemporal_note_rate": 0.25,
+    "external_report_rate": 0.25,
+    "evidential_prefix_rate": 0.30
   }
 }
 ```
@@ -187,6 +193,11 @@ Syntactic/lexical surface variance, epistemic/visibility complexity, and counter
   - `emit_order_permutation_sibling`: swaps two adjacent events (supported across all 6 topologies including `depth == 2`) with content-keyed verb lexemes so the EN and TR token multisets (BoW) are **100% identical** while the primary outcome strictly differs (`changed_axes: ["event_order", "bow_invariant"]`).
   - `emit_equifinal_sibling`: generates an alternate causal trajectory across all 6 topologies ending at the **exact same `q_primary` answer** while differing at an intermediate step; attaches `q_mid_state` (`QueryKind::BitemporalAsOf`) uniformly to **every** sibling in the group (`changed_axes: ["causal_trajectory", "equifinal_same_answer"]`) to prevent query-count leakage.
   - `anti_recency_tail_swaps`: appends a calibrated `(0: 50%, 1: 25%, 2: 25%)` count of non-interfering swaps between two active agents not holding the primary object in world truth, keeping `P(final carrier in last swap) ≈ 0.50` so neither positive recency (`pick_last`) nor inverse recency (`elim_last`) yields a shortcut. For `NestedEpistemic`, globally visible tail swaps also update `obs_belief_holder` via an `EpistemicStatus::AgentBelief` fact (never `SyntheticWorldTruth`).
+  - **Stage 2D v2 surface, entity, query & distractor parity controls (all optional with backward-compatible defaults):**
+    - `opening_style_diversity`: rotates `step=0` initial `owner` and `gate_level` sentences across 6 agent-fronted & object-fronted/passive EN+TR styles, each emitting an explicit verbatim **`SpanTarget::Fact(fid)`** byte span (eliminates `". "` splitting on `"Dr. Selin"`).
+    - `multiword_entity_rate`: per-entity probability (decoupled RNG stream) of titled 2-word actors (`Dr. Selin`, `Captain Burak` / `Kaptan Burak`, etc.) plus 1-word and 3-word objects with clean `tr_morph` case endings.
+    - `query_paraphrase_diversity`: rotates `final_state`, `agent_belief`, `bitemporal_as_of` (preserving exact numeric step tokens), and `epistemic_status` questions across 4–6 EN/TR paraphrases (`para_opts` keeps root `query_seed` so `surface_syntax` paraphrase siblings remain strictly orthogonal).
+    - `bitemporal_note_rate`, `external_report_rate`, `evidential_prefix_rate`: explicit `Option<f64>` probabilities replacing implicit exploration/overlay rates whenever specified (passing `0.0` strictly suppresses all non-event notes/prefixes even under `exploration_ratio=1.0`).
 - **Natural Turkish & bilingual completeness:** All Turkish case suffixes use `lexq_core::tr_morph` (vowel harmony, consonant assimilation/softening, loanword exceptions, and possessive buffer `-n-`), including authentic subject `pro_drop`, passive hypothetical verbs, and natural singular-comitative verbs. All pronoun/event/role spans are strictly sentence-scoped with Unicode alphabetic word boundaries. All generated families and auxiliary queries (`q_agent_belief`, `q_bitemporal`, `q_source_epistemic`, `q_mid_state`) populate both EN and TR surfaces/questions.
 - **Telemetry:** `CurriculumBatchReport` exposes `by_syntactic_style`, `counterfactual_siblings`, `paraphrase_siblings`, `order_permutation_siblings`, `equifinal_siblings`, and `private_visibility_events`.
 
@@ -203,5 +214,6 @@ lexq-cli episode-depth-bench --topology conditional_gate --depths 2,4,6,8,16,32 
 lexq-cli episode-curriculum --count 2000 --spec-json '{"seed":42,"count":2000}' --out-dir /tmp/curr
 lexq-cli episode-fixture-pack --out-dir ./fixtures/world_episode_v1 --seed 2026
 lexq-cli episode-fixture-pack --stage2d --out-dir ./fixtures/world_episode_stage2d_v1 --seed 2027
+lexq-cli episode-fixture-pack --stage2d-v2 --out-dir ./fixtures/world_episode_stage2d_v2 --seed 2028
 python3 scripts/verify_world_episodes_independent.py
 ```

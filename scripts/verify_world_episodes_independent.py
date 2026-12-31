@@ -411,7 +411,9 @@ def _bow_counter(text: str) -> collections.Counter[str]:
     return collections.Counter(re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ0-9]+", text.lower()))
 
 
-def verify_fresh_batch_invariants(episodes: list[dict[str, Any]], label: str) -> None:
+def verify_fresh_batch_invariants(
+    episodes: list[dict[str, Any]], label: str, *, check_init_fact_spans: bool = True
+) -> None:
     by_id = {ep["episode_id"]: ep for ep in episodes}
     bad_common_apos = re.compile(r"\b[a-zçğıöşü]+'[a-zçğıöşü]+")
     bad_gen = re.compile(r"\b([A-ZÇĞİÖŞÜ][a-zçğıöşü]+)'nin\b")
@@ -481,6 +483,29 @@ def verify_fresh_batch_invariants(episodes: list[dict[str, Any]], label: str) ->
                     assert not before.isalpha() and not after.isalpha(), (
                         f"{label}: mid-word pronoun span {raw[bs:be].decode('utf-8')!r} in {surf['lang']}"
                     )
+            # 2b. Zero missing SpanTarget::Event spans across every surface
+            ev_ids = {ev["id"] for ev in ep["events"]}
+            sp_eids = {
+                sp["target"]["id"] for sp in surf["spans"] if sp["target"].get("kind") == "event"
+            }
+            assert ev_ids.issubset(sp_eids), (
+                f"{label}: missing Event spans on {surf['surface_id']}: {sorted(ev_ids - sp_eids)}"
+            )
+            # 2c. 100% step=0 SpanTarget::Fact span coverage on dag_controlled worlds
+            if check_init_fact_spans and ep["domain_id"] == "lexq.world.dag_controlled":
+                init_fids = {
+                    f["id"]
+                    for f in ep["facts"]
+                    if f["bitemporal"].get("revision_kind") == "initial"
+                    and f["bitemporal"].get("valid_from") == {"step": 0}
+                    and f["predicate"] in ("owner", "gate_level")
+                }
+                sp_fids = {
+                    sp["target"]["id"] for sp in surf["spans"] if sp["target"].get("kind") == "fact"
+                }
+                assert init_fids.issubset(sp_fids), (
+                    f"{label}: missing step=0 Fact spans on {surf['surface_id']}: {sorted(init_fids - sp_fids)}"
+                )
             # 3. Turkish morphology sanity
             if surf["lang"] == "tr":
                 txt = surf["text"]
@@ -1045,7 +1070,9 @@ def main() -> int:
         for ln in (s2d_fx / "stage2d_curriculum.jsonl").read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
-    verify_fresh_batch_invariants(s2d_curr_rows, "stage2d_fixture_curriculum")
+    verify_fresh_batch_invariants(
+        s2d_curr_rows, "stage2d_fixture_curriculum", check_init_fact_spans=False
+    )
     verify_counterfactual_surfaces(s2d_curr_rows, "stage2d_fixture_curriculum", check_semantics=True)
 
     for mv_name in (
@@ -1080,6 +1107,91 @@ def main() -> int:
         f"ALL-episode sibling sig overlap in stage2d compound_ood: {s2_tr_s & s2_ev_s}"
     )
     assert s2_ev_t.issubset(s2_tr_t), f"unseen atomic tags in stage2d: {s2_ev_t - s2_tr_t}"
+
+    # 1c. Clean versioned Stage 2D v2 fixture pack (0 missing Event spans, step=0 Fact spans, multiword, opening/query diversity)
+    s2v2_fx = ROOT / "fixtures" / "world_episode_stage2d_v2"
+    assert s2v2_fx.is_dir(), f"missing Stage 2D v2 fixture pack: {s2v2_fx}"
+    v2_manifest = json.loads((s2v2_fx / "manifest.json").read_text(encoding="utf-8"))
+    assert v2_manifest["pack_version"] == "stage2d_v2"
+    assert v2_manifest["all_episode_compound_overlap"] == 0
+    assert "curriculum_spec" in v2_manifest and "variance" in v2_manifest["curriculum_spec"]
+    for rel_stem in ("all_families", "stage2d_curriculum", "compound_ood/train", "compound_ood/eval_ood"):
+        checked_total += verify_pair(s2v2_fx / f"{rel_stem}.jsonl", s2v2_fx / f"{rel_stem}.lxep")
+        rows_v2 = [
+            json.loads(ln)
+            for ln in (s2v2_fx / f"{rel_stem}.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        verify_fresh_batch_invariants(rows_v2, f"stage2d_v2_{rel_stem}")
+        if rel_stem == "stage2d_curriculum":
+            verify_counterfactual_surfaces(rows_v2, "stage2d_v2_curriculum", check_semantics=True)
+            assert any(
+                ent["kind"] == "person" and ent["canonical"].startswith("Dr. ")
+                for e in rows_v2
+                for ent in e["entities"]
+            ), "expected Dr. titled actor in stage2d_v2"
+            assert any(
+                ent["kind"] in ("object", "gate") and len(ent["canonical"].split()) == 3
+                for e in rows_v2
+                for ent in e["entities"]
+            ), "expected 3-word object in stage2d_v2"
+            assert any(
+                ent["kind"] in ("object", "gate") and len(ent["canonical"].split()) == 1
+                for e in rows_v2
+                for ent in e["entities"]
+            ), "expected 1-word object in stage2d_v2"
+            q_starts = {
+                " ".join(q["question_en"].split()[:3])
+                for e in rows_v2
+                for q in e["queries"]
+                if q["query_id"] == "q_primary"
+            }
+            assert len(q_starts) >= 4, f"low q_primary diversity in stage2d_v2: {q_starts}"
+
+    for mv_name in (
+        "surfaces_only.jsonl",
+        "surfaces_and_spans.jsonl",
+        "surfaces_and_outcomes.jsonl",
+        "hide_events.jsonl",
+    ):
+        p = s2v2_fx / "masked_views" / mv_name
+        rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 12
+        for r in rows:
+            assert r["schema_version"] == 1 and r["surfaces"]
+
+    v2_tr_g, v2_tr_s, v2_tr_t = load_all_ep_meta(s2v2_fx / "compound_ood" / "train.lxep")
+    v2_ev_g, v2_ev_s, v2_ev_t = load_all_ep_meta(s2v2_fx / "compound_ood" / "eval_ood.lxep")
+    assert v2_tr_g.isdisjoint(v2_ev_g), "group overlap in stage2d_v2 compound_ood"
+    assert v2_tr_s.isdisjoint(v2_ev_s), (
+        f"ALL-episode sibling sig overlap in stage2d_v2 compound_ood: {v2_tr_s & v2_ev_s}"
+    )
+    assert v2_ev_t.issubset(v2_tr_t), f"unseen atomic tags in stage2d_v2: {v2_ev_t - v2_tr_t}"
+
+    # Verify explicit 0.0 non-event distractor rates suppress all notes & prefixes
+    z_eps, z_rep = lexq.generate_curriculum_episodes(
+        {
+            "seed": 777,
+            "count": 60,
+            "target_depth_min": 2,
+            "target_depth_max": 5,
+            "mix": {"targeted_ratio": 0.0, "exploration_ratio": 1.0, "replay_ratio": 0.0},
+            "variance": {
+                "epistemic_rate": 0.8,
+                "allow_reported_evidentiality": True,
+                "bitemporal_note_rate": 0.0,
+                "external_report_rate": 0.0,
+                "evidential_prefix_rate": 0.0,
+            },
+        }
+    )
+    assert z_rep["audit_failed"] == 0
+    for ep in z_eps:
+        en_t = next(s["text"] for s in ep["surfaces"] if s["lang"] == "en")
+        tr_t = next(s["text"] for s in ep["surfaces"] if s["lang"] == "tr")
+        assert "was corrected from" not in en_t and "değerine düzeltildi" not in tr_t
+        assert "external report" not in en_t.lower() and "dış rapor" not in tr_t.lower()
+        assert "According to a report" not in en_t and "Bir rapora göre" not in tr_t
 
     # 2. Thread-count invariance (RAYON_NUM_THREADS=1 vs 8) & CLI determinism
     with tempfile.TemporaryDirectory(prefix="lexq_indep_") as td:
@@ -1255,6 +1367,7 @@ def main() -> int:
     hashes = {rel: sha256_file(FIXTURES / rel) for rel in fixture_files}
     stage2d_files = fixture_files + ["stage2d_curriculum.jsonl", "stage2d_curriculum.lxep"]
     s2d_hashes = {rel: sha256_file(s2d_fx / rel) for rel in stage2d_files}
+    s2v2_hashes = {rel: sha256_file(s2v2_fx / rel) for rel in stage2d_files}
     print(
         json.dumps(
             {
@@ -1273,9 +1386,14 @@ def main() -> int:
                 "stage2d_ood_train_groups": len(s2_tr_g),
                 "stage2d_ood_eval_groups": len(s2_ev_g),
                 "stage2d_ood_atomic_tags": len(s2_ev_t),
+                "stage2d_v2_ood_all_ep_overlap": len(v2_tr_s & v2_ev_s),
+                "stage2d_v2_ood_train_groups": len(v2_tr_g),
+                "stage2d_v2_ood_eval_groups": len(v2_ev_g),
+                "stage2d_v2_ood_atomic_tags": len(v2_ev_t),
                 "curriculum_replay_from_forgetting": curr_rep["replay_from_forgetting_episodes"],
                 "fixture_sha256": hashes,
                 "stage2d_fixture_sha256": s2d_hashes,
+                "stage2d_v2_fixture_sha256": s2v2_hashes,
             },
             indent=2,
         )
