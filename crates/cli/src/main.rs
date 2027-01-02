@@ -13,16 +13,17 @@ use rayon::prelude::*;
 use lexq_core::{
     Compression, ContrastKind, CurriculumProfile, Domain, EpisodeSplitMode, EpisodeViewMask,
     FamilyId, GenMode, KnowledgePack, Lang, LxepShardRef, OutputFormat, PackError, PackSplit,
-    QueryKind, SplitMix64, WorldEpisode, approx_tokens, prompt_fingerprint, write_lxep_file,
+    QueryKind, SplitMix64, WorldEpisode, approx_tokens, fold_latin_to_ascii_lower,
+    prompt_fingerprint, tr_to_lowercase, write_lxep_file,
 };
+use lexq_gen::filter::filter_dataset_lang;
 use lexq_gen::{
     AuditConfig, EpisodeFamily, EpisodeGenConfig, FilterConfig, GenerateConfig, LessonConfig,
-    PackGenIndex, audit_dataset_with_mode_lang, collect_prompt_fingerprints, filter_dataset,
-    format_sample, generate_batch_with_pack, generate_batch_with_pack_and_index,
-    generate_compound_ood_split, generate_episode_batch, generate_episode_batch_parallel,
-    generate_episode_stream, generate_lesson_batch_with_pack_and_index,
-    generate_lesson_stream_with_pack_and_index, generate_stream_with_pack, read_episodes_file,
-    write_episodes_jsonl_file,
+    PackGenIndex, audit_dataset_with_mode_lang, collect_prompt_fingerprints, format_sample,
+    generate_batch_with_pack, generate_batch_with_pack_and_index, generate_compound_ood_split,
+    generate_episode_batch, generate_episode_batch_parallel, generate_episode_stream,
+    generate_lesson_batch_with_pack_and_index, generate_lesson_stream_with_pack_and_index,
+    generate_stream_with_pack, read_episodes_file, write_episodes_jsonl_file,
 };
 use lexq_gen::curriculum::{
     CurriculumMixRatios, CurriculumSpec, SyntacticStyle, TopologyKind, VarianceControls,
@@ -34,7 +35,7 @@ use lexq_verify::{
     audit_world_episode, compute_grpo_reward_for_spec, diagnose_and_coach_lang, parse_json_bytes,
     run_adversarial_verifier_matrix, score_lexq_steps_lang, score_twin_probe, verify_bytes,
     verify_bytes_lang, verify_episode_state_isomorphic, verify_semantic_state_isomorphic,
-    verify_with_steps, verify_with_steps_lang, write_json_str,
+    verify_with_steps_lang, write_json_str,
 };
 
 fn main() -> ExitCode {
@@ -77,24 +78,24 @@ fn print_usage() {
         "lexq-cli 0.1.0\n\
          Subcommands:\n  \
            gen|generate  Generate verified samples (stdout --count or streaming --out-dir)\n  \
-                         Supports --curriculum easy|pretrain|balanced|hard, --tiers 1,2, --families f1,f2\n  \
-           lesson-gen Compile cross-topic 512-1024-token curriculum lessons (batch or streaming)\n  \
-           verify    Verify response against VerifierSpec JSON (or --jsonl batch)\n  \
-           prm       Score multi-step reasoning checkpoints ('step1 || step2 || ...')\n  \
-           bench     Benchmark lexq-verify (>=5M tok/s) and streaming throughput\n  \
-           ingest    Compile Wikidata + EN Wikipedia Leads into lexq_pack.bin\n  \
-           pack-info Inspect lexq_pack.bin header, xxh3_64 checksum, and section counts\n  \
-           filter    Layer-B verify/filter external JSONL or JSONL.zst datasets\n  \
-           audit     Audit generated JSONL or JSONL.zst shard integrity, dedup, and verification\n  \
-           coach     Run zero-token-leak Diagnostic Tutor on a response + VerifierSpec\n  \
-           eval-set  Generate a fixed held-out JSONL benchmark suite across families\n  \
-           eval-score Score model predictions JSONL against an eval-set and print OOD breakdown\n  \
+                         Supports --curriculum easy|pretrain|balanced|hard|stage0..stage4, --tiers 1..5, --families f1,f2, --split all|train|eval, --lang en|tr, --verify-manifest, --audit\n  \
+           lesson-gen    Compile cross-topic 512-1024-token curriculum lessons (batch or streaming; --lang en|tr, --bridge-pack, --split)\n  \
+           verify        Verify response against VerifierSpec JSON (with optional --steps, --lang en|tr) or --jsonl batch\n  \
+           prm           Score multi-step reasoning checkpoints ('step1 || step2 || ...', --lang en|tr)\n  \
+           bench         Benchmark lexq-verify (>=5M tok/s) and streaming throughput\n  \
+           ingest        Compile Wikidata + Wikipedia Leads into lexq_pack.bin (--lang en|tr)\n  \
+           pack-info     Inspect lexq_pack.bin header, xxh3_64 checksum, and section counts\n  \
+           filter        Layer-B verify/filter external JSONL or JSONL.zst datasets (--lang en|tr)\n  \
+           audit         Audit generated JSONL or JSONL.zst shard integrity, dedup, and verification (--mode, --verify-manifest, --lang en|tr)\n  \
+           coach         Run zero-token-leak Diagnostic Tutor on a response + VerifierSpec (--steps, --lang en|tr)\n  \
+           eval-set      Generate a fixed held-out JSONL benchmark suite across families (--lang en|tr, --split)\n  \
+           eval-score    Score model predictions JSONL against an eval-set and print OOD breakdown (--lang en|tr)\n  \
            episode-gen   Generate architecture-agnostic WorldEpisode records (JSONL / .lxep)\n  \
            episode-audit Audit WorldEpisode .jsonl, .jsonl.zst, or .lxep integrity\n  \
            episode-eval  Evaluate semantic state predictions via anchored isomorphism & Twin Probe\n  \
            episode-bench Stress-test WorldEpisode throughput, size, mmap, verify & adversarial matrix\n  \
            episode-depth-bench Benchmark DAG-first controlled depths (2,4,8,16,32) & minimality verifier\n  \
-           episode-curriculum  Generate failure-driven targeted/exploration/replay curriculum episodes\n  \
+           episode-curriculum  Generate failure-driven targeted/exploration/replay curriculum episodes (Stage 2D v2 variance flags)\n  \
            episode-fixture-pack Generate deterministic CompoundOOD & integration fixture pack"
     );
 }
@@ -125,16 +126,44 @@ fn check_subcommand_help(args: &[String], usage: &str) -> Option<ExitCode> {
     }
 }
 
+fn parse_depths_csv(raw: &str) -> Result<Vec<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid --depths: empty depth list".to_owned());
+    }
+    let mut out = Vec::new();
+    for tok in trimmed.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            return Err(format!("invalid --depths '{raw}': empty token"));
+        }
+        let d = t
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --depths '{raw}': '{t}' is not a valid integer"))?;
+        if !(1..=48).contains(&d) {
+            return Err(format!(
+                "invalid --depths '{raw}': depth {d} out of supported range 1..=48"
+            ));
+        }
+        out.push(d);
+    }
+    if out.is_empty() {
+        return Err("invalid --depths: empty depth list".to_owned());
+    }
+    Ok(out)
+}
+
 fn cmd_gen(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli gen [--count N] [--out-dir DIR] [--domain logic|ling|world|rag|mixed] [--mode sft|rlvr|pretrain] [--curriculum easy|pretrain|balanced|hard] [--tiers 1,2,...] [--families f1,f2] [--format jsonl|chatml|textbook] [--compress zstd|none] [--pack PATH] [--seed N] [--shard N] [--target-tokens N] [--shard-tokens N]",
+        "Usage: lexq-cli gen [--count N] [--out-dir DIR] [--domain logic|ling|world|rag|mixed] [--mode sft|rlvr|pretrain] [--curriculum easy|pretrain|balanced|hard|stage0..stage4] [--tiers 1,2,...] [--families f1,f2] [--split all|train|eval] [--format jsonl|chatml|textbook] [--compress zstd|none] [--pack PATH] [--lang en|tr] [--verify-manifest] [--audit] [--seed N] [--shard N] [--target-tokens N] [--shard-tokens N]",
     ) {
         return rc;
     }
     let mut count: Option<usize> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut cfg = GenerateConfig::default();
+    let mut audit = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -286,6 +315,7 @@ fn cmd_gen(args: &[String]) -> ExitCode {
                 i += 2;
             }
             "--audit" => {
+                audit = true;
                 i += 1;
             }
             other => {
@@ -308,6 +338,43 @@ fn cmd_gen(args: &[String]) -> ExitCode {
         match generate_stream_with_pack(&cfg, pack.as_ref()) {
             Ok(manifest) => {
                 println!("{}", manifest.to_json_string());
+                if audit {
+                    let mut any_audit_fail = false;
+                    for (idx, shard_name) in manifest.shards.iter().enumerate() {
+                        let shard_path = cfg.out_dir.join(shard_name);
+                        let verify_manifest_path = manifest
+                            .verify_shards
+                            .get(idx)
+                            .map(|vf| cfg.out_dir.join(vf));
+                        let acfg = AuditConfig {
+                            input_path: shard_path.clone(),
+                            max_records: None,
+                        };
+                        match audit_dataset_with_mode_lang(
+                            &acfg,
+                            Some(cfg.mode),
+                            verify_manifest_path.as_deref(),
+                            cfg.lang,
+                        ) {
+                            Ok(report) => {
+                                eprintln!("audit {}: {}", shard_name, report.to_json_string());
+                                if report.failed_records > 0 {
+                                    any_audit_fail = true;
+                                    eprintln!(
+                                        "audit failed for {}: failed_records={} reasons={:?}",
+                                        shard_path.display(),
+                                        report.failed_records,
+                                        report.failure_reasons
+                                    );
+                                }
+                            }
+                            Err(e) => return pack_err_exit(e),
+                        }
+                    }
+                    if any_audit_fail {
+                        return ExitCode::from(1);
+                    }
+                }
                 ExitCode::from(0)
             }
             Err(err) => pack_err_exit(err),
@@ -317,13 +384,41 @@ fn cmd_gen(args: &[String]) -> ExitCode {
         match generate_batch_with_pack(&cfg, n, pack.as_ref()) {
             Ok(samples) => {
                 let is_jsonl = cfg.format == OutputFormat::Jsonl;
+                let mut any_audit_fail = false;
+                let mut scratch = VerifyScratch::new();
                 for (idx, s) in samples.iter().enumerate() {
                     if idx > 0 && !is_jsonl {
                         println!();
                     }
                     println!("{}", format_sample(s, cfg.format));
+                    if audit {
+                        let step_refs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+                        let step_opt = if step_refs.is_empty() {
+                            None
+                        } else {
+                            Some(step_refs.as_slice())
+                        };
+                        let vr = verify_with_steps_lang(
+                            s.response.as_bytes(),
+                            step_opt,
+                            &s.verifier_spec,
+                            cfg.lang,
+                            &mut scratch,
+                        );
+                        if !(vr.outcome_ok && vr.format_ok) {
+                            any_audit_fail = true;
+                            eprintln!(
+                                "audit failed for sample {}: {:?}",
+                                s.id, vr.error_kind
+                            );
+                        }
+                    }
                 }
-                ExitCode::from(0)
+                if any_audit_fail {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::from(0)
+                }
             }
             Err(err) => pack_err_exit(err),
         }
@@ -333,28 +428,49 @@ fn cmd_gen(args: &[String]) -> ExitCode {
 fn cmd_verify(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli verify --spec-json JSON --response TEXT | --jsonl PATH",
+        "Usage: lexq-cli verify --spec-json JSON --response TEXT [--steps 's1 || s2'] [--lang en|tr] | --jsonl PATH [--lang en|tr]",
     ) {
         return rc;
     }
     let mut spec_json: Option<String> = None;
     let mut response: Option<String> = None;
     let mut jsonl_path: Option<PathBuf> = None;
+    let mut steps_raw: Option<String> = None;
     let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--spec-json" => {
-                spec_json = args.get(i + 1).cloned();
+                let Some(s) = args.get(i + 1) else {
+                    eprintln!("missing --spec-json");
+                    return ExitCode::from(2);
+                };
+                spec_json = Some(s.clone());
                 i += 2;
             }
             "--response" => {
-                response = args.get(i + 1).cloned();
+                let Some(r) = args.get(i + 1) else {
+                    eprintln!("missing --response");
+                    return ExitCode::from(2);
+                };
+                response = Some(r.clone());
                 i += 2;
             }
             "--jsonl" => {
-                jsonl_path = args.get(i + 1).map(PathBuf::from);
+                let Some(p) = args.get(i + 1) else {
+                    eprintln!("missing --jsonl");
+                    return ExitCode::from(2);
+                };
+                jsonl_path = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--steps" => {
+                let Some(s) = args.get(i + 1) else {
+                    eprintln!("missing --steps");
+                    return ExitCode::from(2);
+                };
+                steps_raw = Some(s.clone());
                 i += 2;
             }
             "--lang" => {
@@ -404,7 +520,13 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                 .get("steps")
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect());
-            let vr = verify_with_steps(resp.as_bytes(), steps.as_deref(), &spec, &mut scratch);
+            let vr = verify_with_steps_lang(
+                resp.as_bytes(),
+                steps.as_deref(),
+                &spec,
+                lang,
+                &mut scratch,
+            );
             if !(vr.outcome_ok && vr.format_ok) {
                 all_ok = false;
             }
@@ -429,7 +551,16 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         }
     };
     let mut scratch = VerifyScratch::new();
-    let vr = verify_bytes_lang(resp.as_bytes(), &spec, lang, &mut scratch);
+    let vr = if let Some(ref raw_steps) = steps_raw {
+        let step_vec: Vec<&str> = raw_steps
+            .split("||")
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .collect();
+        verify_with_steps_lang(resp.as_bytes(), Some(&step_vec), &spec, lang, &mut scratch)
+    } else {
+        verify_bytes_lang(resp.as_bytes(), &spec, lang, &mut scratch)
+    };
     println!("{}", vr.to_json_string());
     if vr.outcome_ok && vr.format_ok {
         ExitCode::from(0)
@@ -441,7 +572,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 fn cmd_prm(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli prm '<step1> || <step2> ...' [--spec-json JSON]",
+        "Usage: lexq-cli prm '<step1> || <step2> ...' [--spec-json JSON] [--lang en|tr]",
     ) {
         return rc;
     }
@@ -648,7 +779,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 fn cmd_ingest(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli ingest [--out PATH] [--wikidata PATH] [--wiki-leads PATH] [--wiki-sections] [--max-wiki-bytes N] [--wordnet DIR] [--kaikki PATH] [--conceptnet PATH] [--min-sitelinks N] [--max-entities N]",
+        "Usage: lexq-cli ingest [--out PATH] [--wikidata PATH] [--wiki-leads PATH] [--wiki-sections] [--max-wiki-bytes N] [--wordnet DIR] [--kaikki PATH] [--conceptnet PATH] [--min-sitelinks N] [--max-entities N] [--lang en|tr]",
     ) {
         return rc;
     }
@@ -742,7 +873,7 @@ fn cmd_ingest(args: &[String]) -> ExitCode {
 fn cmd_lesson_gen(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli lesson-gen --pack PATH [--count N | --out-dir DIR] [--target-tokens N] [--shard-tokens N] [--split all|train|eval] [--compress zstd|none] [--seed N] [--shard N] [--no-core-first]",
+        "Usage: lexq-cli lesson-gen --pack PATH [--bridge-pack PATH] [--count N | --out-dir DIR] [--target-tokens N] [--shard-tokens N] [--split all|train|eval] [--compress zstd|none] [--lang en|tr] [--seed N] [--shard N] [--no-core-first]",
     ) {
         return rc;
     }
@@ -860,7 +991,10 @@ fn cmd_lesson_gen(args: &[String]) -> ExitCode {
                         return ExitCode::from(3);
                     }
                 }
-                let _ = bw.flush();
+                if let Err(e) = bw.flush() {
+                    eprintln!("stdout flush failed: {e}");
+                    return ExitCode::from(3);
+                }
                 ExitCode::from(0)
             }
             Err(e) => pack_err_exit(e),
@@ -899,7 +1033,7 @@ fn cmd_pack_info(args: &[String]) -> ExitCode {
 fn cmd_filter(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli filter --input PATH --out-pass PATH [--out-reject PATH] [--min-prm F64] [--reject-first-error] [--max-records N]",
+        "Usage: lexq-cli filter --input PATH --out-pass PATH [--out-reject PATH] [--min-prm F64] [--reject-first-error] [--max-records N] [--pack PATH] [--lang en|tr]",
     ) {
         return rc;
     }
@@ -910,6 +1044,7 @@ fn cmd_filter(args: &[String]) -> ExitCode {
     let mut reject_first_error: bool = false;
     let mut max_records: Option<usize> = None;
     let mut pack_path: Option<PathBuf> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -948,6 +1083,14 @@ fn cmd_filter(args: &[String]) -> ExitCode {
                 pack_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
+                i += 2;
+            }
             other => {
                 eprintln!("unknown flag for filter: {other}");
                 return ExitCode::from(2);
@@ -970,7 +1113,7 @@ fn cmd_filter(args: &[String]) -> ExitCode {
         pack_path,
     };
 
-    match filter_dataset(&cfg) {
+    match filter_dataset_lang(&cfg, lang) {
         Ok(report) => {
             println!("{}", report.to_json_string());
             ExitCode::from(0)
@@ -982,7 +1125,7 @@ fn cmd_filter(args: &[String]) -> ExitCode {
 fn cmd_audit(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli audit --input PATH [--mode pretrain|sft|rlvr] [--verify-manifest PATH] [--max-records N]",
+        "Usage: lexq-cli audit --input PATH [--mode pretrain|sft|rlvr] [--verify-manifest PATH] [--max-records N] [--lang en|tr]",
     ) {
         return rc;
     }
@@ -1064,7 +1207,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
 fn cmd_coach(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli coach --response TEXT --spec JSON [--steps 's1 || s2']",
+        "Usage: lexq-cli coach --response TEXT --spec JSON [--steps 's1 || s2'] [--lang en|tr]",
     ) {
         return rc;
     }
@@ -1145,7 +1288,7 @@ fn cmd_coach(args: &[String]) -> ExitCode {
 fn cmd_eval_set(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli eval-set --out PATH [--domain logic|ling|world|rag|mixed] [--per-family N] [--tiers 1,2,3,4,5] [--families f1,f2] [--split all|train|eval] [--pack PATH] [--exclude-fps PATH] [--seed N]",
+        "Usage: lexq-cli eval-set --out PATH [--domain logic|ling|world|rag|mixed] [--per-family N] [--tiers 1,2,3,4,5] [--families f1,f2] [--split all|train|eval] [--pack PATH] [--exclude-fps PATH] [--lang en|tr] [--seed N]",
     ) {
         return rc;
     }
@@ -1158,6 +1301,7 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
     let mut split = PackSplit::All;
     let mut pack_path: Option<PathBuf> = None;
     let mut exclude_fps_path: Option<PathBuf> = None;
+    let mut lang = Lang::En;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1236,6 +1380,14 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
                 exclude_fps_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
+            "--lang" => {
+                let Some(l) = args.get(i + 1).and_then(|s| Lang::parse(s)) else {
+                    eprintln!("invalid --lang (expected en|tr)");
+                    return ExitCode::from(2);
+                };
+                lang = l;
+                i += 2;
+            }
             other => {
                 eprintln!("unknown flag for eval-set: {other}");
                 return ExitCode::from(2);
@@ -1256,12 +1408,18 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
         None => None,
     };
 
-    if pack.is_none()
-        && (domain != Domain::Logic
-            || explicit_families
-                .iter()
-                .any(|f| f.pillar().domain() != Domain::Logic))
-    {
+    let requires_pack_for_domain = match domain {
+        Domain::Logic => false,
+        Domain::Ling => lang != Lang::Tr,
+        Domain::Mixed => lang != Lang::Tr,
+        Domain::World | Domain::Rag => true,
+    };
+    let requires_pack_for_family = explicit_families.iter().any(|f| match f.pillar().domain() {
+        Domain::Logic => false,
+        Domain::Ling => lang != Lang::Tr,
+        _ => true,
+    });
+    if pack.is_none() && (requires_pack_for_domain || requires_pack_for_family) {
         eprintln!(
             "eval-set for domain '{domain:?}' or non-logic families requires --pack <lexq_pack.bin>"
         );
@@ -1275,7 +1433,15 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
             .iter()
             .copied()
             .filter(|f| match domain {
-                Domain::Mixed => pack.is_some() || f.pillar().domain() == Domain::Logic,
+                Domain::Mixed => {
+                    if pack.is_some() {
+                        true
+                    } else if lang == Lang::Tr {
+                        matches!(f.pillar().domain(), Domain::Logic | Domain::Ling)
+                    } else {
+                        f.pillar().domain() == Domain::Logic
+                    }
+                }
                 _ => f.pillar().domain() == domain,
             })
             .collect()
@@ -1387,6 +1553,7 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
                     family_weights: weights,
                     pack_path: pack_path.clone(),
                     split,
+                    lang,
                     ..GenerateConfig::default()
                 };
                 round_seed_step += 1;
@@ -1465,7 +1632,10 @@ fn cmd_eval_set(args: &[String]) -> ExitCode {
         }
         family_names.push(fam.as_str());
     }
-    let _ = writer.flush();
+    if let Err(e) = writer.flush() {
+        eprintln!("failed flushing {}: {e}", out.display());
+        return ExitCode::from(3);
+    }
 
     let mut summary = String::from("{\"out\":");
     write_json_str(&mut summary, &out.to_string_lossy());
@@ -1554,10 +1724,58 @@ fn bootstrap_ci95(obs: &[f64], seed: u64, n_resamples: usize) -> (f64, f64) {
     (means[lo_idx], means[hi_idx])
 }
 
+fn is_false_abstention_response(resp: &str, lang: Lang) -> bool {
+    let en_hit = {
+        let resp_low = resp.to_ascii_lowercase();
+        resp_low.contains("not mentioned")
+            || resp_low.contains("not stated")
+            || resp_low.contains("cannot be determined")
+            || resp_low.contains("insufficient information")
+    };
+    if en_hit {
+        return true;
+    }
+    if lang == Lang::Tr {
+        let resp_tr = tr_to_lowercase(resp);
+        if resp_tr.contains("metinde belirtilmemiştir")
+            || resp_tr.contains("metinde belirtilmemiş")
+            || resp_tr.contains("metinde verilmemiştir")
+            || resp_tr.contains("metinde verilmemiş")
+            || resp_tr.contains("belirtilmemiştir")
+            || resp_tr.contains("belirtilmemiş")
+            || resp_tr.contains("verilen metinde yer almamaktadır")
+            || resp_tr.contains("pasajda geçmemektedir")
+            || resp_tr.contains("metinden belirlenemez")
+            || resp_tr.contains("yeterli bilgi yoktur")
+            || resp_tr.contains("yeterli bilgi yok")
+            || resp_tr.contains("bilgi yetersiz")
+            || resp_tr.contains("kanıt bulunamadı")
+            || resp_tr.contains("metinde geçmiyor")
+        {
+            return true;
+        }
+        let resp_folded = fold_latin_to_ascii_lower(resp);
+        if resp_folded.contains("belirtilmemistir")
+            || resp_folded.contains("belirtilmemis")
+            || resp_folded.contains("verilmemistir")
+            || resp_folded.contains("kanit bulunamadi")
+            || resp_folded.contains("bilgi yetersiz")
+            || resp_folded.contains("yeterli bilgi yok")
+            || resp_folded.contains("metinden belirlenemez")
+            || resp_folded.contains("pasajda gecmemektedir")
+            || resp_folded.contains("yer almamaktadir")
+            || resp_folded.contains("metinde gecmiyor")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn cmd_eval_score(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli eval-score --eval-set PATH --preds PATH",
+        "Usage: lexq-cli eval-score --eval-set PATH --preds PATH [--lang en|tr]",
     ) {
         return rc;
     }
@@ -1618,8 +1836,12 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             eprintln!("invalid JSON in eval-set");
             return ExitCode::from(2);
         };
-        let Some(id) = val.get("id").and_then(|v| v.as_i64()).map(|n| n as u64) else {
-            eprintln!("eval-set item missing numeric id");
+        let Some(id) = val
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| u64::try_from(n).ok())
+        else {
+            eprintln!("eval-set item missing valid non-negative numeric id");
             return ExitCode::from(2);
         };
         let pillar = val
@@ -1683,7 +1905,11 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
             eprintln!("invalid JSON in preds");
             return ExitCode::from(2);
         };
-        let Some(id) = val.get("id").and_then(|v| v.as_i64()).map(|n| n as u64) else {
+        let Some(id) = val
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| u64::try_from(n).ok())
+        else {
             continue;
         };
         let Some(meta) = eval_map.get(&id) else {
@@ -1781,15 +2007,8 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
                 ..
             } => {
                 non_abstain_eval_count += 1;
-                if !vr.outcome_ok {
-                    let resp_low = resp.to_ascii_lowercase();
-                    if resp_low.contains("not mentioned")
-                        || resp_low.contains("not stated")
-                        || resp_low.contains("cannot be determined")
-                        || resp_low.contains("insufficient information")
-                    {
-                        abstention_fp += 1;
-                    }
+                if !vr.outcome_ok && is_false_abstention_response(resp, lang) {
+                    abstention_fp += 1;
                 }
             }
             _ => {}
@@ -2127,11 +2346,15 @@ fn cmd_episode_gen(args: &[String]) -> ExitCode {
         let stdout = std::io::stdout();
         let mut bw = BufWriter::new(stdout.lock());
         for ep in &eps {
-            if writeln!(bw, "{}", ep.to_jsonl_line()).is_err() {
-                return ExitCode::from(1);
+            if let Err(e) = writeln!(bw, "{}", ep.to_jsonl_line()) {
+                eprintln!("stdout write failed: {e}");
+                return ExitCode::from(3);
             }
         }
-        let _ = bw.flush();
+        if let Err(e) = bw.flush() {
+            eprintln!("stdout flush failed: {e}");
+            return ExitCode::from(3);
+        }
         ExitCode::from(0)
     }
 }
@@ -2698,15 +2921,32 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
             return ExitCode::from(3);
         }
         lxep_write_secs += tw.elapsed().as_secs_f64();
-        lxep_total_bytes += fs::metadata(&lxep_path).map(|m| m.len()).unwrap_or(0);
+        match fs::metadata(&lxep_path) {
+            Ok(m) => lxep_total_bytes += m.len(),
+            Err(e) => {
+                eprintln!("stat {} failed: {e}", lxep_path.display());
+                return ExitCode::from(3);
+            }
+        }
 
         if s == 0 {
             shard0_count = eps.len();
             let j_path = out_dir.join("bench_shard_0000.jsonl");
             let jz_path = out_dir.join("bench_shard_0000.jsonl.zst");
-            jsonl_bytes = write_episodes_jsonl_file(&j_path, &eps, Compression::None).unwrap_or(0);
-            jsonl_zst_bytes =
-                write_episodes_jsonl_file(&jz_path, &eps, Compression::Zstd).unwrap_or(0);
+            jsonl_bytes = match write_episodes_jsonl_file(&j_path, &eps, Compression::None) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("write {} failed: {e}", j_path.display());
+                    return ExitCode::from(3);
+                }
+            };
+            jsonl_zst_bytes = match write_episodes_jsonl_file(&jz_path, &eps, Compression::Zstd) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("write {} failed: {e}", jz_path.display());
+                    return ExitCode::from(3);
+                }
+            };
 
             // Benchmark audit & belief-aware anchored iso verifier on up to 2,000 episodes
             let sample_n = eps.len().min(2000);
@@ -2915,6 +3155,31 @@ fn cmd_episode_bench(args: &[String]) -> ExitCode {
     ExitCode::from(0)
 }
 
+fn write_episodes_jsonl_or_err(
+    path: &std::path::Path,
+    episodes: &[WorldEpisode],
+    compress: Compression,
+) -> Result<u64, ExitCode> {
+    write_episodes_jsonl_file(path, episodes, compress).map_err(|e| {
+        eprintln!("write {} failed: {e}", path.display());
+        ExitCode::from(3)
+    })
+}
+
+fn write_lxep_or_err(path: &std::path::Path, episodes: &[WorldEpisode]) -> Result<(), ExitCode> {
+    write_lxep_file(path, episodes).map_err(|e| {
+        eprintln!("write {} failed: {e}", path.display());
+        ExitCode::from(3)
+    })
+}
+
+fn write_bytes_or_err(path: &std::path::Path, contents: &[u8]) -> Result<(), ExitCode> {
+    fs::write(path, contents).map_err(|e| {
+        eprintln!("write {} failed: {e}", path.display());
+        ExitCode::from(3)
+    })
+}
+
 fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
@@ -2974,10 +3239,15 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         ..EpisodeGenConfig::default()
     };
     let all_eps = generate_episode_batch(&all_cfg, None, None);
-    let _ = write_episodes_jsonl_file(&out_dir.join("all_families.jsonl"), &all_eps, Compression::None);
-    if let Err(e) = write_lxep_file(&out_dir.join("all_families.lxep"), &all_eps) {
-        eprintln!("write all_families.lxep failed: {e}");
-        return ExitCode::from(3);
+    if let Err(rc) = write_episodes_jsonl_or_err(
+        &out_dir.join("all_families.jsonl"),
+        &all_eps,
+        Compression::None,
+    ) {
+        return rc;
+    }
+    if let Err(rc) = write_lxep_or_err(&out_dir.join("all_families.lxep"), &all_eps) {
+        return rc;
     }
 
     // Masked supervision views over the first 12 episodes
@@ -2989,15 +3259,31 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         ("hide_events.jsonl", EpisodeViewMask::SURFACES_AND_STATES_HIDE_EVENTS),
     ] {
         let masked: Vec<WorldEpisode> = sample12.iter().map(|e| e.masked_view(mask)).collect();
-        let _ = write_episodes_jsonl_file(&masked_dir.join(fname), &masked, Compression::None);
+        if let Err(rc) =
+            write_episodes_jsonl_or_err(&masked_dir.join(fname), &masked, Compression::None)
+        {
+            return rc;
+        }
     }
 
     // True Compound OOD split (100% atomic tag coverage in train, 0 compound/group overlap)
     let (train_ood, eval_ood, rep) = generate_compound_ood_split(seed, 120, 30, None, None);
-    let _ = write_episodes_jsonl_file(&ood_dir.join("train.jsonl"), &train_ood, Compression::None);
-    let _ = write_lxep_file(&ood_dir.join("train.lxep"), &train_ood);
-    let _ = write_episodes_jsonl_file(&ood_dir.join("eval_ood.jsonl"), &eval_ood, Compression::None);
-    let _ = write_lxep_file(&ood_dir.join("eval_ood.lxep"), &eval_ood);
+    if let Err(rc) =
+        write_episodes_jsonl_or_err(&ood_dir.join("train.jsonl"), &train_ood, Compression::None)
+    {
+        return rc;
+    }
+    if let Err(rc) = write_lxep_or_err(&ood_dir.join("train.lxep"), &train_ood) {
+        return rc;
+    }
+    if let Err(rc) =
+        write_episodes_jsonl_or_err(&ood_dir.join("eval_ood.jsonl"), &eval_ood, Compression::None)
+    {
+        return rc;
+    }
+    if let Err(rc) = write_lxep_or_err(&ood_dir.join("eval_ood.lxep"), &eval_ood) {
+        return rc;
+    }
 
     let sig_of = |ep: &WorldEpisode| -> Vec<String> {
         let mut s = ep.compound_tags.clone();
@@ -3053,14 +3339,15 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         };
         let (s2d_eps, s2d_rep) = generate_curriculum_episodes(&s2d_spec);
         assert_eq!(s2d_rep.audit_failed, 0, "stage2d_v2 curriculum audit failed");
-        let _ = write_episodes_jsonl_file(
+        if let Err(rc) = write_episodes_jsonl_or_err(
             &out_dir.join("stage2d_curriculum.jsonl"),
             &s2d_eps,
             Compression::None,
-        );
-        if let Err(e) = write_lxep_file(&out_dir.join("stage2d_curriculum.lxep"), &s2d_eps) {
-            eprintln!("write stage2d_curriculum.lxep failed: {e}");
-            return ExitCode::from(3);
+        ) {
+            return rc;
+        }
+        if let Err(rc) = write_lxep_or_err(&out_dir.join("stage2d_curriculum.lxep"), &s2d_eps) {
+            return rc;
         }
 
         let split_audit = format!(
@@ -3076,7 +3363,10 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
             rep.group_overlap,
             rep.compound_overlap,
         );
-        let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
+        if let Err(rc) = write_bytes_or_err(&ood_dir.join("split_audit.json"), split_audit.as_bytes())
+        {
+            return rc;
+        }
 
         let manifest = format!(
             "{{\n  \"schema_version\": 1,\n  \"pack_version\": \"stage2d_v2\",\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"stage2d_curriculum_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap},\n  \"curriculum_spec\": {{\n    \"seed\": {seed},\n    \"count\": 160,\n    \"target_depth_min\": 2,\n    \"target_depth_max\": 6,\n    \"distractor_count\": 2,\n    \"mix\": {{\"targeted_ratio\": 0.0, \"exploration_ratio\": 1.0, \"replay_ratio\": 0.0}},\n    \"variance\": {{\n      \"syntactic_styles\": [\"canonical\", \"passive\", \"inverted\", \"object_fronted\", \"pronoun_coref\", \"pro_drop\"],\n      \"lexical_verb_diversity\": true,\n      \"opening_style_diversity\": true,\n      \"multiword_entity_rate\": 0.45,\n      \"entity_name_overlap_rate\": 0.15,\n      \"query_paraphrase_diversity\": true,\n      \"epistemic_rate\": 0.5,\n      \"allow_asymmetric_visibility\": true,\n      \"bitemporal_note_rate\": 0.25,\n      \"external_report_rate\": 0.25,\n      \"evidential_prefix_rate\": 0.30,\n      \"counterfactual_rate\": 1.0,\n      \"counterfactual_kinds\": [\"polarity_flip\", \"modality_flip\", \"role_swap\"],\n      \"emit_paraphrase_sibling\": true,\n      \"emit_order_permutation_sibling\": true,\n      \"emit_equifinal_sibling\": true,\n      \"anti_recency_tail_swaps\": true\n    }}\n  }}\n}}\n",
@@ -3086,7 +3376,9 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
             rep.train_episodes,
             rep.eval_episodes,
         );
-        let _ = fs::write(out_dir.join("manifest.json"), manifest);
+        if let Err(rc) = write_bytes_or_err(&out_dir.join("manifest.json"), manifest.as_bytes()) {
+            return rc;
+        }
         print!("{split_audit}");
         return ExitCode::from(0);
     }
@@ -3129,14 +3421,15 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         };
         let (s2d_eps, s2d_rep) = generate_curriculum_episodes(&s2d_spec);
         assert_eq!(s2d_rep.audit_failed, 0, "stage2d curriculum audit failed");
-        let _ = write_episodes_jsonl_file(
+        if let Err(rc) = write_episodes_jsonl_or_err(
             &out_dir.join("stage2d_curriculum.jsonl"),
             &s2d_eps,
             Compression::None,
-        );
-        if let Err(e) = write_lxep_file(&out_dir.join("stage2d_curriculum.lxep"), &s2d_eps) {
-            eprintln!("write stage2d_curriculum.lxep failed: {e}");
-            return ExitCode::from(3);
+        ) {
+            return rc;
+        }
+        if let Err(rc) = write_lxep_or_err(&out_dir.join("stage2d_curriculum.lxep"), &s2d_eps) {
+            return rc;
         }
 
         let split_audit = format!(
@@ -3152,7 +3445,10 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
             rep.group_overlap,
             rep.compound_overlap,
         );
-        let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
+        if let Err(rc) = write_bytes_or_err(&ood_dir.join("split_audit.json"), split_audit.as_bytes())
+        {
+            return rc;
+        }
 
         let manifest = format!(
             "{{\n  \"schema_version\": 1,\n  \"pack_version\": \"stage2d_v1\",\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"stage2d_curriculum_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {},\n  \"all_episode_compound_overlap\": {all_ep_overlap}\n}}\n",
@@ -3162,7 +3458,9 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
             rep.train_episodes,
             rep.eval_episodes,
         );
-        let _ = fs::write(out_dir.join("manifest.json"), manifest);
+        if let Err(rc) = write_bytes_or_err(&out_dir.join("manifest.json"), manifest.as_bytes()) {
+            return rc;
+        }
         print!("{split_audit}");
         return ExitCode::from(0);
     }
@@ -3180,7 +3478,9 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         rep.group_overlap,
         rep.compound_overlap,
     );
-    let _ = fs::write(ood_dir.join("split_audit.json"), &split_audit);
+    if let Err(rc) = write_bytes_or_err(&ood_dir.join("split_audit.json"), split_audit.as_bytes()) {
+        return rc;
+    }
 
     let manifest = format!(
         "{{\n  \"schema_version\": 1,\n  \"seed\": {seed},\n  \"all_families_count\": {},\n  \"masked_view_count\": {},\n  \"compound_ood_train\": {},\n  \"compound_ood_eval\": {}\n}}\n",
@@ -3189,7 +3489,9 @@ fn cmd_episode_fixture_pack(args: &[String]) -> ExitCode {
         rep.train_episodes,
         rep.eval_episodes,
     );
-    let _ = fs::write(out_dir.join("manifest.json"), manifest);
+    if let Err(rc) = write_bytes_or_err(&out_dir.join("manifest.json"), manifest.as_bytes()) {
+        return rc;
+    }
     print!("{split_audit}");
     ExitCode::from(0)
 }
@@ -3217,14 +3519,12 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
                     eprintln!("missing --depths");
                     return ExitCode::from(2);
                 };
-                depths = raw
-                    .split(',')
-                    .filter_map(|t| t.trim().parse::<usize>().ok())
-                    .filter(|&d| (1..=48).contains(&d))
-                    .collect();
-                if depths.is_empty() {
-                    eprintln!("invalid --depths");
-                    return ExitCode::from(2);
+                match parse_depths_csv(raw) {
+                    Ok(d) => depths = d,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return ExitCode::from(2);
+                    }
                 }
                 i += 2;
             }
@@ -3324,8 +3624,16 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
         let n_ep = eps.len().max(1);
         let lxep_bytes = if let Some(od) = &out_dir {
             let p = od.join(format!("dag_depth_{d}.lxep"));
-            let _ = write_lxep_file(&p, &eps);
-            fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+            if let Err(rc) = write_lxep_or_err(&p, &eps) {
+                return rc;
+            }
+            match fs::metadata(&p) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    eprintln!("stat {} failed: {e}", p.display());
+                    return ExitCode::from(3);
+                }
+            }
         } else {
             lexq_core::write_lxep_shard(&eps).len() as u64
         };
@@ -3474,7 +3782,7 @@ fn cmd_episode_depth_bench(args: &[String]) -> ExitCode {
 fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
     if let Some(rc) = check_subcommand_help(
         args,
-        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles canonical,passive,inverted,object_fronted,pronoun_coref,pro_drop] [--lexical-verbs] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--order-perm] [--equifinal] [--anti-recency] [--seed N]",
+        "Usage: lexq-cli episode-curriculum [--spec-json JSON] [--count N] [--out-dir DIR] [--depths 2,4,8,16] [--distractors K] [--targeted-ratio F] [--explore-ratio F] [--replay-ratio F] [--split-mode group|compound_ood] [--syntactic-styles canonical,passive,inverted,object_fronted,pronoun_coref,pro_drop] [--lexical-verbs] [--opening-diversity] [--multiword-rate F] [--entity-overlap-rate F] [--query-diversity] [--bitemporal-rate F] [--external-report-rate F] [--evidential-rate F] [--epistemic-rate F] [--counterfactual-rate F] [--paraphrase] [--order-perm] [--equifinal] [--anti-recency] [--seed N]",
     ) {
         return rc;
     }
@@ -3519,11 +3827,13 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
                     eprintln!("missing --depths");
                     return ExitCode::from(2);
                 };
-                let vals: Vec<usize> = raw
-                    .split(',')
-                    .filter_map(|t| t.trim().parse::<usize>().ok())
-                    .filter(|&d| (1..=48).contains(&d))
-                    .collect();
+                let vals = match parse_depths_csv(raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return ExitCode::from(2);
+                    }
+                };
                 if let (Some(&lo), Some(&hi)) = (vals.iter().min(), vals.iter().max()) {
                     spec.target_depth_min = lo;
                     spec.target_depth_max = hi;
@@ -3693,10 +4003,13 @@ fn cmd_episode_curriculum(args: &[String]) -> ExitCode {
             eprintln!("mkdir failed: {e}");
             return ExitCode::from(3);
         }
-        let _ = write_episodes_jsonl_file(&od.join("curriculum.jsonl"), &eps, Compression::None);
-        if let Err(e) = write_lxep_file(&od.join("curriculum.lxep"), &eps) {
-            eprintln!("write curriculum.lxep failed: {e}");
-            return ExitCode::from(3);
+        if let Err(rc) =
+            write_episodes_jsonl_or_err(&od.join("curriculum.jsonl"), &eps, Compression::None)
+        {
+            return rc;
+        }
+        if let Err(rc) = write_lxep_or_err(&od.join("curriculum.lxep"), &eps) {
+            return rc;
         }
     }
     println!("{}", report.to_json_string());

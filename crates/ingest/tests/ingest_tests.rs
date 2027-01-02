@@ -547,3 +547,26 @@ fn test_tr_multilingual_ingest_and_pack_lang() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wiki_tr_capitalized_abbreviations_do_not_split() {
+    let tr_text = concat!(
+        "Anadolu tarihi incelendiğinde, Örn. Ankara ve İzmir antik çağdan beri yerleşim görmüştür. ",
+        "Bu yerleşimler M.Ö. 500 yılında ticaret yollarının kesişim noktası olmuştur. ",
+        "Daha sonra M.S. 120 yılında bölgedeki kent ağları genişlemiştir."
+    );
+    let sents = lexq_ingest::wiki::split_sentences_for_pack(tr_text);
+    assert_eq!(sents.len(), 3, "TR abbreviations split mid-sentence: {sents:?}");
+    assert!(sents[0].contains("Örn. Ankara"));
+    assert!(sents[1].contains("M.Ö. 500"));
+    assert!(sents[2].contains("M.S. 120"));
+
+    // UTF-8 multi-byte preceding char + Turkish single-letter initial safety
+    let utf8_tr = "Tarihi belgelerde ağa. İkinci cümle burada devam ediyor.";
+    let sents_utf8 = lexq_ingest::wiki::split_sentences_for_pack(utf8_tr);
+    assert_eq!(sents_utf8.len(), 2, "ağa. must split cleanly: {sents_utf8:?}");
+
+    let tr_initial = "Araştırmacı Ş. Yılmaz bu alandaki ilk kapsamlı derlemeyi hazırladı. Çalışma büyük ilgi gördü.";
+    let sents_init = lexq_ingest::wiki::split_sentences_for_pack(tr_initial);
+    assert_eq!(sents_init.len(), 2, "Ş. initial must not split: {sents_init:?}");
+}

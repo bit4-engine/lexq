@@ -259,6 +259,45 @@ _LIB.lexq_generate_lesson_stream_json_v2.argtypes = [
 ]
 _LIB.lexq_generate_lesson_stream_json_v2.restype = ctypes.c_void_p
 
+_LIB.lexq_verify_batch_jsonl_lang.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+_LIB.lexq_verify_batch_jsonl_lang.restype = ctypes.c_void_p
+
+_LIB.lexq_mine_hard_jsonl_lang.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_mine_hard_jsonl_lang.restype = ctypes.c_void_p
+
+_LIB.lexq_filter_dataset_lang_json.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_double,
+    ctypes.c_int,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_filter_dataset_lang_json.restype = ctypes.c_void_p
+
+_LIB.lexq_generate_drill_jsonl_lang.argtypes = [
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_size_t,
+    ctypes.c_char_p,
+    ctypes.c_uint8,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_LIB.lexq_generate_drill_jsonl_lang.restype = ctypes.c_void_p
+
 _LIB.lexq_prompt_fingerprint.argtypes = [ctypes.c_char_p]
 _LIB.lexq_prompt_fingerprint.restype = ctypes.c_uint64
 
@@ -286,28 +325,65 @@ def _opt_bytes(val: str | None) -> bytes | None:
     return val.encode("utf-8") if val is not None else None
 
 
+def _raise_if_cabi_error(obj: Any) -> Any:
+    if isinstance(obj, dict) and "error" in obj:
+        err = obj["error"]
+        if err == "UnsupportedInMilestone":
+            raise RuntimeError(
+                f"UnsupportedInMilestone (requires milestone {obj.get('milestone_required')})"
+            )
+        msg = str(err)
+        lower = msg.lower()
+        if any(
+            tok in lower
+            for tok in (
+                "panic inside",
+                "interior nul",
+                "no such file",
+                "os error",
+                "i/o",
+                "io error",
+                "permission denied",
+            )
+        ):
+            raise RuntimeError(msg)
+        raise ValueError(msg)
+    return obj
+
+
 def verify_response(
     response: str, spec: dict[str, Any] | str, lang: str = "en"
 ) -> dict[str, Any]:
     ptr = _LIB.lexq_verify_response_lang(
         response.encode("utf-8"), _spec_to_bytes(spec), lang.encode("utf-8")
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
-def verify_batch(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def verify_batch(
+    items: list[dict[str, Any]], lang: str = "en"
+) -> list[dict[str, Any]]:
     payload = "\n".join(json.dumps(item, separators=(",", ":")) for item in items)
-    ptr = _LIB.lexq_verify_batch_jsonl(payload.encode("utf-8"))
-    return json.loads(_take_str(ptr))
+    ptr = _LIB.lexq_verify_batch_jsonl_lang(
+        payload.encode("utf-8"), lang.encode("utf-8")
+    )
+    res = _raise_if_cabi_error(json.loads(_take_str(ptr)))
+    if not isinstance(res, list):
+        raise RuntimeError(f"unexpected verify_batch result: {type(res).__name__}")
+    return [_raise_if_cabi_error(item) for item in res]
 
 
 def score_prm(
     steps: list[str], spec: dict[str, Any] | str | None = None, lang: str = "en"
 ) -> dict[str, Any]:
-    joined = json.dumps(steps, separators=(",", ":")).encode("utf-8")
+    joined = (
+        json.dumps(steps, separators=(",", ":")).encode("utf-8")
+        if steps is not None
+        else None
+    )
     spec_b = _spec_to_bytes(spec) if spec is not None else None
     ptr = _LIB.lexq_score_prm_lang_json(joined, spec_b, lang.encode("utf-8"))
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def compute_grpo_reward(
@@ -320,7 +396,7 @@ def compute_grpo_reward(
     ptr = _LIB.lexq_compute_grpo_reward_lang_json(
         response.encode("utf-8"), _spec_to_bytes(spec), joined, lang.encode("utf-8")
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def _parse_jsonl_or_error(text: str) -> list[dict[str, Any]]:
@@ -328,8 +404,14 @@ def _parse_jsonl_or_error(text: str) -> list[dict[str, Any]]:
     if not text:
         return []
     first = json.loads(text.splitlines()[0])
-    if isinstance(first, dict) and "error" in first and "id" not in first:
-        raise RuntimeError(first)
+    if (
+        isinstance(first, dict)
+        and "error" in first
+        and "id" not in first
+        and "episode_id" not in first
+        and "lesson_id" not in first
+    ):
+        _raise_if_cabi_error(first)
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
@@ -406,7 +488,7 @@ def generate_stream(
         compress.encode("utf-8"),
         _opt_bytes(pack_path),
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def audit_dataset(
@@ -423,7 +505,7 @@ def audit_dataset(
         int(max_records or 0),
         lang.encode("utf-8"),
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def mine_hard_examples(
@@ -433,6 +515,7 @@ def mine_hard_examples(
     seed: int = 42,
     shard_id: int = 0,
     pack_path: str | None = None,
+    lang: str = "en",
 ) -> list[dict[str, Any]]:
     def _to_csv(val: dict[str, int] | list[str] | None) -> str:
         if val is None:
@@ -451,12 +534,13 @@ def mine_hard_examples(
             return ",".join(parts)
         return ",".join(val)
 
-    ptr = _LIB.lexq_mine_hard_jsonl(
+    ptr = _LIB.lexq_mine_hard_jsonl_lang(
         seed,
         shard_id,
         count,
         _to_csv(failed_rules).encode("utf-8"),
         _to_csv(failed_domains).encode("utf-8"),
+        lang.encode("utf-8"),
         _opt_bytes(pack_path),
     )
     return _parse_jsonl_or_error(_take_str(ptr))
@@ -470,22 +554,24 @@ def filter_dataset(
     reject_first_error: bool = True,
     max_records: int | None = None,
     pack_path: str | None = None,
+    lang: str = "en",
 ) -> dict[str, Any]:
-    ptr = _LIB.lexq_filter_dataset_json(
+    ptr = _LIB.lexq_filter_dataset_lang_json(
         input_path.encode("utf-8"),
         out_pass.encode("utf-8"),
         _opt_bytes(out_reject),
         float(min_prm),
         1 if reject_first_error else 0,
         int(max_records or 0),
+        lang.encode("utf-8"),
         _opt_bytes(pack_path),
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def pack_info(pack_path: str) -> dict[str, Any]:
     ptr = _LIB.lexq_pack_info_json(pack_path.encode("utf-8"))
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def prompt_fingerprint(prompt: str) -> int:
@@ -505,7 +591,7 @@ def diagnose_and_coach(
         _spec_to_bytes(spec),
         lang.encode("utf-8"),
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def generate_drill(
@@ -517,9 +603,10 @@ def generate_drill(
     mode: str = "rlvr",
     exclude_fps: list[int] | set[int] | None = None,
     pack_path: str | None = None,
+    lang: str = "en",
 ) -> list[dict[str, Any]]:
     ex_csv = ",".join(str(x) for x in exclude_fps) if exclude_fps else ""
-    ptr = _LIB.lexq_generate_drill_jsonl(
+    ptr = _LIB.lexq_generate_drill_jsonl_lang(
         seed,
         shard_id,
         count,
@@ -527,6 +614,7 @@ def generate_drill(
         int(tier),
         mode.encode("utf-8"),
         ex_csv.encode("utf-8"),
+        lang.encode("utf-8"),
         _opt_bytes(pack_path),
     )
     return _parse_jsonl_or_error(_take_str(ptr))
@@ -581,7 +669,7 @@ def generate_lesson_stream(
         pack_path.encode("utf-8"),
         _opt_bytes(bridge_pack_path),
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 _LIB.lexq_generate_episodes_jsonl.argtypes = [
@@ -680,7 +768,7 @@ def write_episode_shard(
         1 if include_contrasts else 0,
         _opt_bytes(pack_path),
     )
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 class EpisodeShard:
@@ -691,7 +779,8 @@ class EpisodeShard:
         self._file = self.path.open("rb")
         self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
         self._view = memoryview(self._mm)
-        if len(self._view) < _LXEP_HEADER_STRUCT.size:
+        total_len = len(self._view)
+        if total_len < _LXEP_HEADER_STRUCT.size:
             self.close()
             raise ValueError("LXEP shard smaller than 64-byte header")
         (
@@ -713,9 +802,28 @@ class EpisodeShard:
         if fmt_ver != 1:
             self.close()
             raise ValueError(f"unsupported LXEP format version: {fmt_ver}")
+        if schema_ver != 1:
+            self.close()
+            raise ValueError(f"unsupported WorldEpisode schema version: {schema_ver}")
         if bom != _LXEP_ENDIAN_BOM:
             self.close()
             raise ValueError(f"unsupported LXEP endian BOM: {bom:#x}")
+        if index_off != _LXEP_HEADER_STRUCT.size:
+            self.close()
+            raise ValueError(
+                f"invalid LXEP index_offset: {index_off} != {_LXEP_HEADER_STRUCT.size}"
+            )
+        expected_payload_off = _LXEP_HEADER_STRUCT.size + ep_count * _LXEP_INDEX_STRUCT.size
+        if payload_off != expected_payload_off:
+            self.close()
+            raise ValueError(
+                f"invalid LXEP payload_offset: {payload_off} != {expected_payload_off}"
+            )
+        if payload_off + payload_len != total_len:
+            self.close()
+            raise ValueError(
+                f"LXEP payload length mismatch: {payload_off + payload_len} != {total_len}"
+            )
         self.header: dict[str, Any] = {
             "format_version": fmt_ver,
             "schema_version": schema_ver,
@@ -749,17 +857,29 @@ class EpisodeShard:
 
     def raw_record_view(self, idx: int) -> memoryview:
         entry = self.index_entry(idx)
-        start = self.header["payload_offset"] + entry["record_offset"]
-        end = start + entry["record_len"]
+        rec_off = entry["record_offset"]
+        rec_len = entry["record_len"]
+        if rec_off + rec_len > self.header["payload_len"]:
+            raise ValueError(
+                f"LXEP record {idx} out of payload bounds: {rec_off + rec_len} > {self.header['payload_len']}"
+            )
+        start = self.header["payload_offset"] + rec_off
+        end = start + rec_len
+        if end > len(self._view):
+            raise ValueError(
+                f"LXEP record {idx} out of file bounds: {end} > {len(self._view)}"
+            )
         return self._view[start:end]
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         mv = self.raw_record_view(idx)
         try:
-            buf = (ctypes.c_char * len(mv)).from_buffer_copy(mv) if len(mv) > 0 else None
-            raw_ptr = ctypes.addressof(buf) if buf is not None else None
+            if len(mv) == 0:
+                raise ValueError(f"empty LXEP record at index {idx}")
+            buf = (ctypes.c_char * len(mv)).from_buffer_copy(mv)
+            raw_ptr = ctypes.addressof(buf)
             ptr = _LIB.lexq_decode_episode_bin_json(raw_ptr, len(mv))
-            return json.loads(_take_str(ptr))
+            return _raise_if_cabi_error(json.loads(_take_str(ptr)))
         finally:
             mv.release()
 
@@ -794,7 +914,7 @@ def open_episode_shard(path: str | Path) -> EpisodeShard:
 def audit_episode(episode: dict[str, Any] | str) -> dict[str, Any]:
     raw = episode if isinstance(episode, str) else json.dumps(episode, ensure_ascii=False)
     ptr = _LIB.lexq_audit_episode_json(raw.encode("utf-8"))
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def verify_semantic_state(
@@ -819,21 +939,19 @@ def verify_semantic_state(
         ensure_ascii=False,
     )
     ptr = _LIB.lexq_verify_semantic_iso_json(payload.encode("utf-8"))
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def score_twin_probe(orig_ok: bool, variants: list[dict[str, Any]]) -> dict[str, Any]:
     payload = json.dumps({"orig_ok": orig_ok, "variants": variants}, ensure_ascii=False)
     ptr = _LIB.lexq_score_twin_probe_json(payload.encode("utf-8"))
-    return json.loads(_take_str(ptr))
+    return _raise_if_cabi_error(json.loads(_take_str(ptr)))
 
 
 def generate_curriculum_episodes(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     payload = json.dumps(spec, ensure_ascii=False)
     ptr = _LIB.lexq_generate_curriculum_episodes_jsonl(payload.encode("utf-8"))
-    data = json.loads(_take_str(ptr))
-    if "error" in data:
-        raise ValueError(data["error"])
+    data = _raise_if_cabi_error(json.loads(_take_str(ptr)))
     raw_jsonl = data["episodes_jsonl"]
     episodes = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
     return episodes, data["report"]

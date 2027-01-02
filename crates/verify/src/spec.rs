@@ -428,10 +428,10 @@ impl VerifierSpec {
                     expected_num,
                     expected_den,
                     unit: req_str(val, "unit")?,
-                    rel_tol_num: opt_i64(val, "rel_tol_num").unwrap_or(0) as u64,
-                    rel_tol_den: opt_i64(val, "rel_tol_den").unwrap_or(1).max(1) as u64,
-                    abs_tol_num: opt_i64(val, "abs_tol_num").unwrap_or(0) as u64,
-                    abs_tol_den: opt_i64(val, "abs_tol_den").unwrap_or(1).max(1) as u64,
+                    rel_tol_num: opt_tol_num(val, "rel_tol_num", 0)?,
+                    rel_tol_den: opt_tol_den(val, "rel_tol_den", 1)?,
+                    abs_tol_num: opt_tol_num(val, "abs_tol_num", 0)?,
+                    abs_tol_den: opt_tol_den(val, "abs_tol_den", 1)?,
                     allow_equivalent_units: opt_bool(val, "allow_equivalent_units", true),
                 })
             }
@@ -849,6 +849,32 @@ fn opt_i64(val: &JsonVal, key: &str) -> Option<i64> {
         JsonVal::Null => None,
         _ => v.as_i64(),
     })
+}
+
+fn opt_tol_num(val: &JsonVal, key: &str, default: u64) -> Result<u64, &'static str> {
+    match val.get(key) {
+        None | Some(JsonVal::Null) => Ok(default),
+        Some(v) => {
+            let n = v.as_i64().ok_or("invalid ExactQty tolerance numerator")?;
+            if n < 0 {
+                return Err("negative ExactQty tolerance numerator");
+            }
+            Ok(n as u64)
+        }
+    }
+}
+
+fn opt_tol_den(val: &JsonVal, key: &str, default: u64) -> Result<u64, &'static str> {
+    match val.get(key) {
+        None | Some(JsonVal::Null) => Ok(default),
+        Some(v) => {
+            let n = v.as_i64().ok_or("invalid ExactQty tolerance denominator")?;
+            if n < 1 {
+                return Err("non-positive ExactQty tolerance denominator");
+            }
+            Ok(n as u64)
+        }
+    }
 }
 
 fn opt_usize(val: &JsonVal, key: &str, default: usize) -> usize {

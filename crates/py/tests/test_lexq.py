@@ -216,6 +216,64 @@ def test_mastery_exam_distill_gating_and_rlvr_loop() -> None:
     hard = lexq.mine_hard_examples(failed_rules={"drt_transitive_order": 100000}, count=4)
     assert len(hard) == 4
 
+    # Direct-spec MasteryExamSession (StrictJsonSchema & ConstraintBundle) must pass without steps.
+    for fam in ("constraint_strict_json", "constraint_multi_rule"):
+        direct_item = lexq.generate_samples(
+            count=1, seed=2028, domain="logic", mode="rlvr", families=[fam]
+        )[0]
+        direct_clean = MasteryExamSession(direct_item, seed=2028)
+        d_out = direct_clean.submit_initial(direct_item["response"], steps=None)
+        assert d_out.status == "PASSED_CLEAN", f"direct clean failed for {fam}: {d_out}"
+        assert len(direct_clean.distill_records) == 1
+
+        direct_sess = MasteryExamSession(
+            direct_item, reward_cfg=TutorRewardConfig(drill_count=2, max_remediation_rounds=1), seed=2029
+        )
+        t1d = direct_sess.submit_initial("invalid direct output", steps=None)
+        assert t1d.status == "NEEDS_TUTOR"
+        t2d = direct_sess.submit_tutor_retry(direct_item["response"], steps=None)
+        assert t2d.status == "MASTERY_DRILL"
+        for d_idx, dq in enumerate(t2d.drill_questions):
+            d_res = direct_sess.submit_drill_answer(d_idx, dq["response"], steps=None)
+        assert d_res.status == "PASSED_MASTERY"
+        assert len(direct_sess.distill_records) == 3
+
+    # MasteryExamSession lang="tr" + RLVRCurriculumLoop lang="tr"
+    tr_item = lexq.generate_samples(
+        count=1, seed=88, domain="logic", mode="rlvr", families=["drt_transitive_order"], lang="tr"
+    )[0]
+    tr_sess = MasteryExamSession(
+        tr_item, reward_cfg=TutorRewardConfig(drill_count=2, max_remediation_rounds=1), seed=89, lang="tr"
+    )
+    tr_t1 = tr_sess.submit_initial("Son cevap: yanlış", steps=["Durum: yanlış"])
+    assert tr_t1.status == "NEEDS_TUTOR"
+    tr_t2 = tr_sess.submit_tutor_retry(tr_item["response"], steps=tr_item["steps"])
+    assert tr_t2.status == "MASTERY_DRILL"
+    assert len(tr_t2.drill_questions) == 2
+    for d_idx, dq in enumerate(tr_t2.drill_questions):
+        tr_out = tr_sess.submit_drill_answer(d_idx, dq["response"], steps=dq["steps"])
+    assert tr_out.status == "PASSED_MASTERY"
+
+    tr_loop = RLVRCurriculumLoop(batch_size=4, lang="tr")
+    tr_loop.record_outcomes(
+        [
+            RolloutItem(
+                family="drt_transitive_order",
+                domain="logic",
+                response="Son cevap: yanlış",
+                verifier_spec=tr_item["verifier_spec"],
+                steps=["Durum: yanlış"],
+            )
+        ]
+    )
+    assert tr_loop.failed_rules["drt_transitive_order"] == 1
+    tr_hard = tr_loop.sample_hard_batch()
+    assert len(tr_hard) == 4
+    assert all(
+        lexq.compute_grpo_reward(x["response"], x["verifier_spec"], x["steps"], lang="tr")["outcome_ok"]
+        for x in tr_hard
+    )
+
 
 def test_cross_topic_lessons_and_audit() -> None:
     import subprocess
@@ -684,6 +742,247 @@ def test_curriculum_api_controlled_depth_and_eval_isolation() -> None:
         assert any(sp["target"]["kind"] == "fact" for sp in mep["surfaces"][0]["spans"])
 
 
+def test_python_wrappers_tr_parity_and_error_handling() -> None:
+    import struct
+    import subprocess
+
+    # 1. compute_grpo_reward(..., lang="tr") parity: format trap, NoProgress, <2 steps, first_error_step, "||" steps
+    tr_s = lexq.generate_samples(
+        count=2, seed=314, domain="logic", mode="rlvr", families=["drt_transitive_order"], lang="tr"
+    )[0]
+    gold_tr = lexq.compute_grpo_reward(tr_s["response"], tr_s["verifier_spec"], tr_s["steps"], lang="tr")
+    assert "first_error_step" in gold_tr
+    assert gold_tr["first_error_step"] is None
+    assert gold_tr["prm_score"] >= 0.99
+
+    think_tr = lexq.compute_grpo_reward(
+        "<think>gizli</think>" + tr_s["response"], tr_s["verifier_spec"], tr_s["steps"], lang="tr"
+    )
+    assert think_tr["format_ok"] is False
+    assert think_tr["reward"] == 0.0
+    assert think_tr["prm_score"] == 0.0
+    assert "first_error_step" in think_tr
+
+    one_step_tr = lexq.compute_grpo_reward(
+        tr_s["response"], tr_s["verifier_spec"], ["Durum: eksik"], lang="tr"
+    )
+    assert one_step_tr["prm_score"] == 0.0
+    assert "first_error_step" in one_step_tr
+
+    noprog_tr = lexq.compute_grpo_reward(
+        "Son cevap: yanlış",
+        tr_s["verifier_spec"],
+        ["Kontrol: aynı bilgi", "Kontrol: aynı bilgi"],
+        lang="tr",
+    )
+    assert noprog_tr["prm_score"] == 0.0
+    assert noprog_tr["reward"] <= 0.02
+    assert noprog_tr["first_error_step"] is not None
+
+    # Direct C-ABI check for "||" step strings and NULL steps_json in *_lang_json
+    joined_b = "||".join(tr_s["steps"]).encode("utf-8")
+    spec_b = json.dumps(tr_s["verifier_spec"], separators=(",", ":")).encode("utf-8")
+    prm_pipe = json.loads(
+        lexq._take_str(lexq._LIB.lexq_score_prm_lang_json(joined_b, spec_b, b"tr"))
+    )
+    assert prm_pipe["overall_score"] >= 0.9
+    prm_null = json.loads(
+        lexq._take_str(lexq._LIB.lexq_score_prm_lang_json(None, spec_b, b"tr"))
+    )
+    assert prm_null["overall_score"] == 0.0
+    grpo_pipe = json.loads(
+        lexq._take_str(
+            lexq._LIB.lexq_compute_grpo_reward_lang_json(
+                tr_s["response"].encode("utf-8"), spec_b, joined_b, b"tr"
+            )
+        )
+    )
+    assert grpo_pipe["outcome_ok"] is True and grpo_pipe["prm_score"] >= 0.9
+    assert "first_error_step" in grpo_pipe
+    coach_pipe = json.loads(
+        lexq._take_str(
+            lexq._LIB.lexq_diagnose_and_coach_lang_json(
+                "Son cevap: yanlış".encode("utf-8"), joined_b, spec_b, b"tr"
+            )
+        )
+    )
+    assert coach_pipe["needs_coaching"] is True
+
+    # 2. score_prm, verify_batch, generate_drill, filter_dataset (EN + TR), and pack_info
+    en_s = lexq.generate_samples(
+        count=2, seed=315, domain="logic", mode="rlvr", families=["drt_transitive_order"], lang="en"
+    )
+    prm_en = lexq.score_prm(en_s[0]["steps"], en_s[0]["verifier_spec"], lang="en")
+    assert prm_en["overall_score"] >= 0.9
+    prm_tr = lexq.score_prm(tr_s["steps"], tr_s["verifier_spec"], lang="tr")
+    assert prm_tr["overall_score"] >= 0.9
+
+    batch_en = lexq.verify_batch(
+        [
+            {"response": en_s[0]["response"], "verifier_spec": en_s[0]["verifier_spec"], "steps": en_s[0]["steps"]},
+            {"response": "Final answer: wrong", "verifier_spec": en_s[1]["verifier_spec"], "steps": ["State: bad"]},
+        ],
+        lang="en",
+    )
+    assert len(batch_en) == 2 and batch_en[0]["outcome_ok"] is True and batch_en[1]["outcome_ok"] is False
+
+    batch_tr = lexq.verify_batch(
+        [
+            {"response": tr_s["response"], "verifier_spec": tr_s["verifier_spec"], "steps": tr_s["steps"]},
+            {"response": "Son cevap: yanlış", "verifier_spec": tr_s["verifier_spec"], "steps": ["Durum: yanlış"]},
+        ],
+        lang="tr",
+    )
+    assert len(batch_tr) == 2 and batch_tr[0]["outcome_ok"] is True and batch_tr[1]["outcome_ok"] is False
+
+    drills_tr = lexq.generate_drill(
+        family="drt_transitive_order", tier=2, count=3, seed=55, lang="tr"
+    )
+    assert len(drills_tr) == 3
+    assert all(
+        d["verified"] is True
+        and "Son cevap:" in d["response"]
+        and lexq.compute_grpo_reward(d["response"], d["verifier_spec"], d["steps"], lang="tr")["outcome_ok"]
+        for d in drills_tr
+    )
+
+    tmp = Path(tempfile.mkdtemp(prefix="lexq_py_wrap_"))
+    try:
+        in_tr = tmp / "tr_in.jsonl"
+        pass_tr = tmp / "tr_pass.jsonl"
+        rej_tr = tmp / "tr_rej.jsonl"
+        bad_tr = dict(tr_s)
+        bad_tr["response"] = "Son cevap: yanlış"
+        bad_tr["steps"] = ["Durum: yanlış"]
+        in_tr.write_text(
+            json.dumps(tr_s, ensure_ascii=False) + "\n" + json.dumps(bad_tr, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        f_rep = lexq.filter_dataset(
+            str(in_tr), str(pass_tr), out_reject=str(rej_tr), min_prm=0.85, lang="tr"
+        )
+        assert f_rep["total_records"] == 2
+        assert f_rep["passed_records"] == 1
+        assert f_rep["rejected_records"] == 1
+        assert pass_tr.exists() and rej_tr.exists()
+
+        cli = Path("target/release/lexq-cli")
+        if cli.exists():
+            pack_path = tmp / "mini_pack.bin"
+            subprocess.run(
+                [
+                    str(cli),
+                    "ingest",
+                    "--out",
+                    str(pack_path),
+                    "--wikidata",
+                    "tests/fixtures/wikidata_mini.jsonl.zst",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            info = lexq.pack_info(str(pack_path))
+            assert info["entity_count"] > 0
+
+        # 3. EpisodeShard strict header/bounds/corrupt validation
+        lxep_path = tmp / "valid.lxep"
+        lexq.write_episode_shard(str(lxep_path), count=2, seed=2026)
+        raw_bytes = bytearray(lxep_path.read_bytes())
+
+        # Truncated (<64B)
+        trunc_p = tmp / "trunc.lxep"
+        trunc_p.write_bytes(raw_bytes[:32])
+        try:
+            lexq.open_episode_shard(trunc_p)
+            raise AssertionError("expected ValueError for truncated shard")
+        except ValueError:
+            pass
+
+        # Bad schema_ver, index_off, payload_off, payload_len mismatch
+        for label, offset, fmt, bad_val in [
+            ("schema_ver", 8, "<H", 2),
+            ("index_off", 24, "<Q", 128),
+            ("payload_off", 32, "<Q", 999),
+            ("payload_len", 40, "<Q", 123456),
+        ]:
+            mut = bytearray(raw_bytes)
+            struct.pack_into(fmt, mut, offset, bad_val)
+            p = tmp / f"bad_{label}.lxep"
+            p.write_bytes(mut)
+            try:
+                lexq.open_episode_shard(p)
+                raise AssertionError(f"expected ValueError for {label}")
+            except ValueError:
+                pass
+
+        # OOB record offset+len inside index entry
+        mut_oob = bytearray(raw_bytes)
+        struct.pack_into("<I", mut_oob, 64 + 32, 999_999)
+        oob_p = tmp / "oob_rec.lxep"
+        oob_p.write_bytes(mut_oob)
+        with lexq.open_episode_shard(oob_p) as sh_oob:
+            try:
+                _ = sh_oob[0]
+                raise AssertionError("expected ValueError for OOB record")
+            except ValueError:
+                pass
+
+        # Corrupt record payload bytes -> __getitem__ raises ValueError instead of returning {"error": ...}
+        mut_corrupt = bytearray(raw_bytes)
+        pay_off = struct.unpack_from("<Q", mut_corrupt, 32)[0]
+        mut_corrupt[pay_off] ^= 0xFF
+        mut_corrupt[pay_off + 1] ^= 0xFF
+        corrupt_p = tmp / "corrupt_rec.lxep"
+        corrupt_p.write_bytes(mut_corrupt)
+        with lexq.open_episode_shard(corrupt_p) as sh_c:
+            try:
+                _ = sh_c[0]
+                raise AssertionError("expected ValueError for corrupt record payload")
+            except ValueError:
+                pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 4. C-ABI error propagation across wrappers (never return raw {"error": ...})
+    error_calls = [
+        lambda: lexq.verify_response("ok", "{bad_json", lang="en"),
+        lambda: lexq.verify_response("ok", tr_s["verifier_spec"], lang="xx"),
+        lambda: lexq.verify_batch([{"response": "ok"}], lang="en"),
+        lambda: lexq.verify_batch([], lang="xx"),
+        lambda: lexq.score_prm(["a"], spec="{bad_json", lang="en"),
+        lambda: lexq.compute_grpo_reward("ok", "{bad_json"),
+        lambda: lexq.audit_dataset("/nonexistent_lexq_path_12345.jsonl"),
+        lambda: lexq.filter_dataset("/nonexistent_lexq_path_12345.jsonl", "/tmp/unused_pass.jsonl"),
+        lambda: lexq.pack_info("/nonexistent_lexq_pack_12345.bin"),
+        lambda: lexq.diagnose_and_coach("ok", "{bad_json"),
+        lambda: lexq.generate_samples(count=1, domain="invalid_domain"),
+        lambda: lexq.generate_stream("/tmp/unused_out", domain="invalid_domain"),
+        lambda: lexq.generate_drill(family="invalid_family"),
+        lambda: lexq.mine_hard_examples(lang="xx"),
+        lambda: lexq.generate_lessons("/nonexistent_lexq_pack_12345.bin"),
+        lambda: lexq.generate_lesson_stream("/tmp/unused_out", "/nonexistent_lexq_pack_12345.bin"),
+        lambda: lexq.audit_episode("{bad_json"),
+        lambda: lexq.score_twin_probe(True, [{"kind": "invalid_kind"}]),
+        lambda: lexq.generate_curriculum_episodes({"view_mask": "invalid_mask"}),
+    ]
+    for idx, call in enumerate(error_calls):
+        try:
+            call()
+            raise AssertionError(f"error_calls[{idx}] did not raise an exception")
+        except (ValueError, RuntimeError):
+            pass
+
+    # Also test verify_semantic_state direct C-ABI error via wrapper-compatible bad payload
+    bad_iso = json.loads(
+        lexq._take_str(lexq._LIB.lexq_verify_semantic_iso_json(b"{bad_json"))
+    )
+    try:
+        lexq._raise_if_cabi_error(bad_iso)
+        raise AssertionError("expected error from _raise_if_cabi_error")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     os.environ.setdefault(
         "LEXQ_LIB_PATH",
@@ -699,6 +998,7 @@ if __name__ == "__main__":
         test_world_episodes_lxep_mmap_audit_iso_and_twin_probe,
         test_world_episode_fixture_pack_integrity,
         test_curriculum_api_controlled_depth_and_eval_isolation,
+        test_python_wrappers_tr_parity_and_error_handling,
     ):
         fn()
         print(f"PASS {fn.__name__}")

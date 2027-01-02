@@ -1910,3 +1910,219 @@ fn test_multilingual_tr_verify_prm_and_coach() {
     assert!(!hint.answer_leaked);
     assert!(!hint.coach_prompt.contains("Ankara"));
 }
+
+#[test]
+fn test_m1_exact_qty_negative_tol_and_tr_nli_abstention_coach_regressions() {
+    use lexq_core::Lang;
+    use lexq_core::has_forbidden_tag;
+    use lexq_verify::coach::safe_fallback_guidance_lang;
+    use lexq_verify::{diagnose_and_coach_lang, verify_response_lang};
+
+    // 1. ExactQty rejects negative tolerances and non-positive denominators
+    for bad_json in [
+        r#"{"kind":"ExactQty","expected_num":10,"expected_den":1,"unit":"m","rel_tol_num":-1}"#,
+        r#"{"kind":"ExactQty","expected_num":10,"expected_den":1,"unit":"m","abs_tol_num":-5}"#,
+        r#"{"kind":"ExactQty","expected_num":10,"expected_den":1,"unit":"m","rel_tol_den":0}"#,
+        r#"{"kind":"ExactQty","expected_num":10,"expected_den":1,"unit":"m","rel_tol_den":-2}"#,
+        r#"{"kind":"ExactQty","expected_num":10,"expected_den":1,"unit":"m","abs_tol_den":0}"#,
+        r#"{"kind":"ExactQty","expected_num":10,"expected_den":0,"unit":"m"}"#,
+    ] {
+        assert!(
+            VerifierSpec::from_json_bytes(bad_json.as_bytes()).is_err(),
+            "expected error for {bad_json}"
+        );
+    }
+
+    // 2. TR AbstentionCheck rejects full-response parametric leaks and dirty/hedged abstentions
+    let abs_tr = VerifierSpec::AbstentionCheck {
+        should_abstain: true,
+        expected_answer: None,
+        aliases: vec![],
+        abstention_phrases: vec!["metinde belirtilmemiştir".to_owned()],
+        passage: "İzmir Ege bölgesindedir.".to_owned(),
+        forbidden_leak_terms: vec!["1923".to_owned(), "Ankara".to_owned()],
+    };
+    assert_eq!(
+        verify_response_lang(
+            "Kontrol: Başkent Ankara olabilir.\nSon cevap: Metinde belirtilmemiştir.",
+            &abs_tr,
+            Lang::Tr
+        )
+        .error_kind,
+        LexqErrorKind::ParametricLeak
+    );
+    assert_eq!(
+        verify_response_lang("Son cevap: 1923, metinde belirtilmemiştir.", &abs_tr, Lang::Tr)
+            .error_kind,
+        LexqErrorKind::ParametricLeak
+    );
+    // Even without leak terms, burying a proper noun / guess before abstention must fail
+    let abs_tr_noleak = VerifierSpec::AbstentionCheck {
+        should_abstain: true,
+        expected_answer: None,
+        aliases: vec![],
+        abstention_phrases: vec![
+            "metinde belirtilmemiştir".to_owned(),
+            "belirtilmemiştir".to_owned(),
+        ],
+        passage: "İzmir Ege bölgesindedir.".to_owned(),
+        forbidden_leak_terms: vec![],
+    };
+    assert!(!verify_response_lang("Son cevap: Konya, metinde belirtilmemiştir.", &abs_tr_noleak, Lang::Tr).outcome_ok);
+    assert!(!verify_response_lang("Son cevap: Metinde 1984 belirtilmemiştir.", &abs_tr_noleak, Lang::Tr).outcome_ok);
+    assert!(verify_response_lang("Son cevap: Verilen metinde belirtilmemiştir.", &abs_tr_noleak, Lang::Tr).outcome_ok);
+
+    // 3. TR inline "| Kanıt:" NLI responses pass cleanly
+    let nli_sup = VerifierSpec::NliWithSpan {
+        label: NliLabel::Supported,
+        passage: "Türkiye Cumhuriyeti 1923 yılında Ankara merkezli olarak kuruldu.".to_owned(),
+        gold_spans: vec!["Türkiye Cumhuriyeti 1923 yılında".to_owned()],
+        max_span_chars: 180,
+        max_passage_ratio: 0.9,
+        forbidden_leak_terms: vec![],
+    };
+    let vr_inline = verify_response_lang(
+        "Destekleniyor | Kanıt: \"Türkiye Cumhuriyeti 1923 yılında\"",
+        &nli_sup,
+        Lang::Tr,
+    );
+    assert!(vr_inline.outcome_ok && vr_inline.format_ok, "{vr_inline:?}");
+
+    let vr_prefixed_inline = verify_response_lang(
+        "Karar: Destekleniyor | Kanıt: \"Türkiye Cumhuriyeti 1923 yılında\"",
+        &nli_sup,
+        Lang::Tr,
+    );
+    assert!(vr_prefixed_inline.outcome_ok && vr_prefixed_inline.format_ok, "{vr_prefixed_inline:?}");
+
+    let nli_nm = VerifierSpec::NliWithSpan {
+        label: NliLabel::NotMentioned,
+        passage: "Türkiye Cumhuriyeti 1923 yılında Ankara merkezli olarak kuruldu.".to_owned(),
+        gold_spans: vec![],
+        max_span_chars: 180,
+        max_passage_ratio: 0.9,
+        forbidden_leak_terms: vec![],
+    };
+    let vr_nm_inline = verify_response_lang("Belirtilmemiş | Kanıt: YOK", &nli_nm, Lang::Tr);
+    assert!(vr_nm_inline.outcome_ok && vr_nm_inline.format_ok, "{vr_nm_inline:?}");
+
+    // TR KeyValueMap / OrderedList / ExactQty / ConflictPairCheck label rewriting
+    let mut kv_tr = BTreeMap::new();
+    kv_tr.insert("Ayşe".to_owned(), "Ankara".to_owned());
+    kv_tr.insert("Mehmet".to_owned(), "İzmir".to_owned());
+    let kv_spec = VerifierSpec::KeyValueMap {
+        expected: kv_tr,
+        aliases: BTreeMap::new(),
+        require_all_keys: true,
+    };
+    assert!(
+        verify_response_lang(
+            "Adım 1: Ayşe=Ankara\nDurum: final Ayşe=Ankara, Mehmet=İzmir\nSon cevap: Ayşe=Ankara, Mehmet=İzmir",
+            &kv_spec,
+            Lang::Tr
+        )
+        .outcome_ok
+    );
+
+    let ord_tr = VerifierSpec::OrderedList {
+        expected: vec!["Deniz".to_owned(), "Ece".to_owned(), "Kaan".to_owned()],
+        allow_alias_per_slot: vec![vec![], vec![], vec![]],
+        require_strict_order: true,
+    };
+    assert!(verify_response_lang("Dolayısıyla, Son cevap: Deniz, Ece, Kaan", &ord_tr, Lang::Tr).outcome_ok);
+
+    let qty_tr = VerifierSpec::ExactQty {
+        expected_num: 5000,
+        expected_den: 1,
+        unit: "m".to_owned(),
+        rel_tol_num: 0,
+        rel_tol_den: 1,
+        abs_tol_num: 0,
+        abs_tol_den: 1,
+        allow_equivalent_units: true,
+    };
+    assert!(verify_response_lang("Birim: 5 km = 5000 m\nSon cevap: 5 km", &qty_tr, Lang::Tr).outcome_ok);
+
+    let conf_tr = VerifierSpec::ConflictPairCheck {
+        claim_a: "1995".to_owned(),
+        claim_b: "1998".to_owned(),
+        conflict_attr: "kuruluş yılı".to_owned(),
+        doc_a: "Kaynak A: Kuruluş yılı 1995 olarak kaydedilmiştir.".to_owned(),
+        doc_b: "Kaynak B: Kuruluş yılı 1998 olarak bildirilmiştir.".to_owned(),
+        allow_aliases_a: vec![],
+        allow_aliases_b: vec![],
+    };
+    assert!(
+        verify_response_lang(
+            "Özellik: kuruluş yılı\nKaynak A: 1995\nKaynak B: 1998",
+            &conf_tr,
+            Lang::Tr
+        )
+        .outcome_ok
+    );
+
+    // 4. TR coach emits zero forbidden tags on ForbiddenTag and stays Turkish on sensitive scrub
+    let lbl_tr = VerifierSpec::ExactLabel {
+        expected: "Çelişki".to_owned(),
+        allowed_labels: vec!["Çelişki".to_owned(), "Yetersiz Bilgi".to_owned()],
+        case_sensitive: false,
+    };
+    let tag_hint = diagnose_and_coach_lang(
+        "<think>gizli</think>\nSon cevap: Çelişki",
+        None,
+        &lbl_tr,
+        Lang::Tr,
+    );
+    assert!(tag_hint.needs_coaching);
+    assert_eq!(tag_hint.error_kind, LexqErrorKind::ForbiddenTag);
+    assert!(!has_forbidden_tag(tag_hint.coach_prompt.as_bytes()));
+    assert!(
+        tag_hint.coach_prompt.contains("ForbiddenTag") || tag_hint.coach_prompt.contains("yasak"),
+        "expected Turkish ForbiddenTag coach prompt, got: {}",
+        tag_hint.coach_prompt
+    );
+
+    // Trigger sensitive scrub when expected token ("kısıt" / "son") collides with tr_guidance
+    let scrub_spec = VerifierSpec::ExactLabel {
+        expected: "son".to_owned(),
+        allowed_labels: vec!["son".to_owned(), "ilk".to_owned()],
+        case_sensitive: false,
+    };
+    let scrub_hint = diagnose_and_coach_lang("Son cevap: ilk", None, &scrub_spec, Lang::Tr);
+    assert!(scrub_hint.needs_coaching);
+    assert!(!scrub_hint.answer_leaked);
+    assert!(!scrub_hint.coach_prompt.contains("Revise the failed step"));
+    assert!(
+        scrub_hint.coach_prompt.contains("Doğrulama")
+            || scrub_hint.coach_prompt.contains("adımı")
+            || scrub_hint.coach_prompt.contains("Biçim"),
+        "expected Turkish fallback guidance, got: {}",
+        scrub_hint.coach_prompt
+    );
+
+    // All LexqErrorKind Turkish fallbacks are tag-free and <= MAX_COACH_WORDS
+    for err in [
+        LexqErrorKind::ForbiddenTag,
+        LexqErrorKind::NonEnglishText,
+        LexqErrorKind::ParseFailure,
+        LexqErrorKind::FormatViolation,
+        LexqErrorKind::ExactMismatch,
+        LexqErrorKind::AliasMismatch,
+        LexqErrorKind::OrderMismatch,
+        LexqErrorKind::SchemaViolation,
+        LexqErrorKind::ConstraintViolation,
+        LexqErrorKind::UnitMismatch,
+        LexqErrorKind::SpanNotGrounded,
+        LexqErrorKind::SpanTooLong,
+        LexqErrorKind::ParametricLeak,
+        LexqErrorKind::ConflictPairMismatch,
+        LexqErrorKind::NoProgress,
+        LexqErrorKind::StateViolation,
+    ] {
+        let (d, t) = safe_fallback_guidance_lang(err, Lang::Tr);
+        let combined = format!("{d} {t}");
+        assert!(!has_forbidden_tag(combined.as_bytes()), "{err:?} has tag");
+        let wc = count_words_bytes(combined.as_bytes());
+        assert!(wc > 0 && wc <= MAX_COACH_WORDS, "{err:?} word count {wc}");
+    }
+}

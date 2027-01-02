@@ -7,7 +7,7 @@ from . import compute_grpo_reward, diagnose_and_coach, generate_drill, prompt_fi
 
 
 def _is_direct_spec(spec: dict[str, Any]) -> bool:
-    return "ConstraintBundle" in spec or "StrictJsonSchema" in spec
+    return spec.get("kind") in ("ConstraintBundle", "StrictJsonSchema")
 
 
 @dataclass(frozen=True)
@@ -77,10 +77,12 @@ class MasteryExamSession:
         pack_path: str | None = None,
         reward_cfg: TutorRewardConfig | None = None,
         seed: int = 2026,
+        lang: str = "en",
     ) -> None:
         self.cfg = reward_cfg or TutorRewardConfig()
         self.pack_path = pack_path
         self.seed = seed
+        self.lang = lang
         self.family: str = str(item["family"])
         self.tier: int = int(item.get("difficulty_tier", 3))
         self.active_item: dict[str, Any] = item
@@ -107,8 +109,8 @@ class MasteryExamSession:
         spec: dict[str, Any],
         steps: list[str] | None,
     ) -> tuple[bool, dict[str, Any]]:
-        rew = compute_grpo_reward(response, spec, steps)
-        hint = diagnose_and_coach(response, spec, steps)
+        rew = compute_grpo_reward(response, spec, steps, lang=self.lang)
+        hint = diagnose_and_coach(response, spec, steps, lang=self.lang)
         is_direct = _is_direct_spec(spec)
         prm_ok = is_direct or (
             steps is not None
@@ -172,6 +174,7 @@ class MasteryExamSession:
             mode="rlvr",
             exclude_fps=sorted(self.seen_fps),
             pack_path=self.pack_path,
+            lang=self.lang,
         )
         for d in drills:
             self.seen_fps.add(prompt_fingerprint(str(d["prompt"])))

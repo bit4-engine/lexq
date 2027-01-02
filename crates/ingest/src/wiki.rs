@@ -353,19 +353,27 @@ fn ends_with_known_abbrev(cand_lower: &str) -> bool {
         "vb.", "örn.", "yy.", "bkz.", "m.ö.", "m.s.", "s.",
     ];
     if ABBREVS.iter().any(|ab| {
-        cand_lower.ends_with(ab)
-            && (cand_lower.len() == ab.len()
-                || !cand_lower.as_bytes()[cand_lower.len() - ab.len() - 1].is_ascii_alphanumeric())
+        cand_lower.strip_suffix(ab).is_some_and(|prefix| {
+            prefix
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric())
+        })
     }) {
         return true;
     }
-    // Single-letter middle/first initial like "J." or "A."
+    // Single-letter middle/first initial like "J.", "A.", "Ö.", "Ş."
     let trimmed = cand_lower.trim_end();
-    trimmed.len() >= 2
-        && trimmed.ends_with('.')
-        && trimmed.as_bytes()[trimmed.len() - 2].is_ascii_alphabetic()
-        && (trimmed.len() == 2
-            || !trimmed.as_bytes()[trimmed.len() - 3].is_ascii_alphanumeric())
+    if let Some(prefix) = trimmed.strip_suffix('.') {
+        let mut chars = prefix.chars();
+        if let Some(last_ch) = chars.next_back() {
+            return last_ch.is_alphabetic()
+                && chars
+                    .next_back()
+                    .is_none_or(|prev| !prev.is_alphanumeric());
+        }
+    }
+    false
 }
 
 pub fn split_sentences_for_pack(text: &str) -> Vec<&str> {
@@ -380,7 +388,9 @@ pub fn split_sentences_for_pack(text: &str) -> Vec<&str> {
             if next_ok
                 && cand.len() >= 15
                 && count_sentences_bytes(cand.as_bytes()) >= 1
-                && (bytes[i] != b'.' || !ends_with_known_abbrev(&cand.to_ascii_lowercase()))
+                && (bytes[i] != b'.'
+                    || !(ends_with_known_abbrev(&cand.to_lowercase())
+                        || ends_with_known_abbrev(&tr_to_lowercase(cand))))
             {
                 out.push(cand);
                 start = i + 1;

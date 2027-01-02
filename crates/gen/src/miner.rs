@@ -2,12 +2,12 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use lexq_core::{
-    DifficultyTier, FamilyId, GenMode, KnowledgePack, PackError, Pillar, SplitMix64,
-    prompt_fingerprint,
+    DifficultyTier, FamilyId, GenMode, KnowledgePack, Lang, PackError, PackSplit, Pillar,
+    SplitMix64, prompt_fingerprint,
 };
 #[cfg(feature = "native")]
 use lexq_core::{CurriculumProfile, Domain};
-use lexq_verify::{VerifyScratch, verify_with_steps};
+use lexq_verify::{VerifyScratch, verify_with_steps_lang};
 
 use crate::index::{PackGenIndex, pack_has_m3};
 use crate::p1::generate_p1_sample;
@@ -31,11 +31,19 @@ pub struct MineConfig {
 
 #[cfg(feature = "native")]
 pub fn mine_hard_examples(cfg: &MineConfig) -> Result<Vec<SyntheticSample>, PackError> {
+    mine_hard_examples_lang(cfg, Lang::En)
+}
+
+#[cfg(feature = "native")]
+pub fn mine_hard_examples_lang(
+    cfg: &MineConfig,
+    lang: Lang,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let loaded = match &cfg.pack_path {
         Some(p) => Some(KnowledgePack::open(p)?),
         None => None,
     };
-    mine_hard_examples_with_pack(cfg, loaded.as_ref())
+    mine_hard_examples_with_pack_lang(cfg, loaded.as_ref(), lang)
 }
 
 #[cfg(feature = "native")]
@@ -43,8 +51,17 @@ pub fn mine_hard_examples_with_pack(
     cfg: &MineConfig,
     pack: Option<&KnowledgePack>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
+    mine_hard_examples_with_pack_lang(cfg, pack, Lang::En)
+}
+
+#[cfg(feature = "native")]
+pub fn mine_hard_examples_with_pack_lang(
+    cfg: &MineConfig,
+    pack: Option<&KnowledgePack>,
+    lang: Lang,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let built = pack.map(crate::index::PackGenIndex::build);
-    mine_hard_examples_with_pack_and_index(cfg, pack, built.as_ref())
+    mine_hard_examples_with_pack_and_index_lang(cfg, pack, built.as_ref(), lang)
 }
 
 #[cfg(feature = "native")]
@@ -53,9 +70,20 @@ pub fn mine_hard_examples_with_pack_and_index(
     pack: Option<&KnowledgePack>,
     pack_index: Option<&crate::index::PackGenIndex>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
+    mine_hard_examples_with_pack_and_index_lang(cfg, pack, pack_index, Lang::En)
+}
+
+#[cfg(feature = "native")]
+pub fn mine_hard_examples_with_pack_and_index_lang(
+    cfg: &MineConfig,
+    pack: Option<&KnowledgePack>,
+    pack_index: Option<&crate::index::PackGenIndex>,
+    lang: Lang,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let has_pack = pack.is_some();
     let has_m3 = pack.is_some_and(pack_has_m3);
-    let domain = if has_pack {
+    let allow_ling = has_m3 || lang == Lang::Tr;
+    let mut domain = if has_pack {
         Domain::Mixed
     } else {
         Domain::Logic
@@ -70,7 +98,7 @@ pub fn mine_hard_examples_with_pack_and_index(
     {
         if let Some(fam) = FamilyId::parse(raw) {
             let req = fam.required_milestone();
-            if req == 1 || (req == 2 && has_pack) || (req == 3 && has_m3) {
+            if req == 1 || (req == 2 && has_pack) || (req == 3 && allow_ling) {
                 weights[fam.index()] += 450;
             }
         } else {
@@ -84,10 +112,10 @@ pub fn mine_hard_examples_with_pack_and_index(
                 "numbered_list" => Some(FamilyId::ConstraintNumberedList),
                 "strict_json" | "no_fences" => Some(FamilyId::ConstraintStrictJson),
                 "format_obedience" | "multi_rule" => Some(FamilyId::ConstraintMultiRule),
-                "monotonicity" if has_m3 => Some(FamilyId::NatlogMonotonicity),
-                "action_transitive" if has_m3 => Some(FamilyId::SyntaxIsomorphism),
-                "stem_safe" if has_m3 => Some(FamilyId::LexSenseContrast),
-                "supersense_guard" if has_m3 => Some(FamilyId::CommonsenseConflict),
+                "monotonicity" if allow_ling => Some(FamilyId::NatlogMonotonicity),
+                "action_transitive" if allow_ling => Some(FamilyId::SyntaxIsomorphism),
+                "stem_safe" if allow_ling => Some(FamilyId::LexSenseContrast),
+                "supersense_guard" if allow_ling => Some(FamilyId::CommonsenseConflict),
                 "wikidata_grounded" if has_pack => Some(FamilyId::WorldCleanSummary),
                 "temporal_bce" | "days" | "completed_years" if has_pack => {
                     Some(FamilyId::WorldTemporalMath)
@@ -117,7 +145,7 @@ pub fn mine_hard_examples_with_pack_and_index(
                     weights[f.index()] += 200;
                 }
             }
-            "ling" | "p2" if has_m3 => {
+            "ling" | "p2" if allow_ling => {
                 for f in P2_FAMILIES {
                     weights[f.index()] += 250;
                 }
@@ -136,6 +164,10 @@ pub fn mine_hard_examples_with_pack_and_index(
         }
     }
 
+    if !has_pack && lang == Lang::Tr && P2_FAMILIES.iter().any(|f| weights[f.index()] > 0) {
+        domain = Domain::Mixed;
+    }
+
     let gcfg = GenerateConfig {
         seed: cfg.seed,
         shard_id: cfg.shard_id,
@@ -143,6 +175,7 @@ pub fn mine_hard_examples_with_pack_and_index(
         mode: GenMode::Rlvr,
         curriculum: CurriculumProfile::Hard,
         pack_path: cfg.pack_path.clone(),
+        lang,
         family_weights: weights,
         ..GenerateConfig::default()
     };
@@ -164,19 +197,35 @@ pub struct DrillConfig {
 
 #[cfg(feature = "native")]
 pub fn generate_drill(cfg: &DrillConfig) -> Result<Vec<SyntheticSample>, PackError> {
+    generate_drill_lang(cfg, Lang::En)
+}
+
+#[cfg(feature = "native")]
+pub fn generate_drill_lang(
+    cfg: &DrillConfig,
+    lang: Lang,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let loaded = match &cfg.pack_path {
         Some(p) => Some(KnowledgePack::open(p)?),
         None => None,
     };
-    generate_drill_with_pack(cfg, loaded.as_ref())
+    generate_drill_with_pack_lang(cfg, loaded.as_ref(), lang)
 }
 
 pub fn generate_drill_with_pack(
     cfg: &DrillConfig,
     pack: Option<&KnowledgePack>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
+    generate_drill_with_pack_lang(cfg, pack, Lang::En)
+}
+
+pub fn generate_drill_with_pack_lang(
+    cfg: &DrillConfig,
+    pack: Option<&KnowledgePack>,
+    lang: Lang,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let idx = pack.map(PackGenIndex::build);
-    generate_drill_with_index(cfg, pack, idx.as_ref())
+    generate_drill_with_index_lang(cfg, pack, idx.as_ref(), lang)
 }
 
 /// Fast `O(1)` same-family / same-tier Mastery Exam drill generator using pre-built `PackGenIndex`.
@@ -186,11 +235,21 @@ pub fn generate_drill_with_index(
     pack: Option<&KnowledgePack>,
     index: Option<&PackGenIndex>,
 ) -> Result<Vec<SyntheticSample>, PackError> {
+    generate_drill_with_index_lang(cfg, pack, index, Lang::En)
+}
+
+/// Language-aware `O(1)` same-family / same-tier Mastery Exam drill generator (`Lang::En` | `Lang::Tr`).
+pub fn generate_drill_with_index_lang(
+    cfg: &DrillConfig,
+    pack: Option<&KnowledgePack>,
+    index: Option<&PackGenIndex>,
+    lang: Lang,
+) -> Result<Vec<SyntheticSample>, PackError> {
     let req = cfg.family.required_milestone();
-    if req >= 2 && pack.is_none() {
+    if req >= 2 && pack.is_none() && !(lang == Lang::Tr && cfg.family.pillar() == Pillar::Ling) {
         return Err(PackError::MissingSection);
     }
-    if req >= 3 && !pack.is_some_and(pack_has_m3) {
+    if req >= 3 && lang == Lang::En && !pack.is_some_and(pack_has_m3) {
         return Err(PackError::UnsupportedInMilestone(3));
     }
 
@@ -216,32 +275,45 @@ pub fn generate_drill_with_index(
         );
         let slot_id = (out.len() as u64) ^ (attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
-        let maybe_sample = match cfg.family.pillar() {
-            Pillar::Logic => Some(generate_p1_sample(
+        let maybe_sample = if lang == Lang::Tr {
+            crate::tr::generate_tr_sample(
                 slot_id,
                 cfg.family,
                 cfg.tier,
                 cfg.mode,
+                PackSplit::All,
                 pack,
                 index,
                 &mut rng,
-            )),
-            Pillar::Ling => pack.zip(index).and_then(|(p, idx)| {
-                generate_p2_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
-            }),
-            Pillar::World => pack.zip(index).and_then(|(p, idx)| {
-                generate_p3_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
-            }),
-            Pillar::Rag => pack.zip(index).and_then(|(p, idx)| {
-                generate_p4_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
-            }),
+            )
+        } else {
+            match cfg.family.pillar() {
+                Pillar::Logic => Some(generate_p1_sample(
+                    slot_id,
+                    cfg.family,
+                    cfg.tier,
+                    cfg.mode,
+                    pack,
+                    index,
+                    &mut rng,
+                )),
+                Pillar::Ling => pack.zip(index).and_then(|(p, idx)| {
+                    generate_p2_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
+                }),
+                Pillar::World => pack.zip(index).and_then(|(p, idx)| {
+                    generate_p3_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
+                }),
+                Pillar::Rag => pack.zip(index).and_then(|(p, idx)| {
+                    generate_p4_sample(slot_id, cfg.family, cfg.tier, cfg.mode, p, idx, &mut rng)
+                }),
+            }
         };
 
         let Some(mut sample) = maybe_sample else {
             continue;
         };
         let step_refs: Vec<&str> = sample.steps.iter().map(String::as_str).collect();
-        let vr = verify_with_steps(
+        let vr = verify_with_steps_lang(
             sample.response.as_bytes(),
             if step_refs.len() >= 2 {
                 Some(&step_refs)
@@ -249,6 +321,7 @@ pub fn generate_drill_with_index(
                 None
             },
             &sample.verifier_spec,
+            lang,
             &mut scratch,
         );
         if vr.outcome_ok

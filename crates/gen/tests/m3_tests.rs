@@ -2040,3 +2040,395 @@ fn test_item6_tr_all_18_families_and_bilingual_bridge() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_filter_dataset_lang_tr_and_pack_path_validation() {
+    use lexq_core::{Lang, PackError};
+    use lexq_gen::FilterConfig;
+    use lexq_gen::filter::filter_dataset_lang;
+
+    let tmp_dir = std::env::temp_dir().join(format!("lexq_m2_filter_tr_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Missing pack_path must return Err without creating pass/reject files
+    let input_path = tmp_dir.join("tr_in.jsonl");
+    let pass_path = tmp_dir.join("tr_pass.jsonl");
+    let rej_path = tmp_dir.join("tr_reject.jsonl");
+    fs::write(&input_path, b"").unwrap();
+
+    let missing_cfg = FilterConfig {
+        input_path: input_path.clone(),
+        out_pass_path: pass_path.clone(),
+        out_reject_path: Some(rej_path.clone()),
+        min_prm: 0.90,
+        reject_first_error: true,
+        max_records: None,
+        pack_path: Some(tmp_dir.join("does_not_exist.pack")),
+    };
+    let err = filter_dataset_lang(&missing_cfg, Lang::Tr).unwrap_err();
+    assert!(matches!(err, PackError::Io(_)), "expected Io error, got {err:?}");
+    assert!(!pass_path.exists(), "missing pack must fail before creating output files");
+
+    // 2. Corrupt pack_path must return Err
+    let corrupt_pack = tmp_dir.join("corrupt.pack");
+    fs::write(&corrupt_pack, b"NOT_A_VALID_PACK").unwrap();
+    let corrupt_cfg = FilterConfig {
+        pack_path: Some(corrupt_pack),
+        ..missing_cfg.clone()
+    };
+    assert!(filter_dataset_lang(&corrupt_cfg, Lang::Tr).is_err());
+
+    // 3. Valid TR samples + invalid TR samples filtered with Lang::Tr and valid pack_path
+    let (pack_path, _pack) = build_m3_pack("filter_tr_valid_pack");
+    let gen_cfg = GenerateConfig {
+        seed: 7711,
+        domain: Domain::Logic,
+        mode: GenMode::Rlvr,
+        lang: Lang::Tr,
+        families: vec![
+            FamilyId::DrtTransitiveOrder,
+            FamilyId::ConstraintStrictJson,
+        ],
+        ..GenerateConfig::default()
+    };
+    let tr_samples = generate_batch_with_pack(&gen_cfg, 8, None).unwrap();
+    assert_eq!(tr_samples.len(), 8);
+
+    let mut jsonl_lines: Vec<String> = tr_samples.iter().map(|s| s.to_jsonl_line()).collect();
+    // Add 1 forbidden-tag reject record and 1 wrong-answer reject record
+    let mut bad_tag_sample = tr_samples[0].clone();
+    bad_tag_sample.response = format!("<think>gizli</think>\n{}", tr_samples[0].response);
+    jsonl_lines.push(bad_tag_sample.to_jsonl_line());
+    let mut bad_ans_sample = tr_samples[0].clone();
+    bad_ans_sample.response = "Kural: test.\nDurum: bitti.\nSon cevap: YANLIS_CEVAP".to_owned();
+    jsonl_lines.push(bad_ans_sample.to_jsonl_line());
+    fs::write(&input_path, format!("{}\n", jsonl_lines.join("\n"))).unwrap();
+
+    let valid_cfg = FilterConfig {
+        input_path: input_path.clone(),
+        out_pass_path: pass_path.clone(),
+        out_reject_path: Some(rej_path.clone()),
+        min_prm: 0.90,
+        reject_first_error: true,
+        max_records: None,
+        pack_path: Some(pack_path.clone()),
+    };
+    let report = filter_dataset_lang(&valid_cfg, Lang::Tr).unwrap();
+    assert_eq!(report.total_records, 10);
+    assert_eq!(report.passed_records, 8);
+    assert_eq!(report.rejected_records, 2);
+    assert!(report.reject_reasons.get("ForbiddenTag").copied().unwrap_or(0) >= 1);
+
+    let pass_text = fs::read_to_string(&pass_path).unwrap();
+    assert_eq!(pass_text.lines().count(), 8);
+    assert!(pass_text.lines().all(|l| l.contains("\"lexq_verified\":true")));
+
+    let rej_text = fs::read_to_string(&rej_path).unwrap();
+    assert_eq!(rej_text.lines().count(), 2);
+    assert!(rej_text.lines().all(|l| l.contains("\"reject_reason\":")));
+
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_file(pack_path.with_file_name("pack_stats.json"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_mine_hard_examples_and_generate_drill_lang_tr() {
+    use lexq_core::{Lang, PackError, is_valid_text};
+    use lexq_gen::miner::{
+        generate_drill_with_index_lang, mine_hard_examples_lang,
+        mine_hard_examples_with_pack_lang,
+    };
+    use lexq_ingest::IngestConfig;
+    use lexq_verify::verify_with_steps_lang;
+
+    let tmp_dir = std::env::temp_dir().join(format!("lexq_m2_miner_tr_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut scratch = VerifyScratch::new();
+
+    // 1. Packless TR mining across P1 + P2 rules
+    let no_pack_cfg = MineConfig {
+        seed: 5511,
+        shard_id: 0,
+        count: 24,
+        failed_rules_csv: "drt_entity_state,natlog_monotonicity,syntax_isomorphism".to_owned(),
+        failed_domains_csv: "logic,ling".to_owned(),
+        pack_path: None,
+    };
+    let mined_no_pack = mine_hard_examples_lang(&no_pack_cfg, Lang::Tr).unwrap();
+    assert_eq!(mined_no_pack.len(), 24);
+    assert!(
+        mined_no_pack.iter().any(|s| s.pillar == Pillar::Ling),
+        "expected TR P2 samples mined without a pack"
+    );
+    for s in &mined_no_pack {
+        assert!(s.verified);
+        assert!(is_valid_text(s.prompt.as_bytes(), Lang::Tr));
+        assert!(is_valid_text(s.response.as_bytes(), Lang::Tr));
+        let srefs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let vr = verify_with_steps_lang(
+            s.response.as_bytes(),
+            (!srefs.is_empty()).then_some(srefs.as_slice()),
+            &s.verifier_spec,
+            Lang::Tr,
+            &mut scratch,
+        );
+        assert!(vr.outcome_ok && vr.format_ok, "TR mined sample failed: {vr:?}");
+    }
+
+    // 2. Packless TR drills: P1 + P2 succeed, P3 requires pack
+    let p2_drill = generate_drill_with_index_lang(
+        &DrillConfig {
+            family: FamilyId::NatlogMonotonicity,
+            tier: DifficultyTier::Tier2,
+            count: 3,
+            seed: 44,
+            shard_id: 0,
+            mode: GenMode::Rlvr,
+            exclude_prompt_fps: Vec::new(),
+            pack_path: None,
+        },
+        None,
+        None,
+        Lang::Tr,
+    )
+    .unwrap();
+    assert_eq!(p2_drill.len(), 3);
+    for s in &p2_drill {
+        let srefs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let vr = verify_with_steps_lang(
+            s.response.as_bytes(),
+            Some(&srefs),
+            &s.verifier_spec,
+            Lang::Tr,
+            &mut scratch,
+        );
+        assert!(vr.outcome_ok && vr.format_ok && vr.prm_score >= 1.0 - 1e-9);
+    }
+
+    let p3_missing = generate_drill_with_index_lang(
+        &DrillConfig {
+            family: FamilyId::WorldTemporalMath,
+            tier: DifficultyTier::Tier2,
+            count: 2,
+            seed: 44,
+            shard_id: 0,
+            mode: GenMode::Rlvr,
+            exclude_prompt_fps: Vec::new(),
+            pack_path: None,
+        },
+        None,
+        None,
+        Lang::Tr,
+    );
+    assert!(matches!(p3_missing, Err(PackError::MissingSection)));
+
+    // 3. Full TR pack mining + P3/P4 drill deduplication
+    let wd_tr = tmp_dir.join("wd_tr.jsonl");
+    fs::write(
+        &wd_tr,
+        concat!(
+            r#"{"id":"Q43","labels":{"tr":{"value":"Türkiye"}},"sitelinks":{"trwiki":{"title":"Türkiye"}},"sitelinks_count":200,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q6256"}}}}],"P36":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q404"}}}}],"P571":[{"mainsnak":{"datavalue":{"type":"time","value":{"time":"+1923-10-29T00:00:00Z","precision":11}}}}],"P2046":[{"mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+783562","unit":"http://www.wikidata.org/entity/Q712226"}}}}]}}"#,
+            "\n",
+            r#"{"id":"Q404","labels":{"tr":{"value":"Ankara"}},"sitelinks":{"trwiki":{"title":"Ankara"}},"sitelinks_count":120,"claims":{"P31":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q515"}}}}],"P17":[{"mainsnak":{"datavalue":{"type":"wikibase-entityid","value":{"id":"Q43"}}}}],"P571":[{"mainsnak":{"datavalue":{"type":"time","value":{"time":"+1923-10-13T00:00:00Z","precision":11}}}}],"P2046":[{"mainsnak":{"datavalue":{"type":"quantity","value":{"amount":"+25632","unit":"http://www.wikidata.org/entity/Q712226"}}}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let wiki_tr = tmp_dir.join("trwiki.jsonl");
+    fs::write(
+        &wiki_tr,
+        concat!(
+            r#"{"title":"Ankara","page_id":101,"qid":"Q404","text":"Ankara, Türkiye'nin başkentidir ve 1923 yılında başkent ilan edilmiştir. Şehir tarihi müzeleri ve üniversiteleriyle tanınır."}"#,
+            "\n",
+            r#"{"title":"Türkiye","page_id":102,"qid":"Q43","text":"Türkiye, Anadolu ve Trakya yarımadalarında yer alan ve 1923 yılında kurulan bir ülkedir. Başkenti Ankara şehridir."}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let tr_pack_path = tmp_dir.join("pack_tr.bin");
+    run_ingest(&IngestConfig {
+        out_path: tr_pack_path.clone(),
+        wikidata_path: Some(wd_tr),
+        wiki_leads_path: Some(wiki_tr),
+        min_sitelinks: 3,
+        lang: Lang::Tr,
+        ..IngestConfig::default()
+    })
+    .unwrap();
+    let tr_pack = KnowledgePack::open(&tr_pack_path).unwrap();
+    let tr_idx = PackGenIndex::build(&tr_pack);
+
+    let mined_pack = mine_hard_examples_with_pack_lang(
+        &MineConfig {
+            seed: 9988,
+            shard_id: 0,
+            count: 20,
+            failed_rules_csv: "temporal_bce,nli_span,two_doc_conflict".to_owned(),
+            failed_domains_csv: "world,rag".to_owned(),
+            pack_path: None,
+        },
+        Some(&tr_pack),
+        Lang::Tr,
+    )
+    .unwrap();
+    assert_eq!(mined_pack.len(), 20);
+    for s in &mined_pack {
+        let srefs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let vr = verify_with_steps_lang(
+            s.response.as_bytes(),
+            (!srefs.is_empty()).then_some(srefs.as_slice()),
+            &s.verifier_spec,
+            Lang::Tr,
+            &mut scratch,
+        );
+        assert!(vr.outcome_ok && vr.format_ok);
+    }
+
+    let drill_1 = generate_drill_with_index_lang(
+        &DrillConfig {
+            family: FamilyId::WorldTemporalMath,
+            tier: DifficultyTier::Tier2,
+            count: 2,
+            seed: 123,
+            shard_id: 0,
+            mode: GenMode::Rlvr,
+            exclude_prompt_fps: Vec::new(),
+            pack_path: None,
+        },
+        Some(&tr_pack),
+        Some(&tr_idx),
+        Lang::Tr,
+    )
+    .unwrap();
+    assert_eq!(drill_1.len(), 2);
+    let excluded: Vec<u64> = drill_1
+        .iter()
+        .map(|s| prompt_fingerprint(&s.prompt))
+        .collect();
+    let drill_2 = generate_drill_with_index_lang(
+        &DrillConfig {
+            family: FamilyId::WorldTemporalMath,
+            tier: DifficultyTier::Tier2,
+            count: 2,
+            seed: 123,
+            shard_id: 0,
+            mode: GenMode::Rlvr,
+            exclude_prompt_fps: excluded.clone(),
+            pack_path: None,
+        },
+        Some(&tr_pack),
+        Some(&tr_idx),
+        Lang::Tr,
+    )
+    .unwrap();
+    for s in &drill_2 {
+        assert!(!excluded.contains(&prompt_fingerprint(&s.prompt)));
+        let srefs: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        let vr = verify_with_steps_lang(
+            s.response.as_bytes(),
+            (!srefs.is_empty()).then_some(srefs.as_slice()),
+            &s.verifier_spec,
+            Lang::Tr,
+            &mut scratch,
+        );
+        assert!(vr.outcome_ok && vr.format_ok);
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_pack_gen_index_summary_entities_equivalence() {
+    use lexq_core::pack::schema::{
+        EntityRec, FLAG_WIKIDATA, VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX, VAL_KIND_INT,
+        VAL_KIND_QTY, VAL_KIND_STR,
+    };
+    use lexq_ingest::props::CURATED_PROPERTIES;
+    use lexq_ingest::writer::{PackWriteData, StringArenaBuilder, write_pack_atomic};
+
+    let out = std::env::temp_dir().join(format!("lexq_idx_equiv_{}.bin", std::process::id()));
+    let _ = fs::remove_file(&out);
+
+    let mut arena = StringArenaBuilder::new();
+    let prop_meta: Vec<lexq_core::pack::schema::PropertyMetaRec> = CURATED_PROPERTIES
+        .iter()
+        .map(|p| lexq_core::pack::schema::PropertyMetaRec {
+            pid: p.pid,
+            domain_mask: p.domain_mask,
+            label: arena.intern(p.label).unwrap(),
+            trigger_keywords: arena.intern(p.trigger_keywords).unwrap(),
+            range_kind: p.range_kind,
+            is_functional: p.is_functional,
+            is_temporal: p.is_temporal,
+            _pad: [0; 5],
+        })
+        .collect();
+
+    let empty_s = arena.intern("").unwrap();
+    let ok_s = arena.intern("ValidValue").unwrap();
+
+    // Entity 0: 2 claims with SAME pid -> only 1 distinct PID -> excluded from summary_entities
+    // Entity 1: 1 valid claim + 4 unformattable claims (unknown val_kind, year=0 date, empty str, invalid unit, overflow scaled dec) -> only 1 distinct PID -> excluded
+    // Entity 2: duplicate valid PID 1 + distinct valid PID 2 -> included in summary_entities
+    let claims = vec![
+        // E0: 2 claims same pid=1
+        ClaimRec { prop_pid: 1, val_kind: VAL_KIND_INT, val_flags: 0, unit_id: 0, val_a: 10, val_b: 0, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 1, val_kind: VAL_KIND_INT, val_flags: 0, unit_id: 0, val_a: 20, val_b: 0, qual_str: PackedStr::EMPTY },
+        // E1: 1 valid + 5 unformattable claims
+        ClaimRec { prop_pid: 1, val_kind: VAL_KIND_STR, val_flags: 0, unit_id: 0, val_a: ok_s.0 as i64, val_b: 0, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 2, val_kind: 99, val_flags: 0, unit_id: 0, val_a: 0, val_b: 0, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 3, val_kind: VAL_KIND_DATE_ISO, val_flags: 0, unit_id: 0, val_a: ClaimRec::pack_date_iso(0, 1, 1), val_b: 0, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 4, val_kind: VAL_KIND_STR, val_flags: 0, unit_id: 0, val_a: empty_s.0 as i64, val_b: 0, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 5, val_kind: VAL_KIND_QTY, val_flags: 0, unit_id: 9999, val_a: 1, val_b: 1, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 6, val_kind: VAL_KIND_SCALED_DECIMAL, val_flags: 0, unit_id: 0, val_a: 1, val_b: 99, qual_str: PackedStr::EMPTY },
+        // E2: dup pid=1 + valid pid=2 (entity 0)
+        ClaimRec { prop_pid: 1, val_kind: VAL_KIND_SCALED_DECIMAL, val_flags: 0, unit_id: 0, val_a: 125, val_b: 2, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 1, val_kind: VAL_KIND_INT, val_flags: 0, unit_id: 0, val_a: 7, val_b: 0, qual_str: PackedStr::EMPTY },
+        ClaimRec { prop_pid: 2, val_kind: VAL_KIND_ENTITY_IDX, val_flags: 0, unit_id: 0, val_a: 0, val_b: 0, qual_str: PackedStr::EMPTY },
+    ];
+    let entities = vec![
+        EntityRec { qid_num: 1, label: arena.intern("E0").unwrap(), alias_start: 0, alias_len: 0, claim_start: 0, claim_len: 2, type_mask: 1, pop_score: 10 },
+        EntityRec { qid_num: 2, label: arena.intern("E1").unwrap(), alias_start: 0, alias_len: 0, claim_start: 2, claim_len: 6, type_mask: 1, pop_score: 20 },
+        EntityRec { qid_num: 3, label: arena.intern("E2").unwrap(), alias_start: 0, alias_len: 0, claim_start: 8, claim_len: 3, type_mask: 1, pop_score: 30 },
+    ];
+    let pdata = PackWriteData {
+        flags: FLAG_WIKIDATA,
+        entities: &entities,
+        aliases: &[],
+        claims: &claims,
+        prop_meta: &prop_meta,
+        wiki_docs: &[],
+        wiki_sents: &[],
+        wn_synsets: &[],
+        wn_lemmas: &[],
+        wn_hypers: &[],
+        kaikki_entries: &[],
+        kaikki_senses: &[],
+        cn_edges: &[],
+        arena: arena.bytes(),
+    };
+    write_pack_atomic(&out, &pdata).unwrap();
+    let pack = KnowledgePack::open(&out).unwrap();
+    let idx = PackGenIndex::build_with_split(&pack, PackSplit::All);
+
+    let mut expected = Vec::new();
+    for (ei, ent) in pack.entities().iter().enumerate() {
+        let mut seen = Vec::new();
+        for c in pack.entity_claims(ent) {
+            if !seen.contains(&c.prop_pid) && format_claim_value(&pack, c).is_some() {
+                seen.push(c.prop_pid);
+            }
+        }
+        if seen.len() >= 2 {
+            expected.push(ei as u32);
+        }
+    }
+    assert_eq!(idx.summary_entities, expected);
+    assert_eq!(idx.summary_entities, vec![2]);
+
+    let _ = fs::remove_file(&out);
+}

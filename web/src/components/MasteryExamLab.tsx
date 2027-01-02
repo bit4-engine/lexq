@@ -15,6 +15,7 @@ import {
   diagnoseAndCoach,
   generateDrill,
   tutorRewardSummary,
+  verifyResponse,
   type CoachHint,
   type LexqRuntime,
   type LexqSample,
@@ -28,7 +29,8 @@ type SessionStatus =
   | 'FAILED_TUTOR_RETRY'
   | 'MASTERY_DRILL'
   | 'PASSED_MASTERY'
-  | 'FAILED_MAX_ROUNDS';
+  | 'FAILED_MAX_ROUNDS'
+  | 'FAILED_NO_DRILLS';
 
 interface DistillRecord {
   prompt: string;
@@ -42,12 +44,23 @@ interface MasteryExamLabProps {
   rt: LexqRuntime;
 }
 
-function extractCheckpoints(text: string): string {
+const CHECKPOINT_PREFIX_RE =
+  /^(step |state:|constraint:|rule:|bridge:|date delta:|unit:|span:|check:|order:|eliminate:|assign:)/i;
+
+function extractCheckpointList(text: string): string[] {
   const lines = text
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.toLowerCase().startsWith('final answer:'));
-  return lines.length >= 2 ? lines.join('||') : '';
+  if (lines.length >= 3 && !CHECKPOINT_PREFIX_RE.test(lines[lines.length - 1])) {
+    lines.pop();
+  }
+  return lines;
+}
+
+function isDirectSpec(spec: Record<string, unknown>): boolean {
+  const kind = spec.kind;
+  return kind === 'ConstraintBundle' || kind === 'StrictJsonSchema';
 }
 
 export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
@@ -74,6 +87,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
   >({});
 
   const [distillRecords, setDistillRecords] = useState<DistillRecord[]>([]);
+  const [pendingDistill, setPendingDistill] = useState<DistillRecord[]>([]);
   const [eventLog, setEventLog] = useState<string[]>([]);
   const [copiedDistill, setCopiedDistill] = useState(false);
 
@@ -81,6 +95,41 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     const res = tutorRewardSummary(rt, isClean, nextRaw, Math.max(1, actualK));
     setRewardInfo(res.data);
     return res.data;
+  };
+
+  const evaluateWithPrm = (
+    respText: string,
+    spec: Record<string, unknown>,
+    stepsOverride?: string[]
+  ): { ok: boolean; hint: CoachHint; elapsedMs: number } | null => {
+    const stepsList = stepsOverride ?? extractCheckpointList(respText);
+    const stepsJoined = stepsList.join('||');
+    const specStr = JSON.stringify(spec);
+    const verRes = verifyResponse(rt, respText, stepsJoined, specStr);
+    const coachRes = diagnoseAndCoach(rt, respText, stepsJoined, specStr);
+    if (!verRes.data.ok || !coachRes.data.ok || !coachRes.data.hint) return null;
+
+    const ver = verRes.data;
+    let hint = coachRes.data.hint;
+    const direct = isDirectSpec(spec);
+    const prmOk = direct || (stepsList.length >= 2 && (ver.prm_score ?? 0) >= 0.90);
+    const ok = !hint.needs_coaching && Boolean(ver.outcome_ok) && Boolean(ver.format_ok) && prmOk;
+    if (!ok && !hint.needs_coaching) {
+      let errKind = ver.error_kind || 'LowPrmScore';
+      if (!prmOk && errKind === 'None') {
+        errKind = 'LowPrmScore';
+      }
+      hint = {
+        ...hint,
+        needs_coaching: true,
+        error_kind: errKind,
+        first_error_step: ver.first_error_step ?? null,
+        coach_prompt:
+          hint.coach_prompt ||
+          'Provide at least 2 verified reasoning steps (prm_score >= 0.90) matching your final answer.',
+      };
+    }
+    return { ok, hint, elapsedMs: verRes.elapsedMs + coachRes.elapsedMs };
   };
 
   const startNewEpisode = (fam = family, t = tier, k = drillCount, s = seed) => {
@@ -102,6 +151,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     setDrillAnswers({});
     setDrillResults({});
     setDistillRecords([]);
+    setPendingDistill([]);
     setEventLog([`Initialized ${item.family} (Tier ${item.difficulty_tier}) · K=${k} mastery drills`]);
     syncReward(false, 0, k);
   };
@@ -110,18 +160,18 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     startNewEpisode();
   }, []);
 
-  const handleSubmitInitial = (respText: string) => {
+  const handleSubmitInitial = (respText: string, stepsOverride?: string[]) => {
     if (!activeItem || status !== 'INITIAL') return;
-    const specStr = JSON.stringify(activeItem.verifier_spec);
-    const { data, elapsedMs } = diagnoseAndCoach(rt, respText, extractCheckpoints(respText), specStr);
-    if (!data.ok || !data.hint) return;
-    const hint = data.hint;
+    const evaluated = evaluateWithPrm(respText, activeItem.verifier_spec, stepsOverride);
+    if (!evaluated) return;
+    const { ok, hint, elapsedMs } = evaluated;
 
-    if (!hint.needs_coaching) {
+    if (ok) {
       const rew = syncReward(true, 1.0, drillCount);
       setCleanFirstTry(true);
       setRawReward(rew.clean_first_try_reward);
       setStatus('PASSED_CLEAN');
+      setPendingDistill([]);
       setDistillRecords([
         {
           prompt: activeItem.prompt,
@@ -145,6 +195,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     setRawReward(nextRaw);
     setCoachHint(hint);
     setCandidateInput('');
+    setPendingDistill([]);
     setStatus('NEEDS_TUTOR');
     setEventLog((prev) => [
       ...prev,
@@ -156,7 +207,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     currentSeen: string[],
     nextRound: number,
     nextRaw: number,
-    newDistill: DistillRecord[]
+    nextPending: DistillRecord[]
   ) => {
     if (!activeItem) return;
     const gen = generateDrill(
@@ -179,14 +230,16 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     });
     setDrillAnswers(defaults);
     setDrillResults({});
-    setDistillRecords(newDistill);
 
     if (drills.length === 0) {
-      setStatus('PASSED_MASTERY');
-      setEventLog((prev) => [...prev, `No unused drills left on mini-pack -> PASSED_MASTERY`]);
+      setPendingDistill([]);
+      setStatus('FAILED_NO_DRILLS');
+      syncReward(false, nextRaw, drillCount);
+      setEventLog((prev) => [...prev, `No unused drills left on mini-pack -> FAILED_NO_DRILLS`]);
       return;
     }
 
+    setPendingDistill(nextPending);
     setStatus('MASTERY_DRILL');
     syncReward(false, nextRaw, drills.length);
     setEventLog((prev) => [
@@ -195,18 +248,18 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     ]);
   };
 
-  const handleSubmitTutorRetry = (respText: string) => {
+  const handleSubmitTutorRetry = (respText: string, stepsOverride?: string[]) => {
     if (!activeItem || status !== 'NEEDS_TUTOR') return;
-    const specStr = JSON.stringify(activeItem.verifier_spec);
-    const { data } = diagnoseAndCoach(rt, respText, extractCheckpoints(respText), specStr);
-    if (!data.ok || !data.hint) return;
-    const hint = data.hint;
+    const evaluated = evaluateWithPrm(respText, activeItem.verifier_spec, stepsOverride);
+    if (!evaluated) return;
+    const { ok, hint } = evaluated;
     const baseCfg = syncReward(false, rawReward, drillCount);
 
-    if (hint.needs_coaching) {
+    if (!ok) {
       const nextRaw = rawReward + baseCfg.tutor_fix_fail_penalty;
       setRawReward(nextRaw);
       setCoachHint(hint);
+      setPendingDistill([]);
       setStatus('FAILED_TUTOR_RETRY');
       syncReward(false, nextRaw, drillCount);
       setEventLog((prev) => [
@@ -227,18 +280,18 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
       tier: activeItem.difficulty_tier,
       source: 'tutor_distilled_turn2',
     };
-    const nextDistill = [...distillRecords, distilled];
+    const nextPending = [...pendingDistill, distilled];
     setEventLog((prev) => [
       ...prev,
-      `Tutor Fix PASSED (+${fixRew.toFixed(2)}) -> Context Distilled (Turn-1 fail & hint pruned)`,
+      `Tutor Fix PASSED (+${fixRew.toFixed(2)}) -> Staged for distillation (Turn-1 fail & hint pruned)`,
     ]);
-    spawnRoundDrills(seenFps, round, nextRaw, nextDistill);
+    spawnRoundDrills(seenFps, round, nextRaw, nextPending);
   };
 
   const finalizeDrillBatch = (
     nextResults: Record<number, { sample: LexqSample; ok: boolean; hint: CoachHint; stepReward: number }>,
     nextRaw: number,
-    nextDistill: DistillRecord[]
+    nextPending: DistillRecord[]
   ) => {
     if (Object.keys(nextResults).length < drillQuestions.length) return;
     const failedIndices = drillQuestions
@@ -246,6 +299,8 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
       .filter((i) => nextResults[i] && !nextResults[i].ok);
 
     if (failedIndices.length === 0) {
+      setDistillRecords((prev) => [...prev, ...nextPending]);
+      setPendingDistill([]);
       setStatus('PASSED_MASTERY');
       setEventLog((prev) => [
         ...prev,
@@ -264,7 +319,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
       setCoachHint(failedEntry.hint);
       setCandidateInput('');
       setStatus('NEEDS_TUTOR');
-      setDistillRecords(nextDistill);
+      setPendingDistill(nextPending);
       syncReward(false, nextRaw, drillQuestions.length);
       setEventLog((prev) => [
         ...prev,
@@ -273,21 +328,20 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
       return;
     }
 
+    setPendingDistill([]);
     setStatus('FAILED_MAX_ROUNDS');
     setEventLog((prev) => [
       ...prev,
-      `Reached max_remediation_rounds=${maxRounds} with failed drills -> FAILED_MAX_ROUNDS`,
+      `Reached max_remediation_rounds=${maxRounds} with failed drills -> FAILED_MAX_ROUNDS (staged records discarded)`,
     ]);
   };
 
-  const handleSubmitSingleDrill = (idx: number, respText: string) => {
+  const handleSubmitSingleDrill = (idx: number, respText: string, stepsOverride?: string[]) => {
     if (status !== 'MASTERY_DRILL' || drillResults[idx]) return;
     const q = drillQuestions[idx];
-    const specStr = JSON.stringify(q.verifier_spec);
-    const { data } = diagnoseAndCoach(rt, respText, extractCheckpoints(respText), specStr);
-    if (!data.ok || !data.hint) return;
-    const hint = data.hint;
-    const ok = !hint.needs_coaching;
+    const evaluated = evaluateWithPrm(respText, q.verifier_spec, stepsOverride);
+    if (!evaluated) return;
+    const { ok, hint } = evaluated;
     const summary = syncReward(false, rawReward, drillQuestions.length);
     const stepRew = ok ? summary.per_drill_pass_bonus : summary.drill_fail_penalty;
     const nextRaw = rawReward + stepRew;
@@ -300,9 +354,9 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
     };
     setDrillResults(nextResults);
 
-    const nextDistill = ok
+    const nextPending = ok
       ? [
-          ...distillRecords,
+          ...pendingDistill,
           {
             prompt: q.prompt,
             response: respText,
@@ -311,29 +365,30 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
             source: 'tutor_free_drill' as const,
           },
         ]
-      : distillRecords;
-    setDistillRecords(nextDistill);
-    finalizeDrillBatch(nextResults, nextRaw, nextDistill);
+      : pendingDistill;
+    setPendingDistill(nextPending);
+    finalizeDrillBatch(nextResults, nextRaw, nextPending);
   };
 
   const handleBatchResolveDrills = (failFirst: boolean) => {
     if (status !== 'MASTERY_DRILL') return;
     let runningRaw = rawReward;
     const nextResults = { ...drillResults };
-    const nextDistill = [...distillRecords];
+    const nextPending = [...pendingDistill];
     const summary = syncReward(false, runningRaw, drillQuestions.length);
 
     drillQuestions.forEach((q, i) => {
       if (nextResults[i]) return;
-      const ans = failFirst && i === 0 ? 'WRONG_DRILL_RESPONSE' : q.response;
-      const { data } = diagnoseAndCoach(rt, ans, extractCheckpoints(ans), JSON.stringify(q.verifier_spec));
-      if (!data.ok || !data.hint) return;
-      const ok = !data.hint.needs_coaching;
+      const isFail = failFirst && i === 0;
+      const ans = isFail ? 'WRONG_DRILL_RESPONSE' : q.response;
+      const evaluated = evaluateWithPrm(ans, q.verifier_spec, isFail ? [] : q.steps);
+      if (!evaluated) return;
+      const { ok, hint } = evaluated;
       const stepRew = ok ? summary.per_drill_pass_bonus : summary.drill_fail_penalty;
       runningRaw += stepRew;
-      nextResults[i] = { sample: q, ok, hint: data.hint, stepReward: stepRew };
+      nextResults[i] = { sample: q, ok, hint, stepReward: stepRew };
       if (ok) {
-        nextDistill.push({
+        nextPending.push({
           prompt: q.prompt,
           response: ans,
           family: q.family,
@@ -345,9 +400,9 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
 
     setRawReward(runningRaw);
     setDrillResults(nextResults);
-    setDistillRecords(nextDistill);
+    setPendingDistill(nextPending);
     syncReward(false, runningRaw, drillQuestions.length);
-    finalizeDrillBatch(nextResults, runningRaw, nextDistill);
+    finalizeDrillBatch(nextResults, runningRaw, nextPending);
   };
 
   const copyDistillJsonl = async () => {
@@ -591,8 +646,8 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
                     type="button"
                     onClick={() =>
                       status === 'INITIAL'
-                        ? handleSubmitInitial(activeItem.response)
-                        : handleSubmitTutorRetry(activeItem.response)
+                        ? handleSubmitInitial(activeItem.response, activeItem.steps)
+                        : handleSubmitTutorRetry(activeItem.response, activeItem.steps)
                     }
                     className="rounded-md border border-[var(--emerald)]/60 bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--emerald)] hover:bg-[var(--emerald)]/10 cursor-pointer"
                   >
@@ -690,7 +745,7 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleSubmitSingleDrill(idx, q.response)}
+                            onClick={() => handleSubmitSingleDrill(idx, q.response, q.steps)}
                             className="rounded border border-[var(--emerald)]/50 px-2.5 py-1 text-xs font-medium text-[var(--emerald)] cursor-pointer"
                           >
                             Use Valid Answer
@@ -708,7 +763,8 @@ export const MasteryExamLab: React.FC<MasteryExamLabProps> = ({ rt }) => {
           {(status === 'PASSED_CLEAN' ||
             status === 'PASSED_MASTERY' ||
             status === 'FAILED_TUTOR_RETRY' ||
-            status === 'FAILED_MAX_ROUNDS') && (
+            status === 'FAILED_MAX_ROUNDS' ||
+            status === 'FAILED_NO_DRILLS') && (
             <div
               className={`rounded-lg border p-5 space-y-2 ${
                 status.startsWith('PASSED')

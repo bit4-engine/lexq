@@ -26,8 +26,8 @@ Compact edge models (such as 1.58-bit, 0-KV DeltaNet **Bit4** architectures) fai
 | `lexq-ingest` | `crates/ingest` | `forbid` | Streaming compiler for Wikidata, EN+TR Wikipedia leads/sections, WordNet 3.1, Kaikki, and ConceptNet |
 | `lexq-verify` | `crates/verify` | `forbid` | Anti-reward-hacking `VerifierSpec` engine, default-deny 3-axis PRM, `<= 30w` Zero-Token-Leak Coach, `audit_world_episode`, anchored alpha-equivalence & strict Twin Probe |
 | `lexq-gen` | `crates/gen` | `forbid` | `PackGenIndex`, 18-family EN+TR generators, cross-topic `lesson-gen`, 6 DAG-first topologies, Stage 2D orthogonal variance, Parametric Curriculum API, Rayon streaming |
-| `lexq-wasm` | `crates/wasm` | `allow (FFI)` | `wasm-bindgen` browser runtime with embedded demo pack (`~221 KiB` gzipped) |
-| `lexq-py` | `crates/py` | `allow (FFI)` | C-ABI + `ctypes` Python wrapper (`pip install -e crates/py`), `audit_dataset`, `MasteryExamSession`, `open_episode_shard`, `generate_curriculum_episodes`, `verify_semantic_state`, `score_twin_probe` |
+| `lexq-wasm` | `crates/wasm` | `allow (FFI)` | `wasm-bindgen` browser runtime with embedded demo pack (`~221 KiB` gzipped), 10 core exports + 3 additive `*_lang` exports (`wasm_generate_drill_lang`, `wasm_verify_response_lang`, `wasm_diagnose_and_coach_lang`) |
+| `lexq-py` | `crates/py` | `allow (FFI)` | C-ABI + `ctypes` Python wrapper (`pip install -e crates/py`): full `lang="en"\|"tr"` API (`verify_response`, `verify_batch`, `score_prm`, `compute_grpo_reward`, `audit_dataset`, `filter_dataset`, `pack_info`, `diagnose_and_coach`, `generate_drill`, `mine_hard_examples`, `generate_samples`, `generate_stream`, `generate_lessons`, `generate_lesson_stream`, `MasteryExamSession`, `RLVRCurriculumLoop`) + `open_episode_shard`, `generate_episodes`, `generate_curriculum_episodes`, `audit_episode`, `verify_semantic_state`, `score_twin_probe` |
 | `lexq-cli` | `crates/cli` | `forbid` | Unified CLI: `ingest`, `gen`, `lesson-gen`, `verify`, `prm`, `bench`, `eval-set`, `eval-score`, `filter`, `audit`, `coach`, `pack-info`, `episode-{gen,audit,eval,bench,depth-bench,curriculum,fixture-pack}` |
 
 ---
@@ -113,10 +113,10 @@ distill_batch = session.distill_records
   --wordnet wordnet_dict --kaikki kaikki.jsonl.zst --conceptnet assertions.csv.gz \
   --out lexq_pack.bin
 
-# Stream P-Stage 0 pretraining textbook shards + companion .verify.jsonl.zst and audit
+# Stream P-Stage 0 pretraining textbook shards + companion .verify.jsonl.zst and post-stream audit
 ./target/release/lexq-cli gen \
   --pack lexq_pack.bin --domain mixed --format textbook --mode pretrain \
-  --curriculum stage0 --split train --target-tokens 50000000 --out-dir ./data/pstage0
+  --curriculum stage0 --split train --target-tokens 50000000 --out-dir ./data/pstage0 --audit
 ./target/release/lexq-cli audit --input ./data/pstage0/shard_00000.txt.zst --mode pretrain
 
 # Compile cross-topic 512-1024-token curriculum lessons + companion .verify.jsonl.zst
@@ -127,6 +127,7 @@ distill_batch = session.distill_records
 # Multilingual EN+TR (all 18 native Turkish families + QID-aligned EN<->TR lesson bridge)
 ./target/release/lexq-cli ingest --lang tr --wikidata wikidata.jsonl.zst --wiki-leads trwiki.jsonl.zst --wiki-sections --out lexq_pack_tr.bin
 ./target/release/lexq-cli gen --lang tr --pack lexq_pack_tr.bin --domain mixed --mode rlvr --count 32
+./target/release/lexq-cli verify --lang tr --spec-json '{"kind":"ExactIntOrYear","expected":1923,"allow_year_suffix":false}' --response "Son cevap: 1923" --steps "Adım 1: 1900. || Tarih farkı: (1923 - 0) = 1923"
 ./target/release/lexq-cli lesson-gen --lang tr --pack lexq_pack_tr.bin --bridge-pack lexq_pack.bin --target-tokens 5000000 --out-dir ./data/lessons_tr_en
 ./target/release/lexq-cli audit --lang tr --input ./data/lessons_tr_en/lesson_shard_00000.txt.zst --mode pretrain
 
@@ -134,7 +135,7 @@ distill_batch = session.distill_records
 ./target/release/lexq-cli eval-set \
   --pack lexq_pack.bin --domain mixed --per-family 25 --split eval \
   --exclude-fps ./data/pstage0/shard_00000.verify.jsonl.zst --out /tmp/eval_ood.jsonl
-./target/release/lexq-cli eval-score --eval-set /tmp/eval_ood.jsonl --preds /tmp/model_preds.jsonl
+./target/release/lexq-cli eval-score --eval-set /tmp/eval_ood.jsonl --preds /tmp/model_preds.jsonl --lang en
 ```
 
 ---
@@ -164,15 +165,15 @@ lexq-cli episode-gen --out-dir ./data/episodes --count 60 --format both --seed 2
 lexq-cli episode-audit ./data/episodes/episodes_shard_0000.lxep
 lexq-cli episode-eval ./data/episodes/episodes_shard_0000.lxep ./preds.jsonl
 
-# Generate failure-driven Stage 2D curriculum or clean versioned fixture pack
-lexq-cli episode-curriculum --count 200 --depths 2,4,6 --distractors 2 --anti-recency --order-perm --equifinal --out-dir ./data/curr
+# Generate failure-driven Stage 2D v2 curriculum (--depths validated in 1..=48) or clean versioned fixture pack
+lexq-cli episode-curriculum --count 200 --depths 2,4,6 --distractors 2 --opening-diversity --multiword-rate 0.45 --entity-overlap-rate 0.15 --query-diversity --bitemporal-rate 0.25 --external-report-rate 0.25 --evidential-rate 0.30 --anti-recency --order-perm --equifinal --out-dir ./data/curr
 lexq-cli episode-fixture-pack --stage2d-v2 --out-dir ./fixtures/world_episode_stage2d_v2 --seed 2028
 
-# Independent pure-Python cross-verifier (1,359 episodes across 3 packs, 296 counterfactual pairs, shortcut audit gate)
+# Independent pure-Python cross-verifier (1,359+ episodes across 3 packs, 296 counterfactual pairs, shortcut audit gate)
 python3 scripts/verify_world_episodes_independent.py
 ```
 
-In Python, `lexq.open_episode_shard(path)` provides zero-copy `mmap` + `memoryview` index inspection (`index_entry`, `raw_record_view`, `group_indices`) alongside `generate_episodes`, `generate_curriculum_episodes`, `audit_episode`, `verify_semantic_state`, and `score_twin_probe`.
+In Python, `lexq.open_episode_shard(path)` provides strict `.lxep` v1 header/bounds-checked zero-copy `mmap` + `memoryview` index inspection (`index_entry`, `raw_record_view`, `group_indices`, raising `ValueError`/`RuntimeError` on corrupt headers or records) alongside `generate_episodes`, `generate_curriculum_episodes`, `audit_episode`, `verify_semantic_state`, and `score_twin_probe`. All Python C-ABI wrappers raise `ValueError`/`RuntimeError` via `_raise_if_cabi_error` on invalid inputs or C-ABI errors, and `compute_grpo_reward` awards `prm_score = 1.0` for direct-output `ConstraintBundle` / `StrictJsonSchema` specs when `outcome_ok && format_ok` with empty steps.
 
 ---
 

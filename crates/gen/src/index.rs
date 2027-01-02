@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 
-use lexq_core::{KnowledgePack, PackSplit};
+use lexq_core::{KnowledgePack, PackSplit, PackedStr};
 use lexq_core::pack::schema::{
     CN_REL_ANTONYM, CN_REL_AT_LOCATION, CN_REL_CAPABLE_OF, CN_REL_DISTINCT_FROM,
     CN_REL_MADE_OF, CN_REL_NOT_CAPABLE_OF, CN_REL_NOT_HAS_PROPERTY, CN_REL_NOT_USED_FOR,
     CN_REL_USED_FOR, COARSE_TYPE_MASK, ClaimRec, FLAG_CONCEPTNET, FLAG_KAIKKI, FLAG_WORDNET,
     KAIKKI_ACTION_TRANSITIVE, SS_NOUN_ARTIFACT, SS_NOUN_FEELING, SS_NOUN_FOOD, SS_NOUN_PERSON,
-    SS_NOUN_SUBSTANCE, SUBTYPE_MASK, VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX, VAL_KIND_QTY,
-    WN_POS_ADJ, WN_POS_ADV, WN_POS_NOUN, WN_POS_VERB,
+    SS_NOUN_SUBSTANCE, SUBTYPE_MASK, VAL_KIND_DATE_ISO, VAL_KIND_ENTITY_IDX, VAL_KIND_INT,
+    VAL_KIND_QTY, VAL_KIND_SCALED_DECIMAL, VAL_KIND_STR, WN_POS_ADJ, WN_POS_ADV, WN_POS_NOUN,
+    WN_POS_VERB,
 };
 use lexq_core::units::{DimVec, to_si_rational, unit_by_id};
 
 use crate::p2::{best_lemma_for_synset, dominant_concrete_lemma, shares_stem};
-use crate::p3::format_claim_value;
 
 const MAX_TWO_HOP_CHAINS: usize = 500_000;
 
@@ -87,20 +87,37 @@ pub(crate) fn pos_bucket_idx(pos: u8) -> usize {
     }
 }
 
+#[inline]
+fn can_format_claim_value(pack: &KnowledgePack, c: &ClaimRec) -> bool {
+    match c.val_kind {
+        VAL_KIND_ENTITY_IDX => usize::try_from(c.val_a)
+            .ok()
+            .is_some_and(|idx| idx < pack.entities().len()),
+        VAL_KIND_INT => true,
+        VAL_KIND_SCALED_DECIMAL => {
+            c.val_b <= 0 || 10i128.checked_pow(c.val_b as u32).is_some()
+        }
+        VAL_KIND_DATE_ISO => ClaimRec::unpack_date_iso(c.val_a).0 != 0,
+        VAL_KIND_QTY => unit_by_id(c.unit_id).is_some(),
+        VAL_KIND_STR => !pack.str_at(PackedStr(c.val_a as u64)).is_empty(),
+        _ => false,
+    }
+}
+
 impl PackGenIndex {
     pub fn build(pack: &KnowledgePack) -> Self {
         Self::build_with_split(pack, PackSplit::All)
     }
 
     pub fn build_with_split(pack: &KnowledgePack, split: PackSplit) -> Self {
-        let mut wn_chains = Vec::new();
+        let synsets = pack.wn_synsets();
+        let mut wn_chains = Vec::with_capacity(synsets.len());
         let mut wn_persons = Vec::new();
         let mut wn_artifacts = Vec::new();
         let mut wn_foods = Vec::new();
         let mut wn_artifacts_or_substances = Vec::new();
         let mut wn_feelings = Vec::new();
 
-        let synsets = pack.wn_synsets();
         for (s_idx, s) in synsets.iter().enumerate() {
             let s_u32 = s_idx as u32;
             if let Some(sub_lemma) = dominant_concrete_lemma(pack, s) {
@@ -130,8 +147,9 @@ impl PackGenIndex {
             }
         }
 
+        let k_entries = pack.kaikki_entries();
         let mut action_verbs = Vec::new();
-        let mut kaikki_valid_all = Vec::new();
+        let mut kaikki_valid_all = Vec::with_capacity(k_entries.len());
         let mut kaikki_valid_by_pos: [Vec<(u32, u32)>; 4] = [
             Vec::new(),
             Vec::new(),
@@ -139,7 +157,7 @@ impl PackGenIndex {
             Vec::new(),
         ];
 
-        for (e_idx, e) in pack.kaikki_entries().iter().enumerate() {
+        for (e_idx, e) in k_entries.iter().enumerate() {
             let word = pack.str_at(e.word);
             if word.is_empty() {
                 continue;
@@ -178,6 +196,23 @@ impl PackGenIndex {
             }
         }
 
+        // Precompute functional PID lookup table (preserving first-occurrence semantics of property_meta)
+        let prop_metas = pack.property_metas();
+        let mut functional_pids = Vec::with_capacity(prop_metas.len());
+        {
+            let mut seen_meta_pids = Vec::with_capacity(prop_metas.len());
+            for m in prop_metas {
+                if !seen_meta_pids.contains(&m.pid) {
+                    seen_meta_pids.push(m.pid);
+                    if m.is_functional == 1 {
+                        functional_pids.push(m.pid);
+                    }
+                }
+            }
+            functional_pids.sort_unstable();
+        }
+        let is_functional_pid = |pid: u32| functional_pids.binary_search(&pid).is_ok();
+
         // Pillar 3 & Pillar 4 single pass over entities
         let ents = pack.entities();
         let ent_len = ents.len();
@@ -186,16 +221,18 @@ impl PackGenIndex {
                 .is_some_and(|e| split.allows_entity_qid(e.qid_num, ent_len))
         };
         let strict_subgraph = ent_len >= 5_000;
-        let mut summary_entities = Vec::new();
-        let mut date_facts = Vec::new();
+        let mut summary_entities = Vec::with_capacity(ent_len / 2);
+        let mut date_facts = Vec::with_capacity(ent_len / 2);
         let mut two_hop_chains = Vec::new();
-        let mut all_qty_facts = Vec::new();
+        let mut all_qty_facts = Vec::with_capacity(ent_len / 2);
         let mut qty_bucket_map: HashMap<(u32, u32, u32, DimVec), Vec<IndexedQtyFact>> =
             HashMap::new();
         let mut siblings_by_type: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-        let mut entity_date_facts: HashMap<u32, Vec<usize>> = HashMap::new();
-        let mut entity_two_hops: HashMap<u32, Vec<usize>> = HashMap::new();
-        let mut ranked_entities: Vec<(u32, u32, u64)> = Vec::new();
+        let mut entity_date_facts: HashMap<u32, Vec<usize>> =
+            HashMap::with_capacity(ent_len / 2);
+        let mut entity_two_hops: HashMap<u32, Vec<usize>> =
+            HashMap::with_capacity(ent_len / 4);
+        let mut ranked_entities: Vec<(u32, u32, u64)> = Vec::with_capacity(ent_len);
 
         for (a_idx, ent) in ents.iter().enumerate() {
             if !split.allows_entity_qid(ent.qid_num, ent_len) {
@@ -212,13 +249,23 @@ impl PackGenIndex {
                     .push(ent_u32);
             }
 
-            let mut seen_pids: Vec<u32> = Vec::new();
-            let mut valid_summary_attrs = 0usize;
+            let mut first_pid: Option<u32> = None;
+            let mut has_two_summary_attrs = false;
 
             for c in pack.entity_claims(ent) {
-                if !seen_pids.contains(&c.prop_pid) && format_claim_value(pack, c).is_some() {
-                    seen_pids.push(c.prop_pid);
-                    valid_summary_attrs += 1;
+                if !has_two_summary_attrs {
+                    match first_pid {
+                        None => {
+                            if can_format_claim_value(pack, c) {
+                                first_pid = Some(c.prop_pid);
+                            }
+                        }
+                        Some(p0) => {
+                            if c.prop_pid != p0 && can_format_claim_value(pack, c) {
+                                has_two_summary_attrs = true;
+                            }
+                        }
+                    }
                 }
 
                 if c.val_kind == VAL_KIND_DATE_ISO {
@@ -254,9 +301,7 @@ impl PackGenIndex {
                             .push(qf);
                     }
                 } else if c.val_kind == VAL_KIND_ENTITY_IDX && two_hop_chains.len() < MAX_TWO_HOP_CHAINS {
-                    let p1_func = pack
-                        .property_meta(c.prop_pid)
-                        .is_some_and(|m| m.is_functional == 1);
+                    let p1_func = is_functional_pid(c.prop_pid);
                     let b_idx = c.val_a as usize;
                     if p1_func
                         && b_idx != a_idx
@@ -268,9 +313,7 @@ impl PackGenIndex {
                             if c2.val_kind != VAL_KIND_ENTITY_IDX {
                                 continue;
                             }
-                            let p2_func = pack
-                                .property_meta(c2.prop_pid)
-                                .is_some_and(|m| m.is_functional == 1);
+                            let p2_func = is_functional_pid(c2.prop_pid);
                             let c_idx = c2.val_a as usize;
                             if p2_func
                                 && c_idx != b_idx
@@ -296,7 +339,7 @@ impl PackGenIndex {
                 }
             }
 
-            if valid_summary_attrs >= 2 {
+            if has_two_summary_attrs {
                 summary_entities.push(ent_u32);
             }
         }
@@ -328,11 +371,12 @@ impl PackGenIndex {
             }
         }
 
-        let mut entity_qty_buckets: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut entity_qty_buckets: HashMap<u32, Vec<usize>> =
+            HashMap::with_capacity(all_qty_facts.len().min(ent_len));
         for (b_idx, bucket) in qty_buckets.iter().enumerate() {
             for qf in bucket {
                 let entry = entity_qty_buckets.entry(qf.ent_idx).or_default();
-                if entry.last().copied() != Some(b_idx) && !entry.contains(&b_idx) {
+                if entry.last().copied() != Some(b_idx) {
                     entry.push(b_idx);
                 }
             }
@@ -341,11 +385,11 @@ impl PackGenIndex {
         ranked_entities.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
         let entities_by_sitelinks: Vec<u32> = ranked_entities.into_iter().map(|x| x.0).collect();
 
-        let mut docs_with_entity = Vec::new();
-        let mut wiki_lead_docs = Vec::new();
-        let mut entity_to_doc: HashMap<u32, u32> = HashMap::new();
         let all_docs = pack.wiki_docs();
         let doc_len = all_docs.len();
+        let mut docs_with_entity = Vec::with_capacity(doc_len);
+        let mut wiki_lead_docs = Vec::with_capacity(doc_len);
+        let mut entity_to_doc: HashMap<u32, u32> = HashMap::with_capacity(doc_len);
         for (doc_idx, doc) in all_docs.iter().enumerate() {
             let doc_allowed = if (doc.entity_idx as usize) < ent_len {
                 split.allows_entity_qid(ents[doc.entity_idx as usize].qid_num, ent_len)

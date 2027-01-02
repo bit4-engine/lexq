@@ -1,6 +1,8 @@
 import init, * as wasm from '../wasm/lexq_wasm.js';
 import wasmUrl from '../wasm/lexq_wasm_bg.wasm?url';
 
+export type LexqLang = 'en' | 'tr';
+
 export interface FamilyMeta {
   id: string;
   pillar: 'P1' | 'P2' | 'P3' | 'P4' | string;
@@ -167,6 +169,34 @@ export function generateDrill(
   );
 }
 
+export function generateDrillLang(
+  rt: LexqRuntime,
+  family: string,
+  tier: number,
+  count: number,
+  seed: number,
+  shardId = 0,
+  mode: 'rlvr' | 'pretrain' = 'rlvr',
+  excludeFps: string[] = [],
+  lang: LexqLang = 'en'
+): { data: GenerateDrillResult; elapsedMs: number } {
+  return timedCall(
+    () =>
+      JSON.parse(
+        rt.wasm.wasm_generate_drill_lang(
+          family,
+          tier,
+          count,
+          seed >>> 0,
+          shardId >>> 0,
+          mode,
+          excludeFps.join(','),
+          lang
+        )
+      ) as GenerateDrillResult
+  );
+}
+
 export function verifyResponse(
   rt: LexqRuntime,
   response: string,
@@ -176,6 +206,21 @@ export function verifyResponse(
   return timedCall(
     () =>
       JSON.parse(rt.wasm.wasm_verify_response(response, stepsJoined, specJson)) as VerifyResponseResult
+  );
+}
+
+export function verifyResponseLang(
+  rt: LexqRuntime,
+  response: string,
+  stepsJoined: string,
+  specJson: string,
+  lang: LexqLang = 'en'
+): { data: VerifyResponseResult; elapsedMs: number } {
+  return timedCall(
+    () =>
+      JSON.parse(
+        rt.wasm.wasm_verify_response_lang(response, stepsJoined, specJson, lang)
+      ) as VerifyResponseResult
   );
 }
 
@@ -189,6 +234,21 @@ export function diagnoseAndCoach(
     () =>
       JSON.parse(
         rt.wasm.wasm_diagnose_and_coach(response, stepsJoined, specJson)
+      ) as DiagnoseCoachResult
+  );
+}
+
+export function diagnoseAndCoachLang(
+  rt: LexqRuntime,
+  response: string,
+  stepsJoined: string,
+  specJson: string,
+  lang: LexqLang = 'en'
+): { data: DiagnoseCoachResult; elapsedMs: number } {
+  return timedCall(
+    () =>
+      JSON.parse(
+        rt.wasm.wasm_diagnose_and_coach_lang(response, stepsJoined, specJson, lang)
       ) as DiagnoseCoachResult
   );
 }

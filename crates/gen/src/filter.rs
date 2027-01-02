@@ -8,9 +8,11 @@ use std::time::Instant;
 use rayon::prelude::*;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-use lexq_core::{GenMode, Lang, PackError, has_forbidden_tag, is_valid_text, prompt_fingerprint};
+use lexq_core::{
+    GenMode, KnowledgePack, Lang, PackError, has_forbidden_tag, is_valid_text, prompt_fingerprint,
+};
 use lexq_verify::{
-    JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, parse_json_bytes, verify_with_steps,
+    JsonVal, LexqErrorKind, VerifierSpec, VerifyScratch, parse_json_bytes, score_lexq_steps_lang,
     verify_with_steps_lang, write_json_str,
 };
 
@@ -149,6 +151,7 @@ fn eval_filter_row(
     raw_line: &str,
     min_prm: f64,
     reject_first_error: bool,
+    lang: Lang,
     scratch: &mut VerifyScratch,
 ) -> RowOutcome {
     let Ok(val) = parse_json_bytes(raw_line.as_bytes()) else {
@@ -205,7 +208,7 @@ fn eval_filter_row(
         }
     };
 
-    let vr = verify_with_steps(resp.as_bytes(), steps.as_deref(), &spec, scratch);
+    let vr = verify_with_steps_lang(resp.as_bytes(), steps.as_deref(), &spec, lang, scratch);
 
     if !vr.format_ok || !vr.outcome_ok {
         let reason = vr.error_kind.as_str().to_owned();
@@ -228,7 +231,7 @@ fn eval_filter_row(
             if reject_first_error
                 && let Some(err_idx) = vr.first_error_step
             {
-                let prm = lexq_verify::score_lexq_steps(st, Some(&spec));
+                let prm = score_lexq_steps_lang(st, Some(&spec), lang);
                 let ek = prm
                     .steps
                     .get(err_idx)
@@ -284,6 +287,14 @@ fn append_reject_field(raw_line: &str, reason: &str) -> String {
 }
 
 pub fn filter_dataset(cfg: &FilterConfig) -> Result<FilterReport, PackError> {
+    filter_dataset_lang(cfg, Lang::En)
+}
+
+pub fn filter_dataset_lang(cfg: &FilterConfig, lang: Lang) -> Result<FilterReport, PackError> {
+    if let Some(pack_path) = &cfg.pack_path {
+        let _ = KnowledgePack::open(pack_path)?;
+    }
+
     let start = Instant::now();
     let mut reader = open_line_reader(&cfg.input_path)?;
     let mut pass_sink = LineSink::open(&cfg.out_pass_path)?;
@@ -325,7 +336,7 @@ pub fn filter_dataset(cfg: &FilterConfig) -> Result<FilterReport, PackError> {
         let outcomes: Vec<RowOutcome> = batch
             .par_iter()
             .map_init(VerifyScratch::new, |scratch, row| {
-                eval_filter_row(row, cfg.min_prm, cfg.reject_first_error, scratch)
+                eval_filter_row(row, cfg.min_prm, cfg.reject_first_error, lang, scratch)
             })
             .collect();
 

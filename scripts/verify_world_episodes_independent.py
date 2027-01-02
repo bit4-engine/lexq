@@ -94,16 +94,75 @@ def parse_lxep_header_and_index(path: Path) -> tuple[dict[str, Any], list[dict[s
     return header, entries
 
 
+def _parse_iso_ymd(raw: Any) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    neg = False
+    if s[0] == "-":
+        neg = True
+        s = s[1:]
+    elif s[0] == "+":
+        s = s[1:]
+    parts = s.split("-")
+    if not (1 <= len(parts) <= 3):
+        return None
+    year_s = parts[0]
+    if not year_s or not year_s.isascii() or not year_s.isdigit():
+        return None
+    year = int(year_s)
+    if neg:
+        year = -year
+    if year == 0:
+        return None
+    month = 0
+    if len(parts) >= 2:
+        m_s = parts[1]
+        if not m_s or not m_s.isascii() or not m_s.isdigit():
+            return None
+        month = int(m_s)
+        if not (1 <= month <= 12):
+            return None
+    day = 0
+    if len(parts) == 3:
+        d_s = parts[2]
+        if not d_s or not d_s.isascii() or not d_s.isdigit():
+            return None
+        day = int(d_s)
+        if not (1 <= day <= 31):
+            return None
+    return (year, month, day)
+
+
 def _tp_cmp(a: dict[str, Any], b: dict[str, Any]) -> int | None:
     if "step" in a and "step" in b:
         va, vb = int(a["step"]), int(b["step"])
         return -1 if va < vb else (1 if va > vb else 0)
-    if "iso_date" in a and "iso_date" in b:
-        sa, sb = str(a["iso_date"]), str(b["iso_date"])
-        if sa.startswith("-") or sb.startswith("-"):
+    sa = a.get("iso") if "iso" in a else a.get("iso_date")
+    sb = b.get("iso") if "iso" in b else b.get("iso_date")
+    if sa is not None and sb is not None:
+        pa = _parse_iso_ymd(sa)
+        pb = _parse_iso_ymd(sb)
+        if pa is None or pb is None:
             return None
-        return -1 if sa < sb else (1 if sa > sb else 0)
+        return -1 if pa < pb else (1 if pa > pb else 0)
     return None
+
+
+def _self_check_iso_tp_cmp() -> None:
+    assert _tp_cmp({"iso": "-0500"}, {"iso": "-0440"}) == -1
+    assert _tp_cmp({"iso": "-0440"}, {"iso": "1984"}) == -1
+    assert _tp_cmp({"iso": "-0500-01-01"}, {"iso": "-0440-12-31"}) == -1
+    assert _tp_cmp({"iso": "-0440-03-15"}, {"iso": "-0440-03-15"}) == 0
+    assert _tp_cmp({"iso": "-0440-03-16"}, {"iso": "-0440-03-15"}) == 1
+    assert _tp_cmp({"iso_date": "-0500"}, {"iso": "-0440"}) == -1
+    assert _tp_cmp({"iso": "0000-01-01"}, {"iso": "0001-01-01"}) is None
+    assert _tp_cmp({"iso": "-0000"}, {"iso": "0001"}) is None
+    assert _in_half_open({"iso": "-0500"}, {"iso": "1984"}, {"iso": "-0440"}) is True
+    assert _in_half_open({"iso": "-0500"}, {"iso": "-0440"}, {"iso": "-0440"}) is False
+    assert _in_half_open({"iso": "-0500"}, {"iso": "-0440"}, {"iso": "-0600"}) is False
 
 
 def _in_half_open(lo: dict[str, Any] | None, hi: dict[str, Any] | None, t: dict[str, Any]) -> bool:
@@ -1006,6 +1065,7 @@ def verify_pair(jsonl_path: Path, lxep_path: Path) -> int:
 
 
 def main() -> int:
+    _self_check_iso_tp_cmp()
     checked_total = 0
 
     # 1. Frozen fixture pack verification + SHA-256 checksums

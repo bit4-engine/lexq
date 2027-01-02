@@ -47,6 +47,8 @@ pub enum LxepError {
     InvalidUtf8,
     TrailingBytes,
     Overflow,
+    NonFiniteFloat,
+    ZeroDenominator,
 }
 
 impl fmt::Display for LxepError {
@@ -68,6 +70,8 @@ impl fmt::Display for LxepError {
             LxepError::InvalidUtf8 => write!(f, "invalid UTF-8 string in LXEP record"),
             LxepError::TrailingBytes => write!(f, "trailing bytes in LXEP record"),
             LxepError::Overflow => write!(f, "arithmetic overflow validating LXEP bounds"),
+            LxepError::NonFiniteFloat => write!(f, "non-finite float in LXEP record"),
+            LxepError::ZeroDenominator => write!(f, "zero rational denominator in LXEP record"),
         }
     }
 }
@@ -168,21 +172,23 @@ impl BinWriter {
     }
 
     #[inline]
-    fn write_str(&mut self, s: &str) {
-        let len: u32 = u32::try_from(s.len()).expect("string exceeds u32 length");
+    fn write_str(&mut self, s: &str) -> Result<(), LxepError> {
+        let len: u32 = u32::try_from(s.len()).map_err(|_| LxepError::Overflow)?;
         self.write_u32(len);
         self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 
     #[inline]
-    fn write_opt_str(&mut self, s: Option<&str>) {
+    fn write_opt_str(&mut self, s: Option<&str>) -> Result<(), LxepError> {
         match s {
             Some(txt) => {
                 self.write_u8(1);
-                self.write_str(txt);
+                self.write_str(txt)?;
             }
             None => self.write_u8(0),
         }
+        Ok(())
     }
 
     #[inline]
@@ -207,12 +213,17 @@ impl BinWriter {
         }
     }
 
-    fn write_vec<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
-        let len: u32 = u32::try_from(items.len()).expect("vec exceeds u32 length");
+    fn write_vec<T>(
+        &mut self,
+        items: &[T],
+        mut f: impl FnMut(&mut Self, &T) -> Result<(), LxepError>,
+    ) -> Result<(), LxepError> {
+        let len: u32 = u32::try_from(items.len()).map_err(|_| LxepError::Overflow)?;
         self.write_u32(len);
         for item in items {
-            f(self, item);
+            f(self, item)?;
         }
+        Ok(())
     }
 }
 
@@ -288,9 +299,13 @@ impl<'a> BinReader<'a> {
 
     fn read_f64(&mut self) -> Result<f64, LxepError> {
         let b = self.take(8)?;
-        Ok(f64::from_le_bytes([
+        let v = f64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        ]);
+        if !v.is_finite() {
+            return Err(LxepError::NonFiniteFloat);
+        }
+        Ok(v)
     }
 
     fn read_str(&mut self) -> Result<String, LxepError> {
@@ -344,7 +359,7 @@ impl<'a> BinReader<'a> {
 // Field-level encoders & decoders
 // -----------------------------------------------------------------------------
 
-fn encode_time_point(w: &mut BinWriter, t: &TimePoint) {
+fn encode_time_point(w: &mut BinWriter, t: &TimePoint) -> Result<(), LxepError> {
     match t {
         TimePoint::Step(s) => {
             w.write_u8(0);
@@ -352,9 +367,10 @@ fn encode_time_point(w: &mut BinWriter, t: &TimePoint) {
         }
         TimePoint::IsoDate(d) => {
             w.write_u8(1);
-            w.write_str(d);
+            w.write_str(d)?;
         }
     }
+    Ok(())
 }
 
 fn decode_time_point(r: &mut BinReader<'_>) -> Result<TimePoint, LxepError> {
@@ -365,14 +381,15 @@ fn decode_time_point(r: &mut BinReader<'_>) -> Result<TimePoint, LxepError> {
     }
 }
 
-fn encode_opt_time_point(w: &mut BinWriter, t: Option<&TimePoint>) {
+fn encode_opt_time_point(w: &mut BinWriter, t: Option<&TimePoint>) -> Result<(), LxepError> {
     match t {
         Some(tp) => {
             w.write_u8(1);
-            encode_time_point(w, tp);
+            encode_time_point(w, tp)?;
         }
         None => w.write_u8(0),
     }
+    Ok(())
 }
 
 fn decode_opt_time_point(r: &mut BinReader<'_>) -> Result<Option<TimePoint>, LxepError> {
@@ -383,11 +400,11 @@ fn decode_opt_time_point(r: &mut BinReader<'_>) -> Result<Option<TimePoint>, Lxe
     }
 }
 
-fn encode_bitemporal(w: &mut BinWriter, b: &BitemporalSpan) {
-    encode_opt_time_point(w, b.valid_from.as_ref());
-    encode_opt_time_point(w, b.valid_until.as_ref());
-    encode_opt_time_point(w, b.recorded_from.as_ref());
-    encode_opt_time_point(w, b.recorded_until.as_ref());
+fn encode_bitemporal(w: &mut BinWriter, b: &BitemporalSpan) -> Result<(), LxepError> {
+    encode_opt_time_point(w, b.valid_from.as_ref())?;
+    encode_opt_time_point(w, b.valid_until.as_ref())?;
+    encode_opt_time_point(w, b.recorded_from.as_ref())?;
+    encode_opt_time_point(w, b.recorded_until.as_ref())?;
     w.write_opt_u32(b.supersedes_fact_id);
     w.write_u8(match b.revision_kind {
         RevisionKind::Initial => 0,
@@ -395,6 +412,7 @@ fn encode_bitemporal(w: &mut BinWriter, b: &BitemporalSpan) {
         RevisionKind::Correction => 2,
         RevisionKind::Retraction => 3,
     });
+    Ok(())
 }
 
 fn decode_bitemporal(r: &mut BinReader<'_>) -> Result<BitemporalSpan, LxepError> {
@@ -539,7 +557,7 @@ fn decode_axes(
     Ok((pol, modality, tense, evid, epi, rel))
 }
 
-fn encode_semantic_value(w: &mut BinWriter, v: &SemanticValue) {
+fn encode_semantic_value(w: &mut BinWriter, v: &SemanticValue) -> Result<(), LxepError> {
     match v {
         SemanticValue::Entity(id) => {
             w.write_u8(0);
@@ -547,7 +565,7 @@ fn encode_semantic_value(w: &mut BinWriter, v: &SemanticValue) {
         }
         SemanticValue::Str(s) => {
             w.write_u8(1);
-            w.write_str(s);
+            w.write_str(s)?;
         }
         SemanticValue::Int(n) => {
             w.write_u8(2);
@@ -557,7 +575,7 @@ fn encode_semantic_value(w: &mut BinWriter, v: &SemanticValue) {
             w.write_u8(3);
             w.write_i128(*num);
             w.write_u128(*den);
-            w.write_opt_str(unit.as_deref());
+            w.write_opt_str(unit.as_deref())?;
         }
         SemanticValue::Bool(b) => {
             w.write_u8(4);
@@ -565,10 +583,11 @@ fn encode_semantic_value(w: &mut BinWriter, v: &SemanticValue) {
         }
         SemanticValue::Time(tp) => {
             w.write_u8(5);
-            encode_time_point(w, tp);
+            encode_time_point(w, tp)?;
         }
         SemanticValue::Unknown => w.write_u8(6),
     }
+    Ok(())
 }
 
 fn decode_semantic_value(r: &mut BinReader<'_>) -> Result<SemanticValue, LxepError> {
@@ -576,11 +595,15 @@ fn decode_semantic_value(r: &mut BinReader<'_>) -> Result<SemanticValue, LxepErr
         0 => Ok(SemanticValue::Entity(r.read_u32()?)),
         1 => Ok(SemanticValue::Str(r.read_str()?)),
         2 => Ok(SemanticValue::Int(r.read_i64()?)),
-        3 => Ok(SemanticValue::Rational {
-            num: r.read_i128()?,
-            den: r.read_u128()?,
-            unit: r.read_opt_str()?,
-        }),
+        3 => {
+            let num = r.read_i128()?;
+            let den = r.read_u128()?;
+            if den == 0 {
+                return Err(LxepError::ZeroDenominator);
+            }
+            let unit = r.read_opt_str()?;
+            Ok(SemanticValue::Rational { num, den, unit })
+        }
         4 => Ok(SemanticValue::Bool(r.read_bool()?)),
         5 => Ok(SemanticValue::Time(decode_time_point(r)?)),
         6 => Ok(SemanticValue::Unknown),
@@ -605,7 +628,7 @@ fn decode_precision(r: &mut BinReader<'_>) -> Result<CountPrecision, LxepError> 
     }
 }
 
-fn encode_json_val(w: &mut BinWriter, val: &JsonVal) {
+fn encode_json_val(w: &mut BinWriter, val: &JsonVal) -> Result<(), LxepError> {
     match val {
         JsonVal::Null => w.write_u8(0),
         JsonVal::Bool(b) => {
@@ -622,20 +645,21 @@ fn encode_json_val(w: &mut BinWriter, val: &JsonVal) {
         }
         JsonVal::Str(s) => {
             w.write_u8(4);
-            w.write_str(s);
+            w.write_str(s)?;
         }
         JsonVal::Array(items) => {
             w.write_u8(5);
-            w.write_vec(items, encode_json_val);
+            w.write_vec(items, encode_json_val)?;
         }
         JsonVal::Object(entries) => {
             w.write_u8(6);
             w.write_vec(entries, |w, (k, v)| {
-                w.write_str(k);
-                encode_json_val(w, v);
-            });
+                w.write_str(k)?;
+                encode_json_val(w, v)
+            })?;
         }
     }
+    Ok(())
 }
 
 fn decode_json_val(r: &mut BinReader<'_>, depth: usize) -> Result<JsonVal, LxepError> {
@@ -660,14 +684,14 @@ fn decode_json_val(r: &mut BinReader<'_>, depth: usize) -> Result<JsonVal, LxepE
     }
 }
 
-fn encode_fact(w: &mut BinWriter, f: &FactRec) {
+fn encode_fact(w: &mut BinWriter, f: &FactRec) -> Result<(), LxepError> {
     w.write_u32(f.id);
-    w.write_str(&f.predicate);
+    w.write_str(&f.predicate)?;
     w.write_u32(f.subject);
     w.write_vec(&f.args, |w, (k, v)| {
-        w.write_str(k);
-        encode_semantic_value(w, v);
-    });
+        w.write_str(k)?;
+        encode_semantic_value(w, v)
+    })?;
     encode_axes(
         w,
         f.polarity,
@@ -677,8 +701,9 @@ fn encode_fact(w: &mut BinWriter, f: &FactRec) {
         f.epistemic,
         f.source_reliability,
     );
-    w.write_opt_str(f.source_id.as_deref());
-    encode_bitemporal(w, &f.bitemporal);
+    w.write_opt_str(f.source_id.as_deref())?;
+    encode_bitemporal(w, &f.bitemporal)?;
+    Ok(())
 }
 
 fn decode_fact(r: &mut BinReader<'_>) -> Result<FactRec, LxepError> {
@@ -705,38 +730,38 @@ fn decode_fact(r: &mut BinReader<'_>) -> Result<FactRec, LxepError> {
     })
 }
 
-/// Encodes a single [`WorldEpisode`] into its canonical little-endian binary record format.
-pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
+/// Fallible encoding of a single [`WorldEpisode`] into its canonical little-endian binary record format.
+pub fn try_encode_episode_bin(ep: &WorldEpisode) -> Result<Vec<u8>, LxepError> {
     let mut w = BinWriter::with_capacity(512);
     w.write_u16(ep.schema_version);
     w.write_u64(ep.episode_id);
     w.write_u64(ep.episode_group_id);
-    w.write_str(&ep.producer);
-    w.write_str(&ep.domain_id);
-    w.write_vec(&ep.compound_tags, |w, t| w.write_str(t));
+    w.write_str(&ep.producer)?;
+    w.write_str(&ep.domain_id)?;
+    w.write_vec(&ep.compound_tags, |w, t| w.write_str(t))?;
 
     w.write_vec(&ep.entities, |w, e| {
         w.write_u32(e.id);
-        w.write_str(&e.kind);
+        w.write_str(&e.kind)?;
         w.write_u8(match e.anchor {
             AnchorMode::Anchored => 0,
             AnchorMode::Anonymous => 1,
         });
-        w.write_str(&e.canonical);
-        w.write_vec(&e.aliases, |w, a| w.write_str(a));
-        w.write_opt_str(e.external_ref.as_deref());
-    });
+        w.write_str(&e.canonical)?;
+        w.write_vec(&e.aliases, |w, a| w.write_str(a))?;
+        w.write_opt_str(e.external_ref.as_deref())
+    })?;
 
-    w.write_vec(&ep.facts, encode_fact);
+    w.write_vec(&ep.facts, encode_fact)?;
 
     w.write_vec(&ep.events, |w, ev| {
         w.write_u32(ev.id);
         w.write_i64(ev.step);
-        w.write_str(&ev.relation);
+        w.write_str(&ev.relation)?;
         w.write_vec(&ev.roles, |w, (k, v)| {
-            w.write_str(k);
-            encode_semantic_value(w, v);
-        });
+            w.write_str(k)?;
+            encode_semantic_value(w, v)
+        })?;
         encode_axes(
             w,
             ev.polarity,
@@ -750,15 +775,27 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
             VisibilitySpec::Global => w.write_u8(0),
             VisibilitySpec::Agents(ids) => {
                 w.write_u8(1);
-                w.write_vec(ids, |w, &id| w.write_u32(id));
+                w.write_vec(ids, |w, &id| {
+                    w.write_u32(id);
+                    Ok(())
+                })?;
             }
             VisibilitySpec::Hidden => w.write_u8(2),
         }
         w.write_bool(ev.commits_world_state);
-        w.write_vec(&ev.added_fact_ids, |w, &id| w.write_u32(id));
-        w.write_vec(&ev.closed_fact_ids, |w, &id| w.write_u32(id));
-        w.write_vec(&ev.unchanged_entity_ids, |w, &id| w.write_u32(id));
-    });
+        w.write_vec(&ev.added_fact_ids, |w, &id| {
+            w.write_u32(id);
+            Ok(())
+        })?;
+        w.write_vec(&ev.closed_fact_ids, |w, &id| {
+            w.write_u32(id);
+            Ok(())
+        })?;
+        w.write_vec(&ev.unchanged_entity_ids, |w, &id| {
+            w.write_u32(id);
+            Ok(())
+        })
+    })?;
 
     w.write_vec(&ep.observations, |w, o| {
         w.write_u32(o.id);
@@ -766,14 +803,15 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
         w.write_u32(o.observer_entity_id);
         w.write_opt_u32(o.target_event_id);
         w.write_opt_u32(o.target_fact_id);
-        encode_time_point(w, &o.observed_at);
+        encode_time_point(w, &o.observed_at)?;
         w.write_u8(match o.mode {
             ObservationMode::Direct => 0,
             ObservationMode::Communicated => 1,
             ObservationMode::Inferred => 2,
             ObservationMode::Unobserved => 3,
         });
-    });
+        Ok(())
+    })?;
 
     w.write_vec(&ep.beliefs, |w, b| {
         w.write_u32(b.id);
@@ -796,8 +834,8 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
             SourceReliability::Adversarial => 4,
             SourceReliability::Unknown => 5,
         });
-        encode_bitemporal(w, &b.bitemporal);
-    });
+        encode_bitemporal(w, &b.bitemporal)
+    })?;
 
     w.write_vec(&ep.info_trace, |w, s| {
         w.write_i64(s.step);
@@ -808,7 +846,7 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
         w.write_opt_f64(s.world_entropy_before_bits);
         w.write_opt_f64(s.world_entropy_after_bits);
         w.write_opt_f64(s.world_ig_bits);
-        w.write_opt_str(s.target_variable.as_deref());
+        w.write_opt_str(s.target_variable.as_deref())?;
         w.write_opt_f64(s.target_entropy_before_bits);
         w.write_opt_f64(s.target_entropy_after_bits);
         w.write_opt_f64(s.target_ig_bits);
@@ -819,30 +857,35 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
             InfoStepRole::Redundant => 2,
             InfoStepRole::Contradiction => 3,
         });
-        w.write_vec(&s.unsat_core_steps, |w, &st| w.write_i64(st));
+        w.write_vec(&s.unsat_core_steps, |w, &st| {
+            w.write_i64(st);
+            Ok(())
+        })?;
         w.write_vec(&s.unresolved_vars, |w, v| {
-            w.write_str(&v.variable);
+            w.write_str(&v.variable)?;
             w.write_u64(v.candidate_values);
             w.write_f64(v.entropy_bits);
             encode_precision(w, v.precision);
-        });
+            Ok(())
+        })?;
         w.write_vec(&s.optimal_next_queries, |w, q| {
-            w.write_str(&q.query_id);
-            w.write_str(&q.prompt_hint);
-            w.write_opt_str(q.target_variable.as_deref());
+            w.write_str(&q.query_id)?;
+            w.write_str(&q.prompt_hint)?;
+            w.write_opt_str(q.target_variable.as_deref())?;
             w.write_f64(q.world_eig_bits);
             w.write_opt_f64(q.target_eig_bits);
             w.write_f64(q.query_cost);
             w.write_f64(q.eig_per_cost);
             encode_precision(w, q.precision);
-        });
-    });
+            Ok(())
+        })
+    })?;
 
     w.write_vec(&ep.surfaces, |w, s| {
-        w.write_str(&s.surface_id);
+        w.write_str(&s.surface_id)?;
         w.write_u8(s.lang as u8);
-        w.write_str(&s.text);
-        w.write_vec(&s.style_tags, |w, t| w.write_str(t));
+        w.write_str(&s.text)?;
+        w.write_vec(&s.style_tags, |w, t| w.write_str(t))?;
         w.write_vec(&s.spans, |w, sp| {
             w.write_u64(sp.byte_start as u64);
             w.write_u64(sp.byte_end as u64);
@@ -862,7 +905,7 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
                 SpanTarget::Role { event_id, role } => {
                     w.write_u8(3);
                     w.write_u32(*event_id);
-                    w.write_str(role);
+                    w.write_str(role)?;
                 }
                 SpanTarget::SourceEvidence(id) => {
                     w.write_u8(4);
@@ -877,11 +920,12 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
                 MentionKind::Descriptive => 4,
                 MentionKind::Verbatim => 5,
             });
-        });
-    });
+            Ok(())
+        })
+    })?;
 
     w.write_vec(&ep.queries, |w, q| {
-        w.write_str(&q.query_id);
+        w.write_str(&q.query_id)?;
         match &q.kind {
             QueryKind::FinalState => w.write_u8(0),
             QueryKind::BitemporalAsOf {
@@ -889,8 +933,8 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
                 recorded_at,
             } => {
                 w.write_u8(1);
-                encode_time_point(w, valid_at);
-                encode_time_point(w, recorded_at);
+                encode_time_point(w, valid_at)?;
+                encode_time_point(w, recorded_at)?;
             }
             QueryKind::AgentBelief {
                 holder_entity_id,
@@ -899,20 +943,20 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
             } => {
                 w.write_u8(2);
                 w.write_u32(*holder_entity_id);
-                encode_time_point(w, valid_at);
-                encode_time_point(w, recorded_at);
+                encode_time_point(w, valid_at)?;
+                encode_time_point(w, recorded_at)?;
             }
             QueryKind::EpistemicStatus => w.write_u8(3),
             QueryKind::MissingInfoBestQuery => w.write_u8(4),
             QueryKind::Ordering => w.write_u8(5),
             QueryKind::ExactFact => w.write_u8(6),
         }
-        w.write_str(&q.question_en);
-        w.write_opt_str(q.question_tr.as_deref());
-        w.write_vec(&q.expected_facts, encode_fact);
-        w.write_opt_str(q.expected_answer.as_deref());
-        w.write_opt_str(q.expected_best_query_id.as_deref());
-    });
+        w.write_str(&q.question_en)?;
+        w.write_opt_str(q.question_tr.as_deref())?;
+        w.write_vec(&q.expected_facts, encode_fact)?;
+        w.write_opt_str(q.expected_answer.as_deref())?;
+        w.write_opt_str(q.expected_best_query_id.as_deref())
+    })?;
 
     w.write_vec(&ep.contrasts, |w, c| {
         w.write_u64(c.target_episode_id);
@@ -927,23 +971,29 @@ pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
             ContrastKind::SpanMutation => 7,
             ContrastKind::PolysemyHomonym => 8,
         });
-        w.write_vec(&c.changed_axes, |w, a| w.write_str(a));
+        w.write_vec(&c.changed_axes, |w, a| w.write_str(a))?;
         w.write_bool(c.preserves_meaning);
-    });
+        Ok(())
+    })?;
 
-    w.write_opt_str(ep.descriptive_hints.structure_hint.as_deref());
-    w.write_vec(&ep.descriptive_hints.ambiguity_tags, |w, t| w.write_str(t));
-    w.write_vec(&ep.descriptive_hints.notes, |w, n| w.write_str(n));
+    w.write_opt_str(ep.descriptive_hints.structure_hint.as_deref())?;
+    w.write_vec(&ep.descriptive_hints.ambiguity_tags, |w, t| w.write_str(t))?;
+    w.write_vec(&ep.descriptive_hints.notes, |w, n| w.write_str(n))?;
 
     match &ep.domain_ext {
         Some(v) => {
             w.write_u8(1);
-            encode_json_val(&mut w, v);
+            encode_json_val(&mut w, v)?;
         }
         None => w.write_u8(0),
     }
 
-    w.buf
+    Ok(w.buf)
+}
+
+/// Encodes a single [`WorldEpisode`] into its canonical little-endian binary record format.
+pub fn encode_episode_bin(ep: &WorldEpisode) -> Vec<u8> {
+    try_encode_episode_bin(ep).expect("episode binary record exceeds u32 length")
 }
 
 /// Decodes a single binary-encoded [`WorldEpisode`] record, enforcing exact end-of-slice and
@@ -1278,20 +1328,25 @@ pub fn decode_episode_bin(bytes: &[u8]) -> Result<WorldEpisode, LxepError> {
 // Shard writer & zero-copy reader
 // -----------------------------------------------------------------------------
 
-/// Encodes a slice of [`WorldEpisode`] records into a checksummed `.lxep` binary shard.
-pub fn write_lxep_shard(episodes: &[WorldEpisode]) -> Vec<u8> {
-    let index_len = episodes.len() * LXEP_INDEX_ENTRY_LEN;
-    let payload_offset = LXEP_HEADER_LEN + index_len;
+/// Fallible encoding of a slice of [`WorldEpisode`] records into a checksummed `.lxep` binary shard.
+pub fn try_write_lxep_shard(episodes: &[WorldEpisode]) -> Result<Vec<u8>, LxepError> {
+    let index_len = episodes
+        .len()
+        .checked_mul(LXEP_INDEX_ENTRY_LEN)
+        .ok_or(LxepError::Overflow)?;
+    let payload_offset = LXEP_HEADER_LEN
+        .checked_add(index_len)
+        .ok_or(LxepError::Overflow)?;
 
     let mut index_bytes = Vec::with_capacity(index_len);
-    let mut payload_bytes = Vec::with_capacity(episodes.len() * 512);
+    let mut payload_bytes = Vec::with_capacity(episodes.len().saturating_mul(512));
 
     for ep in episodes {
-        let rec = encode_episode_bin(ep);
+        let rec = try_encode_episode_bin(ep)?;
         let rec_offset = payload_bytes.len() as u64;
-        let rec_len = u32::try_from(rec.len()).expect("episode binary record exceeds u32");
-        let surface_count = u16::try_from(ep.surfaces.len().min(u16::MAX as usize)).unwrap();
-        let entity_count = u16::try_from(ep.entities.len().min(u16::MAX as usize)).unwrap();
+        let rec_len = u32::try_from(rec.len()).map_err(|_| LxepError::Overflow)?;
+        let surface_count = ep.surfaces.len().min(u16::MAX as usize) as u16;
+        let entity_count = ep.entities.len().min(u16::MAX as usize) as u16;
 
         index_bytes.extend_from_slice(&ep.episode_id.to_le_bytes());
         index_bytes.extend_from_slice(&ep.episode_group_id.to_le_bytes());
@@ -1304,7 +1359,10 @@ pub fn write_lxep_shard(episodes: &[WorldEpisode]) -> Vec<u8> {
         payload_bytes.extend_from_slice(&rec);
     }
 
-    let mut out = Vec::with_capacity(payload_offset + payload_bytes.len());
+    let total_len = payload_offset
+        .checked_add(payload_bytes.len())
+        .ok_or(LxepError::Overflow)?;
+    let mut out = Vec::with_capacity(total_len);
     out.resize(LXEP_HEADER_LEN, 0);
     out.extend_from_slice(&index_bytes);
     out.extend_from_slice(&payload_bytes);
@@ -1321,12 +1379,17 @@ pub fn write_lxep_shard(episodes: &[WorldEpisode]) -> Vec<u8> {
     out[40..48].copy_from_slice(&(payload_bytes.len() as u64).to_le_bytes());
     out[48..56].copy_from_slice(&checksum.to_le_bytes());
     out[56..64].copy_from_slice(&0u64.to_le_bytes());
-    out
+    Ok(out)
+}
+
+/// Encodes a slice of [`WorldEpisode`] records into a checksummed `.lxep` binary shard.
+pub fn write_lxep_shard(episodes: &[WorldEpisode]) -> Vec<u8> {
+    try_write_lxep_shard(episodes).expect("episode binary record exceeds u32")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_lxep_file(path: &Path, episodes: &[WorldEpisode]) -> Result<(), LxepError> {
-    let bytes = write_lxep_shard(episodes);
+    let bytes = try_write_lxep_shard(episodes)?;
     std::fs::write(path, bytes)?;
     Ok(())
 }

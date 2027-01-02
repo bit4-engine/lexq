@@ -9,7 +9,8 @@ use lexq_core::episode::{
 };
 use lexq_core::episode_bin::{
     LXEP_ENDIAN_BOM, LXEP_FORMAT_VERSION, LXEP_HEADER_LEN, LXEP_INDEX_ENTRY_LEN, LXEP_MAGIC,
-    LxepError, LxepShard, LxepShardRef, decode_episode_bin, encode_episode_bin, write_lxep_shard,
+    LxepError, LxepShard, LxepShardRef, decode_episode_bin, encode_episode_bin,
+    try_encode_episode_bin, try_write_lxep_shard, write_lxep_file, write_lxep_shard,
 };
 use lexq_core::json::JsonVal;
 use lexq_core::types::Lang;
@@ -312,5 +313,61 @@ fn lxep_corruption_matrix_zero_panics() {
     assert_eq!(
         decode_episode_bin(&bad_utf8).unwrap_err(),
         LxepError::InvalidUtf8
+    );
+}
+
+#[test]
+fn lxep_rejects_non_finite_floats_and_zero_denominator_and_try_apis_roundtrip() {
+    let base = sample_episode(77, 88, "Ankara");
+
+    // 1. try_encode_episode_bin / try_write_lxep_shard / write_lxep_file roundtrip
+    let rec = try_encode_episode_bin(&base).unwrap();
+    assert_eq!(decode_episode_bin(&rec).unwrap(), base);
+    let shard_bytes = try_write_lxep_shard(std::slice::from_ref(&base)).unwrap();
+    assert_eq!(LxepShard::from_bytes(shard_bytes).unwrap().get(0).unwrap(), base);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "lexq_test_write_lxep_file_{}.lxep",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    write_lxep_file(&tmp_path, std::slice::from_ref(&base)).unwrap();
+    let opened = LxepShard::open(&tmp_path).unwrap();
+    assert_eq!(opened.get(0).unwrap(), base);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // 2. Reject NaN, +Inf, -Inf in info_trace and JsonVal::Float (matching .jsonl parity)
+    for bad_f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad_cost = base.clone();
+        bad_cost.info_trace[0].observation_cost = bad_f;
+        let rec_cost = try_encode_episode_bin(&bad_cost).unwrap();
+        assert_eq!(
+            decode_episode_bin(&rec_cost).unwrap_err(),
+            LxepError::NonFiniteFloat
+        );
+
+        let mut bad_json = base.clone();
+        bad_json.domain_ext = Some(JsonVal::Float(bad_f));
+        let rec_json = try_encode_episode_bin(&bad_json).unwrap();
+        assert_eq!(
+            decode_episode_bin(&rec_json).unwrap_err(),
+            LxepError::NonFiniteFloat
+        );
+    }
+
+    // 3. Reject Rational { den: 0 }
+    let mut bad_rat = base.clone();
+    bad_rat.facts[0].args[1] = (
+        "ratio".to_owned(),
+        SemanticValue::Rational {
+            num: 5,
+            den: 0,
+            unit: Some("kg".to_owned()),
+        },
+    );
+    let rec_rat = try_encode_episode_bin(&bad_rat).unwrap();
+    assert_eq!(
+        decode_episode_bin(&rec_rat).unwrap_err(),
+        LxepError::ZeroDenominator
     );
 }

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Copy, Database, Download, RefreshCw, RotateCcw, Upload } from 'lucide-react';
 import {
-  generateDrill,
+  generateDrillLang,
   loadCustomPack,
   resetDemoPack,
+  type LexqLang,
   type LexqRuntime,
   type LexqSample,
   type PackInfoResult,
@@ -24,6 +25,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
   const [count, setCount] = useState(4);
   const [seed, setSeed] = useState(2026);
   const [mode, setMode] = useState<'rlvr' | 'pretrain'>('rlvr');
+  const [lang, setLang] = useState<LexqLang>('en');
   const [samples, setSamples] = useState<LexqSample[]>([]);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -33,9 +35,16 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
     (f) => pillarFilter === 'ALL' || f.pillar === pillarFilter
   );
 
-  const runBatch = (fam = family, t = tier, cnt = count, sd = seed, m = mode) => {
+  const runBatch = (
+    fam = family,
+    t = tier,
+    cnt = count,
+    sd = seed,
+    m = mode,
+    lg = lang
+  ) => {
     setErr(null);
-    const res = generateDrill(rt, fam, t, cnt, sd, 0, m, []);
+    const res = generateDrillLang(rt, fam, t, cnt, sd, 0, m, [], lg);
     setElapsedMs(res.elapsedMs);
     if (!res.data.ok || !res.data.samples) {
       setSamples([]);
@@ -62,7 +71,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
         return;
       }
       setPackInfo(res.data);
-      runBatch(family, tier, count, seed, mode);
+      runBatch(family, tier, count, seed, mode, lang);
     } catch (e) {
       setPackErr(e instanceof Error ? e.message : String(e));
     }
@@ -73,7 +82,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
     const res = resetDemoPack(rt);
     if (res.data.ok) {
       setPackInfo(res.data);
-      runBatch(family, tier, count, seed, mode);
+      runBatch(family, tier, count, seed, mode, lang);
     }
   };
 
@@ -92,7 +101,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${family}_t${tier}_${mode}.jsonl`;
+    a.download = `${family}_t${tier}_${mode}_${lang}.jsonl`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -180,7 +189,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
                   const first = packInfo.families.find((f) => p === 'ALL' || f.pillar === p);
                   if (first && first.id !== family) {
                     setFamily(first.id);
-                    runBatch(first.id, tier, count, seed, mode);
+                    runBatch(first.id, tier, count, seed, mode, lang);
                   }
                 }}
                 className={`rounded px-2.5 py-1 text-xs font-mono-code cursor-pointer transition-colors ${
@@ -194,7 +203,29 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded border border-[var(--border-hair)] bg-[var(--paper)] p-0.5 font-mono-code text-xs">
+              {(['en', 'tr'] as const).map((lg) => (
+                <button
+                  key={lg}
+                  type="button"
+                  aria-pressed={lang === lg}
+                  onClick={() => {
+                    if (lg !== lang) {
+                      setLang(lg);
+                      runBatch(family, tier, count, seed, mode, lg);
+                    }
+                  }}
+                  className={`rounded px-2 py-0.5 uppercase cursor-pointer transition-colors ${
+                    lang === lg
+                      ? 'bg-[var(--cobalt)] text-white'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {lg}
+                </button>
+              ))}
+            </div>
             {elapsedMs !== null && (
               <span className="font-mono-code text-xs text-[var(--ink-muted)]">
                 {samples.length} samples · {elapsedMs.toFixed(2)} ms
@@ -228,7 +259,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
               value={family}
               onChange={(e) => {
                 setFamily(e.target.value);
-                runBatch(e.target.value, tier, count, seed, mode);
+                runBatch(e.target.value, tier, count, seed, mode, lang);
               }}
               className="w-full rounded-md border border-[var(--border-hair)] bg-[var(--paper)] px-2.5 py-2 font-mono-code text-xs text-[var(--ink)]"
             >
@@ -249,7 +280,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
               onChange={(e) => {
                 const t = Number(e.target.value);
                 setTier(t);
-                runBatch(family, t, count, seed, mode);
+                runBatch(family, t, count, seed, mode, lang);
               }}
               className="w-full rounded-md border border-[var(--border-hair)] bg-[var(--paper)] px-2.5 py-2 font-mono-code text-xs text-[var(--ink)]"
             >
@@ -270,7 +301,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
               onChange={(e) => {
                 const c = Number(e.target.value);
                 setCount(c);
-                runBatch(family, tier, c, seed, mode);
+                runBatch(family, tier, c, seed, mode, lang);
               }}
               className="w-full rounded-md border border-[var(--border-hair)] bg-[var(--paper)] px-2.5 py-2 font-mono-code text-xs text-[var(--ink)]"
             >
@@ -288,7 +319,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
               onChange={(e) => {
                 const m = e.target.value as 'rlvr' | 'pretrain';
                 setMode(m);
-                runBatch(family, tier, count, seed, m);
+                runBatch(family, tier, count, seed, m, lang);
               }}
               className="rounded-md border border-[var(--border-hair)] bg-[var(--paper)] px-2.5 py-2 font-mono-code text-xs text-[var(--ink)]"
             >
@@ -300,7 +331,7 @@ export const CorpusExplorerLab: React.FC<CorpusExplorerLabProps> = ({ rt }) => {
               onClick={() => {
                 const next = seed + 17;
                 setSeed(next);
-                runBatch(family, tier, count, next, mode);
+                runBatch(family, tier, count, next, mode, lang);
               }}
               className="flex-1 inline-flex items-center justify-center gap-1 rounded-md bg-[var(--cobalt)] px-3 py-2 text-xs font-medium text-white cursor-pointer"
             >

@@ -23,17 +23,21 @@ class RLVRCurriculumLoop:
         pack_path: str | None = None,
         seed: int = 9001,
         batch_size: int = 256,
+        lang: str = "en",
     ) -> None:
         self.pack_path = pack_path
         self.seed = seed
         self.batch_size = batch_size
+        self.lang = lang
         self.failed_rules: Counter[str] = Counter()
         self.failed_domains: Counter[str] = Counter()
 
     def record_outcomes(self, items: list[RolloutItem]) -> None:
         for item in items:
             if item.verifier_spec is not None:
-                rew = compute_grpo_reward(item.response, item.verifier_spec, item.steps)
+                rew = compute_grpo_reward(
+                    item.response, item.verifier_spec, item.steps, lang=self.lang
+                )
                 failed = not rew["outcome_ok"] or not rew["format_ok"]
             else:
                 failed = item.error_kind != "None"
@@ -59,4 +63,5 @@ class RLVRCurriculumLoop:
             seed=self.seed,
             shard_id=shard_id,
             pack_path=self.pack_path,
+            lang=self.lang,
         )

@@ -3,14 +3,15 @@ use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 use lexq_core::{
-    DifficultyTier, FamilyId, GenMode, KnowledgePack, approx_tokens, prompt_fingerprint,
+    DifficultyTier, FamilyId, GenMode, KnowledgePack, Lang, approx_tokens, prompt_fingerprint,
 };
-use lexq_gen::{DrillConfig, PackGenIndex, generate_drill_with_index};
+use lexq_gen::miner::generate_drill_with_index_lang;
+use lexq_gen::{DrillConfig, PackGenIndex};
 use lexq_verify::{
     JsonExpectedVal, JsonFieldSpec, JsonFieldType, TutorRewardConfig, VerifierSpec, VerifyScratch,
-    compute_episode_reward, compute_grpo_reward_for_spec, diagnose_and_coach,
-    per_drill_fail_penalty, per_drill_pass_bonus, score_lexq_steps, tutor_fix_reward_for_round,
-    verify_with_steps, write_json_str,
+    compute_episode_reward, compute_grpo_reward_for_spec, diagnose_and_coach_lang,
+    per_drill_fail_penalty, per_drill_pass_bonus, score_lexq_steps_lang,
+    tutor_fix_reward_for_round, verify_with_steps_lang, write_json_str,
 };
 use wasm_bindgen::prelude::*;
 
@@ -136,8 +137,12 @@ pub fn wasm_reset_demo_pack() -> String {
     wasm_pack_info()
 }
 
-#[wasm_bindgen]
-pub fn wasm_generate_drill(
+fn parse_lang(raw: &str) -> Result<Lang, String> {
+    Lang::parse(raw).ok_or_else(|| format!("invalid lang '{raw}'; expected 'en' or 'tr'"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_drill_inner(
     family: &str,
     tier: u8,
     count: usize,
@@ -145,6 +150,7 @@ pub fn wasm_generate_drill(
     shard_id: u32,
     mode: &str,
     exclude_fps_csv: &str,
+    lang: Lang,
 ) -> String {
     let Some(fam) = FamilyId::parse(family) else {
         return err_json(&format!("unknown family: {family}"));
@@ -172,7 +178,7 @@ pub fn wasm_generate_drill(
     };
 
     let gen_res = with_active_pack(|pack, index, _, _| {
-        generate_drill_with_index(&cfg, Some(pack), Some(index))
+        generate_drill_with_index_lang(&cfg, Some(pack), Some(index), lang)
     });
     let samples = match gen_res {
         Ok(Ok(v)) => v,
@@ -219,7 +225,61 @@ pub fn wasm_generate_drill(
 }
 
 #[wasm_bindgen]
-pub fn wasm_verify_response(response: &str, steps_joined: &str, spec_json: &str) -> String {
+pub fn wasm_generate_drill(
+    family: &str,
+    tier: u8,
+    count: usize,
+    seed: u32,
+    shard_id: u32,
+    mode: &str,
+    exclude_fps_csv: &str,
+) -> String {
+    generate_drill_inner(
+        family,
+        tier,
+        count,
+        seed,
+        shard_id,
+        mode,
+        exclude_fps_csv,
+        Lang::En,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn wasm_generate_drill_lang(
+    family: &str,
+    tier: u8,
+    count: usize,
+    seed: u32,
+    shard_id: u32,
+    mode: &str,
+    exclude_fps_csv: &str,
+    lang: &str,
+) -> String {
+    let lg = match parse_lang(lang) {
+        Ok(l) => l,
+        Err(e) => return err_json(&e),
+    };
+    generate_drill_inner(
+        family,
+        tier,
+        count,
+        seed,
+        shard_id,
+        mode,
+        exclude_fps_csv,
+        lg,
+    )
+}
+
+fn verify_response_inner(
+    response: &str,
+    steps_joined: &str,
+    spec_json: &str,
+    lang: Lang,
+) -> String {
     let spec = match VerifierSpec::from_json_bytes(spec_json.as_bytes()) {
         Ok(s) => s,
         Err(e) => return err_json(e),
@@ -236,15 +296,19 @@ pub fn wasm_verify_response(response: &str, steps_joined: &str, spec_json: &str)
     };
 
     let mut scratch = VerifyScratch::new();
-    let vr = verify_with_steps(response.as_bytes(), step_opt, &spec, &mut scratch);
+    let vr = verify_with_steps_lang(response.as_bytes(), step_opt, &spec, lang, &mut scratch);
     let prm = if steps.is_empty() {
         None
     } else {
-        Some(score_lexq_steps(&steps, Some(&spec)))
+        Some(score_lexq_steps_lang(&steps, Some(&spec), lang))
     };
     let (effective_prm, grpo) = if let Some(ref p) = prm {
         let rew = compute_grpo_reward_for_spec(&vr, &spec, &steps, &p.steps, p.overall_score);
-        let eff = if steps.len() >= 2 { vr.prm_score } else { 0.0 };
+        let eff = if steps.len() >= 2 && vr.format_ok {
+            vr.prm_score
+        } else {
+            0.0
+        };
         (eff, rew)
     } else {
         let rew = compute_grpo_reward_for_spec(&vr, &spec, &steps, &[], 0.0);
@@ -290,7 +354,30 @@ pub fn wasm_verify_response(response: &str, steps_joined: &str, spec_json: &str)
 }
 
 #[wasm_bindgen]
-pub fn wasm_diagnose_and_coach(response: &str, steps_joined: &str, spec_json: &str) -> String {
+pub fn wasm_verify_response(response: &str, steps_joined: &str, spec_json: &str) -> String {
+    verify_response_inner(response, steps_joined, spec_json, Lang::En)
+}
+
+#[wasm_bindgen]
+pub fn wasm_verify_response_lang(
+    response: &str,
+    steps_joined: &str,
+    spec_json: &str,
+    lang: &str,
+) -> String {
+    let lg = match parse_lang(lang) {
+        Ok(l) => l,
+        Err(e) => return err_json(&e),
+    };
+    verify_response_inner(response, steps_joined, spec_json, lg)
+}
+
+fn diagnose_and_coach_inner(
+    response: &str,
+    steps_joined: &str,
+    spec_json: &str,
+    lang: Lang,
+) -> String {
     let spec = match VerifierSpec::from_json_bytes(spec_json.as_bytes()) {
         Ok(s) => s,
         Err(e) => return err_json(e),
@@ -305,8 +392,27 @@ pub fn wasm_diagnose_and_coach(response: &str, steps_joined: &str, spec_json: &s
     } else {
         Some(steps.as_slice())
     };
-    let hint = diagnose_and_coach(response, step_opt, &spec);
+    let hint = diagnose_and_coach_lang(response, step_opt, &spec, lang);
     format!("{{\"ok\":true,\"hint\":{}}}", hint.to_json_string())
+}
+
+#[wasm_bindgen]
+pub fn wasm_diagnose_and_coach(response: &str, steps_joined: &str, spec_json: &str) -> String {
+    diagnose_and_coach_inner(response, steps_joined, spec_json, Lang::En)
+}
+
+#[wasm_bindgen]
+pub fn wasm_diagnose_and_coach_lang(
+    response: &str,
+    steps_joined: &str,
+    spec_json: &str,
+    lang: &str,
+) -> String {
+    let lg = match parse_lang(lang) {
+        Ok(l) => l,
+        Err(e) => return err_json(&e),
+    };
+    diagnose_and_coach_inner(response, steps_joined, spec_json, lg)
 }
 
 #[wasm_bindgen]
@@ -383,7 +489,13 @@ pub fn wasm_bench_verify(iterations: usize) -> String {
     let mut total_tokens = 0u64;
     for i in 0..n {
         let (resp, ref steps, ref spec) = cases[i % cases.len()];
-        let vr = verify_with_steps(resp.as_bytes(), steps.as_ref().map(|s| s.as_slice()), spec, &mut scratch);
+        let vr = verify_with_steps_lang(
+            resp.as_bytes(),
+            steps.as_ref().map(|s| s.as_slice()),
+            spec,
+            Lang::En,
+            &mut scratch,
+        );
         if vr.outcome_ok && vr.format_ok {
             passed += 1;
         }

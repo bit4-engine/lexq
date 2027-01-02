@@ -4,7 +4,7 @@
 **Target Repository:** `/Users/mapletechnologies/Desktop/big_projects/lexq` (standalone, decoupled from `qedx`)  
 **Companion Blueprint:** `docs/LEXQ_SPEC.md`
 
-> **Scope Note (Current Repo State):** This handbook covers the core 4-Pillar RLVR/SFT/Pretrain pipeline. The repository now spans **7 crates** (adding `lexq-wasm`), native bilingual **EN + TR** generation & verification (`lexq-core::tr_morph` + QID-aligned EN↔TR bridge), cross-topic lessons (`lesson-gen`), and the architecture-agnostic **`WorldEpisode` v1 / `.lxep` / Stage 2D** subsystem (`episode-*`, clean `fixtures/world_episode_stage2d_v1/` pack). See [WORLD_EPISODE_INTEGRATION_SPEC.md](WORLD_EPISODE_INTEGRATION_SPEC.md) and [MAYA_INTEGRATION_HANDOFF.md](MAYA_INTEGRATION_HANDOFF.md) for current integration contracts.
+> **Scope Note (Current Repo State):** This handbook covers the core 4-Pillar RLVR/SFT/Pretrain pipeline. The repository now spans **7 crates** (adding `lexq-wasm`), native bilingual **EN + TR** generation & verification (`lexq-core::tr_morph` + QID-aligned EN↔TR bridge), cross-topic lessons (`lesson-gen`), and the architecture-agnostic **`WorldEpisode` v1 / `.lxep` / Stage 2D** subsystem (`episode-*`, clean `fixtures/world_episode_stage2d_v2/` pack alongside frozen `world_episode_v1/` and `world_episode_stage2d_v1/`). See [WORLD_EPISODE_INTEGRATION_SPEC.md](WORLD_EPISODE_INTEGRATION_SPEC.md) and [MAYA_INTEGRATION_HANDOFF.md](MAYA_INTEGRATION_HANDOFF.md) for current integration contracts.
 
 This handbook is the single operational playbook for two distinct agent roles working with `lexq`:
 
@@ -35,10 +35,12 @@ lexq/
     ├── ingest/                 # lexq-ingest (#![forbid(unsafe_code)]): M2 Wiki/Wikidata + M3 WordNet/Kaikki/ConceptNet -> lexq_pack.bin
     ├── verify/                 # lexq-verify (#![forbid(unsafe_code)]): 11 VerifierSpec variants, zero-dep JSON, 3-axis PRM, GRPO, RLVR extractor
     ├── gen/                    # lexq-gen (#![forbid(unsafe_code)]): 4-pillar (18-family) factory, QuotaTracker (xxh3_64), .zst stream, filter, miner
-    ├── cli/                    # lexq-cli (#![forbid(unsafe_code)]): gen, lesson-gen, verify, prm, filter, audit, coach, eval-set, eval-score, ingest, pack-info, bench
+    ├── cli/                    # lexq-cli (#![forbid(unsafe_code)]): gen, lesson-gen, verify, prm, filter, audit, coach, eval-set, eval-score, ingest, pack-info, bench, episode-*
+    ├── wasm/                   # lexq-wasm: wasm-bindgen runtime (10 core exports + 3 additive *_lang exports)
     └── py/                     # lexq-py: cdylib + rlib C-ABI bridge (catch_unwind + pack cache) + Python ctypes wrapper
         └── python/lexq/
-            ├── __init__.py     # Core ctypes bindings & high-level API
+            ├── __init__.py     # Core ctypes bindings, _raise_if_cabi_error, EpisodeShard, & high-level API
+            ├── tutor.py        # MasteryExamSession, TutorRewardConfig, TurnOutcome, DistillRecord
             └── rlvr.py         # RLVRCurriculumLoop & RolloutItem helpers
 ```
 
@@ -366,7 +368,7 @@ When `--domain mixed` is active:
   --mode pretrain \
   --curriculum balanced
 
-# 5. Pure Synthetic Pretraining (P-Stage 0..4, Train/Eval Split Isolation & Audit)
+# 5. Pure Synthetic Pretraining (P-Stage 0..4, Train/Eval Split Isolation & Post-Stream Audit)
 ./target/release/lexq-cli gen \
   --pack ./data/lexq_pack.bin \
   --domain mixed \
@@ -374,6 +376,8 @@ When `--domain mixed` is active:
   --mode pretrain \
   --curriculum stage0 \
   --split train \
+  --lang en \
+  --audit \
   --out-dir ./data/lexq_pretrain_s0 \
   --target-tokens 50000000 \
   --shard-tokens 25000000 \
@@ -381,16 +385,33 @@ When `--domain mixed` is active:
 
 ./target/release/lexq-cli audit --input ./data/lexq_pretrain_s0/shard_00000.txt.zst --mode pretrain
 
-# 6. Disjoint Held-Out OOD Eval Set & Quantitative Scoring
+# 6. Cross-Topic Curriculum Lessons (EN + TR with QID-aligned --bridge-pack)
+./target/release/lexq-cli lesson-gen \
+  --pack ./data/lexq_pack_tr.bin \
+  --bridge-pack ./data/lexq_pack.bin \
+  --lang tr \
+  --split train \
+  --out-dir ./data/lexq_lessons_tr_en \
+  --target-tokens 5000000
+
+# 7. Disjoint Held-Out OOD Eval Set & Quantitative Scoring (--lang en|tr)
 ./target/release/lexq-cli eval-set \
   --pack ./data/lexq_pack.bin \
   --domain mixed \
   --per-family 15 \
   --split eval \
+  --lang en \
   --exclude-fps ./data/lexq_pretrain_s0/shard_00000.verify.jsonl.zst \
   --out ./data/lexq_eval_ood.jsonl
-./target/release/lexq-cli audit --input ./data/lexq_eval_ood.jsonl
-./target/release/lexq-cli eval-score --eval-set ./data/lexq_eval_ood.jsonl --preds ./data/preds.jsonl
+./target/release/lexq-cli audit --input ./data/lexq_eval_ood.jsonl --lang en
+./target/release/lexq-cli eval-score --eval-set ./data/lexq_eval_ood.jsonl --preds ./data/preds.jsonl --lang en
+
+# 8. Stage 2D v2 Curriculum Episodes (--depths validated in 1..=48)
+./target/release/lexq-cli episode-curriculum \
+  --count 200 --depths 2,4,6 --distractors 2 \
+  --opening-diversity --multiword-rate 0.45 --entity-overlap-rate 0.15 --query-diversity \
+  --bitemporal-rate 0.25 --external-report-rate 0.25 --evidential-rate 0.30 \
+  --anti-recency --order-perm --equifinal --out-dir ./data/curr
 ```
 
 ### 4.5 JSONL & Extended `manifest.json` Schemas
@@ -537,24 +558,38 @@ Use `lexq-cli filter` to deterministically verify and score external `.jsonl` or
 
 ## 6. RLVR, 3-Axis PRM & Online Hard-Example Mining (`lexq-py`)
 
-### 6.1 Complete Python API & C-ABI `ctypes` Summary
+### 6.1 Complete Python API, C-ABI `ctypes` & WASM Summary
 
-All C-ABI functions in `crates/py/src/lib.rs` wrap execution in `std::panic::catch_unwind`, return UTF-8 JSON/JSONL strings freed via `lexq_free_str`, and share a process-local `OnceLock<Mutex<HashMap<PathBuf, Arc<KnowledgePack>>>>` cache so RLVR training loops never re-mmap or re-verify `lexq_pack.bin`.
+All C-ABI functions in `crates/py/src/lib.rs` wrap execution in `std::panic::catch_unwind`, return UTF-8 JSON/JSONL strings freed via `lexq_free_str`, and share a process-local `OnceLock<Mutex<HashMap<PackCacheKey, (Arc<KnowledgePack>, Arc<PackGenIndex>)>>>` cache (recovering cleanly from poisoned mutexes via `.unwrap_or_else(|e| e.into_inner())`) so RLVR training loops never re-mmap or re-verify `lexq_pack.bin`.
 
-| Python API (`crates/py/python/lexq`) | Underlying C-ABI Signature (`crates/py/src/lib.rs`) | NULL / Default Behavior & Return |
+Every high-level Python wrapper calls `_raise_if_cabi_error` (raising `ValueError` on invalid specs/args/corrupt payloads or `RuntimeError` on `UnsupportedInMilestone`, FFI panics, or I/O errors) rather than returning raw `{"error": ...}` dicts. All language-aware Python functions accept `lang: str = "en"`.
+
+| Python API (`crates/py/python/lexq`) | Underlying C-ABI Symbol (`crates/py/src/lib.rs`) | NULL / Default Behavior & Return |
 | :--- | :--- | :--- |
-| `verify_response(response: str, spec: dict \| str) -> dict` | `lexq_verify_response(response: *const c_char, spec_json: *const c_char) -> *mut c_char` | Returns `VerifyResult` JSON `{outcome_ok, prm_score, format_ok, error_kind, first_error_step}`. |
-| `verify_batch(items: list[dict]) -> list[dict]` | `lexq_verify_batch_jsonl(items_jsonl: *const c_char) -> *mut c_char` | Each line `{"response":str,"verifier_spec":{...},"steps":[str]?}`; Rayon parallel `verify_bytes`, returns `[VerifyResult, ...]`. |
-| `score_prm(steps: list[str], spec: dict \| str \| None = None) -> dict` | `lexq_score_prm_json(steps_joined: *const c_char, spec_json: *const c_char) -> *mut c_char` | `steps_joined` joined by `" \|\| "`; `spec_json == NULL` uses structural checks; returns `{first_error_step, overall_score, steps}`. |
-| `compute_grpo_reward(response: str, spec: dict \| str, steps: list[str] \| None = None) -> dict` | `lexq_compute_grpo_reward_json(response: *const c_char, spec_json: *const c_char, steps_joined: *const c_char) -> *mut c_char` | `steps_joined == NULL` treated as `""` (`steps = []`); returns `{reward, outcome_ok, format_ok, prm_score, first_error_step, error_kind}`. |
-| `generate_samples(count=32, seed=42, shard_id=0, domain="mixed", mode="pretrain", pack_path=None) -> list[dict]` | `lexq_generate_jsonl(seed: u64, shard_id: u32, count: usize, domain: *const c_char, mode: *const c_char, pack_path: *const c_char) -> *mut c_char` | NULL defaults: `"mixed"`, `"pretrain"`, `None` (M1 Pillar 1); returns parsed `list[dict]`. |
-| `generate_stream(out_dir, target_tokens=10_000_000, shard_tokens=5_000_000, seed=42, start_shard_id=0, domain="mixed", format="textbook", mode="pretrain", curriculum="balanced", compress="zstd", pack_path=None) -> dict` | `lexq_generate_stream_json(out_dir: *const c_char, seed: u64, start_shard_id: u32, target_tokens: u64, shard_tokens: u64, domain: *const c_char, format: *const c_char, mode: *const c_char, curriculum: *const c_char, compress: *const c_char, pack_path: *const c_char) -> *mut c_char` | NULL defaults: `"mixed"`, `"textbook"`, `"pretrain"`, `"balanced"`, `"zstd"`, `None`; returns `StreamManifest` dict. |
-| `mine_hard_examples(failed_rules=None, failed_domains=None, count=32, seed=42, shard_id=0, pack_path=None) -> list[dict]` | `lexq_mine_hard_jsonl(seed: u64, shard_id: u32, count: usize, failed_rules_csv: *const c_char, failed_domains_csv: *const c_char, pack_path: *const c_char) -> *mut c_char` | NULL defaults: `""`, `""`, `None`; forces `rlvr` mode; returns `list[dict]`. |
-| `filter_dataset(input_path, out_pass, out_reject=None, min_prm=0.85, reject_first_error=True, max_records=None, pack_path=None) -> dict` | `lexq_filter_dataset_json(input_path: *const c_char, out_pass: *const c_char, out_reject: *const c_char, min_prm: f64, reject_first_error: i32, max_records: usize, pack_path: *const c_char) -> *mut c_char` | NULL/0 defaults: `out_reject=None`, `max_records=0 -> None`, `pack_path=None`. **In M1**, returns `UnsupportedInMilestone` (`milestone_required: 2`). |
-| `pack_info(pack_path: str) -> dict` | `lexq_pack_info_json(pack_path: *const c_char) -> *mut c_char` | Returns `PackHeader` + section stats. **In M1**, returns `UnsupportedInMilestone` (`milestone_required: 2`). |
+| `verify_response(response: str, spec: dict \| str, lang: str = "en") -> dict` | `lexq_verify_response_lang` (`lexq_verify_response`) | Returns `VerifyResult` JSON `{outcome_ok, prm_score, format_ok, error_kind, first_error_step}`. |
+| `verify_batch(items: list[dict], lang: str = "en") -> list[dict]` | `lexq_verify_batch_jsonl_lang` (`lexq_verify_batch_jsonl`) | Each line `{"response":str,"verifier_spec":{...},"steps":[str]?,"lang":str?}`; Rayon parallel `verify_with_steps_lang`, returns `[VerifyResult, ...]`. |
+| `score_prm(steps: list[str], spec: dict \| str \| None = None, lang: str = "en") -> dict` | `lexq_score_prm_lang_json` (`lexq_score_prm_json`) | Accepts JSON array or `" \|\| "` string (`steps == None` / `NULL` -> `""`); `spec == None` uses structural checks; returns `{first_error_step, overall_score, steps}`. |
+| `compute_grpo_reward(response: str, spec: dict \| str, steps: list[str] \| None = None, lang: str = "en") -> dict` | `lexq_compute_grpo_reward_lang_json` (`lexq_compute_grpo_reward_json`) | `steps == None` treated as `""` (`steps = []`); returns `{reward, outcome_ok, format_ok, prm_score, first_error_step, error_kind}`. For direct-output `ConstraintBundle` / `StrictJsonSchema`, empty `steps` yields `prm_score = 1.0` when `outcome_ok && format_ok`. |
+| `audit_dataset(input_path: str, mode: str \| None = None, verify_manifest: str \| None = None, max_records: int \| None = None, lang: str = "en") -> dict` | `lexq_audit_dataset_lang_json` (`lexq_audit_dataset_json`) | Audits `.jsonl[.zst]`, `.txt[.zst]`, or `.chatml[.zst]` shards (plus optional `.verify.jsonl[.zst]` manifest); returns `AuditReport`. |
+| `filter_dataset(input_path, out_pass, out_reject=None, min_prm=0.85, reject_first_error=True, max_records=None, pack_path=None, lang="en") -> dict` | `lexq_filter_dataset_lang_json` (`lexq_filter_dataset_json`) | Active Layer-B verifier + PRM gate (validates `pack_path` via `KnowledgePack::open` if provided); NULL/0 defaults: `out_reject=None`, `max_records=0 -> None`, `pack_path=None`; returns `FilterReport`. |
+| `pack_info(pack_path: str) -> dict` | `lexq_pack_info_json` | Active `PackHeader` + section stats JSON (`entity_count`, `claim_count`, `wiki_doc_count`, etc.). |
+| `prompt_fingerprint(prompt: str) -> int` | `lexq_prompt_fingerprint` | Returns 64-bit `xxh3_64` normalized prompt fingerprint. |
+| `diagnose_and_coach(response: str, spec: dict \| str, steps: list[str] \| None = None, lang: str = "en") -> dict` | `lexq_diagnose_and_coach_lang_json` (`lexq_diagnose_and_coach_json`) | Returns zero-token-leak `CoachHint` JSON (`needs_coaching`, `error_kind`, `first_error_step`, `coach_prompt`, `answer_leaked`). |
+| `generate_drill(family, tier=3, count=6, seed=42, shard_id=0, mode="rlvr", exclude_fps=None, pack_path=None, lang="en") -> list[dict]` | `lexq_generate_drill_jsonl_lang` (`lexq_generate_drill_jsonl`) | Generates targeted unseen drill items excluding `exclude_fps`; returns `list[dict]`. |
+| `mine_hard_examples(failed_rules=None, failed_domains=None, count=32, seed=42, shard_id=0, pack_path=None, lang="en") -> list[dict]` | `lexq_mine_hard_jsonl_lang` (`lexq_mine_hard_jsonl`) | Forces `rlvr` mode; returns `list[dict]`. |
+| `generate_samples(count=32, seed=42, shard_id=0, domain="mixed", mode="pretrain", pack_path=None, curriculum="balanced", tiers=None, families=None, split="all", lang="en") -> list[dict]` | `lexq_generate_jsonl_v3` (`lexq_generate_jsonl[_ex\|_v2]`) | Returns parsed `list[dict]` (`SyntheticSample`). |
+| `generate_stream(out_dir, target_tokens=10_000_000, shard_tokens=5_000_000, seed=42, start_shard_id=0, domain="mixed", format="textbook", mode="pretrain", curriculum="balanced", compress="zstd", pack_path=None, tiers=None, families=None, split="all", lang="en") -> dict` | `lexq_generate_stream_json_v3` (`lexq_generate_stream_json[_ex\|_v2]`) | Streams `O(1)` RAM shards + `manifest.json`; returns `StreamManifest` dict. |
+| `generate_lessons(pack_path, count=8, seed=2026, shard_id=0, split="all", core_first=True, lang="en", bridge_pack_path=None) -> list[dict]` | `lexq_generate_lessons_jsonl_v2` (`lexq_generate_lessons_jsonl`) | Generates 512–1024-token cross-topic lessons (with optional EN↔TR `bridge_pack_path`); returns `list[dict]`. |
+| `generate_lesson_stream(out_dir, pack_path, target_tokens=1_000_000, shard_tokens=1_000_000, seed=2026, start_shard_id=0, split="all", core_first=True, compress="zstd", lang="en", bridge_pack_path=None) -> dict` | `lexq_generate_lesson_stream_json_v2` (`lexq_generate_lesson_stream_json`) | Streams lesson shards + companion `.verify.jsonl[.zst]` manifests; returns `StreamManifest` dict. |
+| `open_episode_shard(path)` -> `EpisodeShard` | `lexq_decode_episode_bin_json` | Zero-copy `mmap` + `memoryview` reader with strict `.lxep` v1 validation (`schema_version == 1`, `index_offset == 64`, `payload_offset == 64 + ep_count * 40`, `payload_offset + payload_len == len(view)`, record bounds checks, and exceptions on corrupt records in `__getitem__`). |
+| `generate_episodes(...)` / `write_episode_shard(...)` | `lexq_generate_episodes_jsonl` / `lexq_write_episodes_lxep` | Generates `WorldEpisode` v1 JSONL batches or writes `.lxep` binary shards. |
+| `generate_curriculum_episodes(spec: dict)` | `lexq_generate_curriculum_episodes_jsonl` | Runs Stage 2D `CurriculumSpec` generator; returns `(episodes, report)`. |
+| `audit_episode(episode)` / `verify_semantic_state(...)` / `score_twin_probe(orig_ok, variants)` | `lexq_audit_episode_json` / `lexq_verify_semantic_iso_json` / `lexq_score_twin_probe_json` | Structural/span audit, anchored semantic-state isomorphism, and strict Twin Probe scoring. |
 | *(Internal FFI cleanup)* | `lexq_free_str(ptr: *mut c_char)` | Frees C string allocated by `lexq-py`. |
 
-`crates/py/python/lexq/rlvr.py` additionally provides `RolloutItem` and `RLVRCurriculumLoop` for tracking per-tag failure counts and invoking `mine_hard_examples` automatically every RLVR step/epoch.
+`crates/py/python/lexq/tutor.py` provides `MasteryExamSession(..., lang="en")`, `TutorRewardConfig`, `TurnOutcome`, and `DistillRecord` (with direct-output `ConstraintBundle` / `StrictJsonSchema` exemption via `spec.get("kind")`, `FAILED_NO_DRILLS` guard, and `distill_records` staged until `PASSED_MASTERY` / `PASSED_CLEAN`). `crates/py/python/lexq/rlvr.py` provides `RolloutItem` and `RLVRCurriculumLoop(..., lang="en")` for tracking per-tag failure counts and invoking `mine_hard_examples` automatically every RLVR step/epoch.
+
+In `crates/wasm/src/lib.rs`, `lexq-wasm` preserves all 10 core browser exports and exposes 3 additive multilingual exports: `wasm_generate_drill_lang`, `wasm_verify_response_lang`, and `wasm_diagnose_and_coach_lang`.
 
 ### 6.2 `VerifierSpec` Wire Variants (All 11) & `LexqErrorKind` (All 17)
 
@@ -576,10 +611,11 @@ Every `VerifierSpec` JSON object uses `{"kind": "<Variant>", ...}` parsed by `le
 
 **CLI Spot-Verification (`lexq-cli verify` & `lexq-cli prm`):**
 ```bash
-# Verify a single response against a VerifierSpec JSON (or batch via --jsonl <path>)
+# Verify a single response against a VerifierSpec JSON (with optional --steps and --lang en|tr, or batch via --jsonl)
 ./target/release/lexq-cli verify \
   --spec-json '{"kind":"ExactLabel","expected":"Lyon","allowed_labels":["Paris","Lyon"],"case_sensitive":false}' \
-  --response "not Paris, it is Lyon"
+  --response "not Paris, it is Lyon" \
+  --lang en
 
 # Score multi-step checkpoints via 3-axis PRM
 ./target/release/lexq-cli prm "Constraint: B is after A -> [A, B]. || Constraint: C is after B -> [A, B, C]." \
@@ -765,7 +801,7 @@ Because `lexq` teaches crisp `0-KV` symbolic state tracking, linguistic monotoni
 | `error_kind = "ParametricLeak"` on `NotMentioned` / `AbstentionCheck` | Model cited a passage span on `NotMentioned` or leaked memorized entity facts from `forbidden_leak_terms` | Increase sampling weight for `rag_claim_verify` and `rag_extractive_qa` in `mine_hard_examples`; ensure full `response` (not just tail) is passed to `verify_response` / `compute_grpo_reward`. |
 | `error_kind = "SpanTooLong"` on `NliWithSpan` | Model copied whole passage (`> 220` chars or `> 0.45` ratio, or `> 1` sentence on `< 160` char passages) | Do **not** raise `max_passage_ratio`; reinforce minimal verbatim clause spans in SFT (`--mode rlvr`) and mine `rag_claim_verify`. |
 | `ExactMismatch` on `"not Paris, it is Lyon"` vs `"not Paris"` | Model output includes contrastive negation | Confirm `lexq-verify` is up to date: `"not Paris, it is Lyon"` and `"Lyon, not Paris"` extract `"Lyon"`; pure `"not Paris"` correctly fails as `ExactMismatch`. |
-| Model drops reasoning steps to game GRPO | Trainer defaulted `prm_score = 1.0` when `len(steps) < 2` or counted `NoProgress` lines | Use `lexq.compute_grpo_reward` directly (`< 2` steps -> `prm_score = 0.0`, `NoProgress` -> `0.0`, wrong-answer cap `min(0.15, 0.20 * effective_prm)`). |
+| Model drops reasoning steps to game GRPO | Trainer defaulted `prm_score = 1.0` when `len(steps) < 2` or counted `NoProgress` lines | Use `lexq.compute_grpo_reward` directly (`< 2` steps -> `prm_score = 0.0` except direct-output `ConstraintBundle`/`StrictJsonSchema`, `NoProgress` -> `0.0`, wrong-answer cap `min(0.02, 0.02 * effective_prm)`). |
 | `manifest.json` reports `stopped_early: true` (`all_families_frozen` or `global_reject_limit`) | Small finite entity/wiki pool exhausted (`>= 500` consecutive rejects/family or `5,000` global) | Expected safe termination (never loops forever or duplicates prompts). Increase dump coverage in `lexq_pack.bin`, increase `--shard`, or lower `--target-tokens` for that finite slice. |
 | `{"error":"UnsupportedInMilestone","milestone_required":2}` or CLI exit code `2` | Calling M2/M3 `filter_dataset`, `pack_info`, or `--domain ling/world/rag` on a Milestone 1 build | Verify current milestone gate first; build M2/M3 only after passing all preceding milestone exit gates (§2). |
 | `PackError::ChecksumMismatch` / `AlignmentMismatch` / `OverlappingSections` | Corrupted, truncated, non-atomic, or incompatible `lexq_pack.bin` | Rebuild pack via `lexq-cli ingest` (writes `lexq_pack.bin.tmp` and atomically renames); inspect with `lexq-cli pack-info`. |

@@ -13,7 +13,11 @@ use lexq_core::{
     WorldEpisode, decode_episode_bin, prompt_fingerprint, write_lxep_file,
 };
 use lexq_gen::curriculum::{CurriculumSpec, generate_curriculum_episodes};
-use lexq_gen::miner::mine_hard_examples_with_pack_and_index;
+use lexq_gen::filter::filter_dataset_lang;
+use lexq_gen::miner::{
+    generate_drill_with_index_lang, mine_hard_examples_with_pack_and_index,
+    mine_hard_examples_with_pack_and_index_lang,
+};
 use lexq_gen::{
     AuditConfig, DrillConfig, EpisodeFamily, EpisodeGenConfig, FilterConfig, GenerateConfig,
     LessonConfig, MineConfig, PackGenIndex, audit_dataset_with_mode, audit_dataset_with_mode_lang,
@@ -60,14 +64,16 @@ fn get_cached_pack_and_index_for_split(
 ) -> Result<CachedPackEntry, PackError> {
     let key = pack_cache_key(path, split)?;
     let cache = PACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(&key)
     {
-        return Ok((Arc::clone(&entry.0), Arc::clone(&entry.1)));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            return Ok((Arc::clone(&entry.0), Arc::clone(&entry.1)));
+        }
     }
     let loaded = Arc::new(KnowledgePack::open(path)?);
     let idx = Arc::new(PackGenIndex::build_with_split(&loaded, split));
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 12 {
             guard.clear();
         }
@@ -1345,11 +1351,10 @@ pub unsafe extern "C" fn lexq_score_prm_lang_json(
     lang: *const c_char,
 ) -> *mut c_char {
     run_ffi(|| {
-        let Some(sj_steps) = (match unsafe { opt_c_str(steps_json) } {
-            Ok(v) => v,
+        let joined = match unsafe { opt_c_str(steps_json) } {
+            Ok(Some(s)) => s,
+            Ok(None) => "",
             Err(e) => return err_json(&e),
-        }) else {
-            return err_json("steps_json pointer is NULL");
         };
         let lang_str = match unsafe { opt_c_str(lang) } {
             Ok(Some(s)) if !s.trim().is_empty() => s,
@@ -1359,20 +1364,6 @@ pub unsafe extern "C" fn lexq_score_prm_lang_json(
         let Some(lg) = Lang::parse(lang_str) else {
             return err_json("invalid lang (expected en|tr)");
         };
-        let val = match parse_json_bytes(sj_steps.as_bytes()) {
-            Ok(v) => v,
-            Err(e) => return err_json(&format!("invalid steps_json: {e}")),
-        };
-        let Some(arr) = val.as_array() else {
-            return err_json("steps_json must be an array of strings");
-        };
-        let mut steps = Vec::with_capacity(arr.len());
-        for it in arr {
-            let Some(s) = it.as_str() else {
-                return err_json("steps_json elements must be strings");
-            };
-            steps.push(s);
-        }
         let spec = match unsafe { opt_c_str(spec_json) } {
             Ok(Some(raw)) if !raw.trim().is_empty() => match VerifierSpec::from_json_bytes(raw.as_bytes()) {
                 Ok(sp) => Some(sp),
@@ -1381,6 +1372,8 @@ pub unsafe extern "C" fn lexq_score_prm_lang_json(
             Ok(_) => None,
             Err(e) => return err_json(&e),
         };
+        let owned_steps = parse_steps_input(joined);
+        let steps: Vec<&str> = owned_steps.iter().map(String::as_str).collect();
         score_lexq_steps_lang(&steps, spec.as_ref(), lg).to_json_string()
     })
 }
@@ -1420,44 +1413,63 @@ pub unsafe extern "C" fn lexq_compute_grpo_reward_lang_json(
             Ok(s) => s,
             Err(e) => return err_json(&format!("invalid spec_json: {e}")),
         };
-        let step_owned: Vec<String> = match unsafe { opt_c_str(steps_json) } {
-            Ok(Some(raw)) if !raw.trim().is_empty() => match parse_json_bytes(raw.as_bytes()) {
-                Ok(v) => match v.as_array() {
-                    Some(arr) => arr
-                        .iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect(),
-                    None => return err_json("steps_json must be array"),
-                },
-                Err(e) => return err_json(&format!("invalid steps_json: {e}")),
-            },
-            Ok(_) => Vec::new(),
+        let joined = match unsafe { opt_c_str(steps_json) } {
+            Ok(Some(s)) => s,
+            Ok(None) => "",
             Err(e) => return err_json(&e),
         };
+        let step_owned = parse_steps_input(joined);
         let step_refs: Vec<&str> = step_owned.iter().map(String::as_str).collect();
         let step_opt = (!step_refs.is_empty()).then_some(step_refs.as_slice());
         let mut scratch = VerifyScratch::new();
         let vr = verify_with_steps_lang(resp.as_bytes(), step_opt, &spec, lg, &mut scratch);
-        let prm = score_lexq_steps_lang(&step_refs, Some(&spec), lg);
-        let reward = compute_grpo_reward_for_spec(
-            &vr,
-            &spec,
-            &step_refs,
-            &prm.steps,
-            prm.overall_score,
-        );
-        let eff_prm = if spec.is_direct_output() && vr.outcome_ok && vr.format_ok && step_refs.is_empty() {
-            1.0
+
+        let (reward, eff_prm, first_err, err_kind) = if !vr.format_ok {
+            (0.0, 0.0, vr.first_error_step, vr.error_kind)
+        } else if step_refs.len() >= 2 {
+            let prm = score_lexq_steps_lang(&step_refs, Some(&spec), lg);
+            let has_real_progress = prm.steps.iter().any(|s| {
+                s.soundness >= 0.5 && s.progress > 0.2 && s.error_kind != LexqErrorKind::NoProgress
+            });
+            let ep = if has_real_progress {
+                prm.overall_score
+            } else {
+                0.0
+            };
+            let rew = compute_grpo_reward_for_spec(&vr, &spec, &step_refs, &prm.steps, prm.overall_score);
+            let ek = if let Some(idx) = prm.first_error_step {
+                prm.steps
+                    .get(idx)
+                    .map(|s| s.error_kind)
+                    .unwrap_or(vr.error_kind)
+            } else {
+                vr.error_kind
+            };
+            (rew, ep, prm.first_error_step, ek)
         } else {
-            prm.overall_score
+            let rew = compute_grpo_reward_for_spec(&vr, &spec, &step_refs, &[], 0.0);
+            let ep = if spec.is_direct_output() && vr.outcome_ok && step_refs.is_empty() {
+                1.0
+            } else {
+                0.0
+            };
+            (rew, ep, vr.first_error_step, vr.error_kind)
         };
-        let mut out = String::with_capacity(256);
+
+        let mut out = String::with_capacity(192);
         let _ = write!(
             out,
-            "{{\"reward\":{reward:.6},\"outcome_ok\":{},\"format_ok\":{},\"prm_score\":{eff_prm:.6},\"error_kind\":",
+            "{{\"reward\":{reward:.6},\"outcome_ok\":{},\"format_ok\":{},\"prm_score\":{eff_prm:.4},\"first_error_step\":",
             vr.outcome_ok, vr.format_ok
         );
-        write_json_str(&mut out, vr.error_kind.as_str());
+        match first_err {
+            Some(idx) => {
+                let _ = write!(out, "{idx}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"error_kind\":");
+        write_json_str(&mut out, err_kind.as_str());
         out.push('}');
         out
     })
@@ -1498,20 +1510,12 @@ pub unsafe extern "C" fn lexq_diagnose_and_coach_lang_json(
             Ok(s) => s,
             Err(e) => return err_json(&format!("invalid spec_json: {e}")),
         };
-        let step_owned: Vec<String> = match unsafe { opt_c_str(steps_json) } {
-            Ok(Some(raw)) if !raw.trim().is_empty() => match parse_json_bytes(raw.as_bytes()) {
-                Ok(v) => match v.as_array() {
-                    Some(arr) => arr
-                        .iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect(),
-                    None => return err_json("steps_json must be array"),
-                },
-                Err(e) => return err_json(&format!("invalid steps_json: {e}")),
-            },
-            Ok(_) => Vec::new(),
+        let joined = match unsafe { opt_c_str(steps_json) } {
+            Ok(Some(s)) => s,
+            Ok(None) => "",
             Err(e) => return err_json(&e),
         };
+        let step_owned = parse_steps_input(joined);
         let step_refs: Vec<&str> = step_owned.iter().map(String::as_str).collect();
         diagnose_and_coach_lang(
             resp,
@@ -1520,6 +1524,320 @@ pub unsafe extern "C" fn lexq_diagnose_and_coach_lang_json(
             lg,
         )
         .to_json_string()
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_verify_batch_jsonl_lang(
+    items_jsonl: *const c_char,
+    lang: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(raw) = (match unsafe { opt_c_str(items_jsonl) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("items_jsonl pointer is NULL");
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(default_lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+
+        let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let results: Vec<Result<String, String>> = lines
+            .par_iter()
+            .map_init(VerifyScratch::new, |scratch, line| {
+                let val = parse_json_bytes(line.as_bytes()).map_err(|e| e.to_owned())?;
+                let resp = val
+                    .get("response")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing response field".to_owned())?;
+                let spec_val = val
+                    .get("verifier_spec")
+                    .ok_or_else(|| "missing verifier_spec field".to_owned())?;
+                let spec = VerifierSpec::from_json_val(spec_val).map_err(|e| e.to_owned())?;
+                let item_lg = match val.get("lang").and_then(|v| v.as_str()) {
+                    Some(s) if !s.trim().is_empty() => {
+                        Lang::parse(s).ok_or_else(|| "invalid lang (expected en|tr)".to_owned())?
+                    }
+                    _ => default_lg,
+                };
+                let steps: Option<Vec<&str>> = val
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect());
+                let vr = verify_with_steps_lang(
+                    resp.as_bytes(),
+                    steps.as_deref(),
+                    &spec,
+                    item_lg,
+                    scratch,
+                );
+                Ok(vr.to_json_string())
+            })
+            .collect();
+
+        let mut out = String::with_capacity(lines.len() * 112 + 2);
+        out.push('[');
+        for (i, item) in results.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            match item {
+                Ok(j) => out.push_str(&j),
+                Err(e) => out.push_str(&err_json(&e)),
+            }
+        }
+        out.push(']');
+        out
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_mine_hard_jsonl_lang(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    failed_rules_csv: *const c_char,
+    failed_domains_csv: *const c_char,
+    lang: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let rules = match unsafe { opt_c_str(failed_rules_csv) } {
+            Ok(Some(s)) => s.to_owned(),
+            Ok(None) => String::new(),
+            Err(e) => return err_json(&e),
+        };
+        let doms = match unsafe { opt_c_str(failed_domains_csv) } {
+            Ok(Some(s)) => s.to_owned(),
+            Ok(None) => String::new(),
+            Err(e) => return err_json(&e),
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let ppath = match unsafe { opt_c_str(pack_path) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+
+        let cached = match &ppath {
+            Some(p) => match get_cached_pack_and_index(p) {
+                Ok(entry) => Some(entry),
+                Err(e) => return pack_err_json(e),
+            },
+            None => None,
+        };
+
+        let cfg = MineConfig {
+            seed,
+            shard_id,
+            count,
+            failed_rules_csv: rules,
+            failed_domains_csv: doms,
+            pack_path: ppath,
+        };
+
+        let p_ref = cached.as_ref().map(|e| e.0.as_ref());
+        let i_ref = cached.as_ref().map(|e| e.1.as_ref());
+        match mine_hard_examples_with_pack_and_index_lang(&cfg, p_ref, i_ref, lg) {
+            Ok(samples) => {
+                let mut out = String::with_capacity(samples.len() * 512);
+                for (i, s) in samples.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    s.write_jsonl(&mut out);
+                }
+                out
+            }
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_filter_dataset_lang_json(
+    input_path: *const c_char,
+    out_pass: *const c_char,
+    out_reject: *const c_char,
+    min_prm: f64,
+    reject_first_error: i32,
+    max_records: usize,
+    lang: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(inp) = (match unsafe { opt_c_str(input_path) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("input_path pointer is NULL");
+        };
+        let Some(passp) = (match unsafe { opt_c_str(out_pass) } {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("out_pass pointer is NULL");
+        };
+        let rejp = match unsafe { opt_c_str(out_reject) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let ppath = match unsafe { opt_c_str(pack_path) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+
+        let cfg = FilterConfig {
+            input_path: PathBuf::from(inp),
+            out_pass_path: PathBuf::from(passp),
+            out_reject_path: rejp,
+            min_prm,
+            reject_first_error: reject_first_error != 0,
+            max_records: if max_records == 0 {
+                None
+            } else {
+                Some(max_records)
+            },
+            pack_path: ppath,
+        };
+
+        match filter_dataset_lang(&cfg, lg) {
+            Ok(report) => report.to_json_string(),
+            Err(e) => pack_err_json(e),
+        }
+    })
+}
+
+/// # Safety
+/// Callers must pass valid NUL-terminated C strings (or NULL) and free the returned pointer with `lexq_free_str`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lexq_generate_drill_jsonl_lang(
+    seed: u64,
+    shard_id: u32,
+    count: usize,
+    family: *const c_char,
+    tier: u8,
+    mode: *const c_char,
+    exclude_fps_csv: *const c_char,
+    lang: *const c_char,
+    pack_path: *const c_char,
+) -> *mut c_char {
+    run_ffi(|| {
+        let Some(fam_s) = (match unsafe { opt_c_str(family) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        }) else {
+            return err_json("family pointer is NULL or empty");
+        };
+        let Some(fam) = FamilyId::parse(fam_s) else {
+            return err_json("invalid family");
+        };
+        let Some(t) = DifficultyTier::from_u8(tier) else {
+            return err_json("invalid difficulty tier (expected 1..=5)");
+        };
+        let mode_str = match unsafe { opt_c_str(mode) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "rlvr",
+            Err(e) => return err_json(&e),
+        };
+        let Some(m) = GenMode::parse(mode_str) else {
+            return err_json("invalid mode");
+        };
+        let ex_csv = match unsafe { opt_c_str(exclude_fps_csv) } {
+            Ok(Some(s)) => s,
+            Ok(None) => "",
+            Err(e) => return err_json(&e),
+        };
+        let exclude_prompt_fps: Vec<u64> = ex_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+
+        let lang_str = match unsafe { opt_c_str(lang) } {
+            Ok(Some(s)) if !s.trim().is_empty() => s,
+            Ok(_) => "en",
+            Err(e) => return err_json(&e),
+        };
+        let Some(lg) = Lang::parse(lang_str) else {
+            return err_json("invalid lang (expected en|tr)");
+        };
+        let ppath = match unsafe { opt_c_str(pack_path) } {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        };
+
+        let cached = match &ppath {
+            Some(p) => match get_cached_pack_and_index(p) {
+                Ok(entry) => Some(entry),
+                Err(e) => return pack_err_json(e),
+            },
+            None => None,
+        };
+
+        let cfg = DrillConfig {
+            family: fam,
+            tier: t,
+            count,
+            seed,
+            shard_id,
+            mode: m,
+            exclude_prompt_fps,
+            pack_path: ppath,
+        };
+        let p_ref = cached.as_ref().map(|e| e.0.as_ref());
+        let i_ref = cached.as_ref().map(|e| e.1.as_ref());
+
+        match generate_drill_with_index_lang(&cfg, p_ref, i_ref, lg) {
+            Ok(samples) => {
+                let mut out = String::with_capacity(samples.len() * 512);
+                for (i, s) in samples.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    s.write_jsonl(&mut out);
+                }
+                out
+            }
+            Err(e) => pack_err_json(e),
+        }
     })
 }
 

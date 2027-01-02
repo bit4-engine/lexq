@@ -130,30 +130,108 @@ fn map_tr_nli_label(raw: &str) -> Option<NliLabel> {
     }
 }
 
+fn find_ci_tr_after_local<'a>(haystack: &'a str, needle_lower: &str) -> Option<&'a str> {
+    if needle_lower.is_empty() {
+        return Some(haystack);
+    }
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut i = 0usize;
+    while i < hay_chars.len() {
+        let mut h_idx = i;
+        let mut n_idx = 0usize;
+        while n_idx < needle_chars.len() && h_idx < hay_chars.len() {
+            let hc = tr_char_lower_local(hay_chars[h_idx].1);
+            if hc != needle_chars[n_idx] {
+                break;
+            }
+            h_idx += 1;
+            n_idx += 1;
+        }
+        if n_idx == needle_chars.len() {
+            let end_byte = hay_chars
+                .get(h_idx)
+                .map(|&(b, _)| b)
+                .unwrap_or(haystack.len());
+            return Some(&haystack[end_byte..]);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn rewrite_tr_response_lines(resp: &str, spec: &VerifierSpec) -> String {
     let mut lines = Vec::new();
     for line in resp.lines() {
         let l = line.trim();
+        if matches!(spec, VerifierSpec::NliWithSpan { .. })
+            && let Some((left_raw, right_raw)) = l.split_once('|')
+        {
+            let mut left_t = left_raw.trim();
+            for p in ["son karar:", "karar:", "final verdict:", "verdict:"] {
+                if let Some(after) = starts_with_ci_tr(left_t, p) {
+                    left_t = after.trim();
+                    break;
+                }
+            }
+            let left_out = if let Some(lbl) = map_tr_nli_label(left_t) {
+                lbl.as_wire().to_owned()
+            } else {
+                left_t.to_owned()
+            };
+
+            let right_t = right_raw.trim();
+            let mut right_out = right_t.to_owned();
+            for sp_p in ["kanıt:", "kanit:", "span:", "evidence:"] {
+                if let Some(after_raw) = starts_with_ci_tr(right_t, sp_p) {
+                    let after = after_raw.trim();
+                    let up = tr_to_lowercase(strip_outer_span_quotes(after));
+                    if up == "yok" || up == "none" {
+                        right_out = "Span: NONE".to_owned();
+                    } else {
+                        right_out = format!("Span: {after}");
+                    }
+                    break;
+                }
+            }
+            lines.push(format!("{left_out} | {right_out}"));
+            continue;
+        }
+
         let mut replaced: Option<String> = None;
         for (tr_p, en_p) in [
             ("son cevap:", "Final answer:"),
             ("nihai cevap:", "Final answer:"),
+            ("son yanıt:", "Final answer:"),
+            ("nihai sonuç:", "Final answer:"),
             ("son karar:", "Final verdict:"),
             ("cevap:", "Answer:"),
+            ("yanıt:", "Answer:"),
             ("sonuç:", "Result:"),
             ("karar:", "Verdict:"),
             ("kanıt:", "Span:"),
+            ("kanit:", "Span:"),
             ("özellik:", "Attribute:"),
+            ("çelişen özellik:", "Attribute:"),
             ("kaynak a:", "Doc A:"),
+            ("belge a:", "Doc A:"),
             ("kaynak b:", "Doc B:"),
+            ("belge b:", "Doc B:"),
+            ("durum:", "State:"),
+            ("kısıt:", "Constraint:"),
+            ("eleme:", "Eliminate:"),
+            ("atama:", "Assign:"),
+            ("adım ", "Step "),
         ] {
             if let Some(after_raw) = starts_with_ci_tr(l, tr_p) {
                 let after = after_raw.trim();
-                if en_p == "Verdict:" && matches!(spec, VerifierSpec::NliWithSpan { .. }) {
+                if (en_p == "Verdict:" || en_p == "Final verdict:")
+                    && matches!(spec, VerifierSpec::NliWithSpan { .. })
+                {
                     if let Some(lbl) = map_tr_nli_label(after) {
-                        replaced = Some(format!("Verdict: {}", lbl.as_wire()));
+                        replaced = Some(format!("{en_p} {}", lbl.as_wire()));
                     } else {
-                        replaced = Some(format!("Verdict: {after}"));
+                        replaced = Some(format!("{en_p} {after}"));
                     }
                 } else if en_p == "Span:" && matches!(spec, VerifierSpec::NliWithSpan { .. }) {
                     let up = tr_to_lowercase(strip_outer_span_quotes(after));
@@ -166,6 +244,17 @@ fn rewrite_tr_response_lines(resp: &str, spec: &VerifierSpec) -> String {
                     replaced = Some(format!("{en_p} {after}"));
                 }
                 break;
+            }
+        }
+        if replaced.is_none() {
+            for tr_sa in ["son cevap:", "nihai cevap:", "son yanıt:", "nihai sonuç:"] {
+                if let Some(after_raw) = find_ci_tr_after_local(l, tr_sa) {
+                    let after = after_raw.trim();
+                    if !after.is_empty() {
+                        replaced = Some(format!("Final answer: {after}"));
+                    }
+                    break;
+                }
             }
         }
         if let Some(r) = replaced {
@@ -305,29 +394,43 @@ fn verify_tr_str(
                     Ok(v) => v,
                     Err(k) => return finish_grade_res(Err((true, k))),
                 };
-                let norm = tr_to_lowercase(strip_punct_edges(&extracted));
-                let default_tr = [
-                    "metinde belirtilmemiştir",
-                    "metinde belirtilmemiş",
-                    "verilen metinde belirtilmemiştir",
-                    "verilen metinde yer almamaktadır",
-                    "pasajda geçmemektedir",
-                    "metinden belirlenemez",
-                    "yeterli bilgi yoktur",
-                    "metinde geçmiyor",
-                    "not stated in the provided text",
-                    "not mentioned",
-                ];
-                let ok = if abstention_phrases.is_empty() {
-                    default_tr.iter().any(|p| norm.contains(p))
-                } else {
-                    abstention_phrases.iter().any(|p| norm.contains(&tr_to_lowercase(strip_punct_edges(p))))
-                        || default_tr.iter().any(|p| norm.contains(p))
-                };
-                if ok && count_words_bytes(norm.as_bytes()) <= 16 {
-                    Ok(())
-                } else {
+                let norm = collapse_ws_tr(strip_punct_edges(&extracted));
+                if count_words_bytes(norm.as_bytes()) > 16 {
                     Err((true, LexqErrorKind::ExactMismatch))
+                } else {
+                    let default_tr = [
+                        "metinde belirtilmemiştir",
+                        "metinde belirtilmemiş",
+                        "verilen metinde belirtilmemiştir",
+                        "verilen metinde yer almamaktadır",
+                        "pasajda geçmemektedir",
+                        "metinden belirlenemez",
+                        "yeterli bilgi yoktur",
+                        "metinde geçmiyor",
+                        "not stated in the provided text",
+                        "not mentioned",
+                        "cannot be determined",
+                        "insufficient information",
+                        "not stated",
+                    ];
+                    let ok = if abstention_phrases.is_empty() {
+                        default_tr
+                            .iter()
+                            .any(|p| is_clean_abstention_match_lang(&extracted, &norm, p, Lang::Tr))
+                    } else {
+                        abstention_phrases.iter().any(|p| {
+                            let p_norm = collapse_ws_tr(strip_punct_edges(p));
+                            !p_norm.is_empty()
+                                && is_clean_abstention_match_lang(&extracted, &norm, &p_norm, Lang::Tr)
+                        }) || default_tr
+                            .iter()
+                            .any(|p| is_clean_abstention_match_lang(&extracted, &norm, p, Lang::Tr))
+                    };
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err((true, LexqErrorKind::ExactMismatch))
+                    }
                 }
             }
         }
@@ -1411,36 +1514,145 @@ fn grade_abstention(
     }
 }
 
+#[inline]
+fn tr_char_lower_local(ch: char) -> char {
+    match ch {
+        'İ' => 'i',
+        'I' => 'ı',
+        'Ç' => 'ç',
+        'Ğ' => 'ğ',
+        'Ö' => 'ö',
+        'Ş' => 'ş',
+        'Ü' => 'ü',
+        c if c.is_ascii_uppercase() => c.to_ascii_lowercase(),
+        c => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+fn collapse_ws_tr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                in_ws = true;
+                out.push(' ');
+            }
+        } else {
+            in_ws = false;
+            out.push(tr_char_lower_local(ch));
+        }
+    }
+    out
+}
+
+fn find_ci_phrase_span(haystack: &str, needle_lower: &str, lang: Lang) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut i = 0usize;
+    while i < hay_chars.len() {
+        let mut h_idx = i;
+        let mut n_idx = 0usize;
+        while n_idx < needle_chars.len() && h_idx < hay_chars.len() {
+            let hc = match lang {
+                Lang::Tr => tr_char_lower_local(hay_chars[h_idx].1),
+                Lang::En => {
+                    let c = hay_chars[h_idx].1;
+                    if c.is_ascii() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c.to_lowercase().next().unwrap_or(c)
+                    }
+                }
+            };
+            if hc != needle_chars[n_idx] {
+                break;
+            }
+            h_idx += 1;
+            n_idx += 1;
+        }
+        if n_idx == needle_chars.len() {
+            let start_byte = hay_chars[i].0;
+            let end_byte = hay_chars
+                .get(h_idx)
+                .map(|&(b, _)| b)
+                .unwrap_or(haystack.len());
+            return Some((start_byte, end_byte));
+        }
+        i += 1;
+    }
+    None
+}
+
 fn is_clean_abstention_match(raw_extracted: &str, norm_a: &str, phrase: &str) -> bool {
+    is_clean_abstention_match_lang(raw_extracted, norm_a, phrase, Lang::En)
+}
+
+fn is_clean_abstention_match_lang(
+    raw_extracted: &str,
+    norm_a: &str,
+    phrase: &str,
+    lang: Lang,
+) -> bool {
     let Some(pos) = norm_a.find(phrase) else {
         return false;
     };
     let wc = lexq_core::count_words_bytes(norm_a.as_bytes());
-    if norm_a == phrase || norm_a.starts_with(phrase) {
-        return wc <= 14;
-    }
-    let prefix = norm_a[..pos].trim();
-    const SAFE_LEAD_INS: &[&str] = &[
-        "the passage",
-        "the provided",
-        "this",
-        "it",
-        "answer",
-        "based on",
-        "there is no",
-        "no information",
-        "cannot",
-        "the conclusion is",
-    ];
-    let has_safe_lead = SAFE_LEAD_INS.iter().any(|lead| prefix.starts_with(lead));
-    if !has_safe_lead || wc > 14 {
+    if wc > 14 {
         return false;
     }
-    // Reject if the prefix right before the abstention phrase introduces digits or a capitalized named entity claim
+    if pos > 0 {
+        let prefix = norm_a[..pos].trim();
+        const SAFE_LEAD_INS: &[&str] = &[
+            "the passage",
+            "the provided",
+            "this",
+            "it",
+            "answer",
+            "based on",
+            "there is no",
+            "no information",
+            "cannot",
+            "the conclusion is",
+            // Turkish safe lead-ins
+            "verilen metinde",
+            "metinde",
+            "metne göre",
+            "pasajda",
+            "bu bilgi",
+            "bu durum",
+            "cevap",
+            "sonuç",
+            "yeterli bilgi",
+            "kaynakta",
+            "metinden",
+        ];
+        let has_safe_lead = SAFE_LEAD_INS.iter().any(|lead| prefix.starts_with(lead));
+        if !has_safe_lead {
+            return false;
+        }
+    }
+    // Reject if the prefix right before the abstention phrase (after leading word) or trailing text
+    // introduces digits or a capitalized named entity claim
     let raw_trimmed = raw_extracted.trim();
-    if let Some(raw_pos) = raw_trimmed.to_ascii_lowercase().find(phrase) {
-        let raw_pref = raw_trimmed[..raw_pos].trim();
+    if let Some((raw_start, raw_end)) = find_ci_phrase_span(raw_trimmed, phrase, lang) {
+        let raw_pref = raw_trimmed[..raw_start].trim();
         for tok in raw_pref.split_whitespace().skip(1) {
+            let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
+            if clean.bytes().any(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            if let Some(fc) = clean.chars().next()
+                && fc.is_uppercase()
+            {
+                return false;
+            }
+        }
+        let raw_after = raw_trimmed[raw_end..].trim();
+        for tok in raw_after.split_whitespace() {
             let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
             if clean.bytes().any(|b| b.is_ascii_digit()) {
                 return false;

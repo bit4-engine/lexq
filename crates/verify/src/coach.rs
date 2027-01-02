@@ -141,7 +141,7 @@ pub fn diagnose_and_coach(
 
 fn tr_guidance(err_kind: LexqErrorKind, step_idx: Option<usize>) -> (&'static str, &'static str) {
     let diag = match err_kind {
-        LexqErrorKind::ForbiddenTag => "ForbiddenTag: yasak etiket (<think> veya \\boxed{}) kullanıldı.",
+        LexqErrorKind::ForbiddenTag => "ForbiddenTag: yasak düşünce veya kutu etiketi kullanıldı.",
         LexqErrorKind::NonEnglishText => "NonEnglishText: desteklenmeyen karakter veya ham işaretleme var.",
         LexqErrorKind::FormatViolation => "FormatViolation: çıktıyı tek 'Son cevap: ...' satırıyla bitir.",
         LexqErrorKind::SchemaViolation => "SchemaViolation: JSON anahtarları veya türleri şemayla uyuşmuyor.",
@@ -243,11 +243,7 @@ pub fn diagnose_and_coach_lang(
     if contains_any_sensitive(&diagnosis, &sensitive)
         || contains_any_sensitive(&rule_tip, &sensitive)
     {
-        let (safe_d, safe_t) = if lang == Lang::Tr {
-            tr_guidance(err_kind, first_error_step)
-        } else {
-            safe_fallback_guidance(err_kind)
-        };
+        let (safe_d, safe_t) = safe_fallback_guidance_lang(err_kind, lang);
         diagnosis = safe_d.to_owned();
         rule_tip = safe_t.to_owned();
     }
@@ -259,7 +255,7 @@ pub fn diagnose_and_coach_lang(
     };
     let mut coach_prompt = clamp_words(&combined, MAX_COACH_WORDS);
     if contains_any_sensitive(&coach_prompt, &sensitive) {
-        let (safe_d, safe_t) = safe_fallback_guidance(err_kind);
+        let (safe_d, safe_t) = safe_fallback_guidance_lang(err_kind, lang);
         diagnosis = safe_d.to_owned();
         rule_tip = safe_t.to_owned();
         coach_prompt = clamp_words(&format!("{diagnosis} {rule_tip}"), MAX_COACH_WORDS);
@@ -267,7 +263,16 @@ pub fn diagnose_and_coach_lang(
 
     // Never emit <think> or \boxed{} in coaching output
     if has_forbidden_tag(coach_prompt.as_bytes()) {
-        coach_prompt = "Revise the failed step using plain English checkpoints and check the requested format.".to_owned();
+        coach_prompt = match lang {
+            Lang::Tr => {
+                "Hatalı adımı sade Türkçe kontrol noktalarıyla yeniden yaz ve istenen biçimi kontrol et."
+                    .to_owned()
+            }
+            Lang::En => {
+                "Revise the failed step using plain English checkpoints and check the requested format."
+                    .to_owned()
+            }
+        };
     }
 
     let answer_leaked = contains_any_sensitive(&diagnosis, &sensitive)
@@ -996,6 +1001,78 @@ fn diagnose_order_mismatch(
         format!("OrderMismatch: all {exp_len} items present, but relative order violates a clue."),
         "Re-check every before/after clue from position 1.".to_owned(),
     )
+}
+
+pub fn safe_fallback_guidance_lang(
+    err_kind: LexqErrorKind,
+    lang: Lang,
+) -> (&'static str, &'static str) {
+    match lang {
+        Lang::En => safe_fallback_guidance(err_kind),
+        Lang::Tr => match err_kind {
+            LexqErrorKind::None => ("", ""),
+            LexqErrorKind::ForbiddenTag => (
+                "Yasak biçim etiketi algılandı.",
+                "Gizli düşünce veya kutu işareti olmadan sade yanıt ver.",
+            ),
+            LexqErrorKind::NonEnglishText => (
+                "Desteklenmeyen karakter veya ham işaretleme algılandı.",
+                "Yalnızca temiz Türkçe metin kullan.",
+            ),
+            LexqErrorKind::ParseFailure => (
+                "Yanıt biçimi ayrıştırılamadı.",
+                "İstenen açık satır düzeniyle net yanıt ver.",
+            ),
+            LexqErrorKind::FormatViolation => (
+                "Biçim kuralı ihlal edildi.",
+                "Ara adımları kısa tut ve tek nihai satırla bitir.",
+            ),
+            LexqErrorKind::ExactMismatch => (
+                "Doğrulama kuralında değer uyuşmazlığı saptandı.",
+                "Her mantıksal adımı baştan denetle ve çıktıyı düzelt.",
+            ),
+            LexqErrorKind::AliasMismatch => (
+                "Adlandırma eşleşmesi sağlanamadı.",
+                "İstenen tam adı veya geçerli eş anlamlıyı kullan.",
+            ),
+            LexqErrorKind::OrderMismatch => (
+                "Sıralama güncellemesi ipuçlarıyla çelişti.",
+                "İpuçlarını baştan tek tek izleyerek dizilimi kur.",
+            ),
+            LexqErrorKind::SchemaViolation => (
+                "JSON şeması kuralı bozuldu.",
+                "Gerekli anahtarları, türleri ve sınırları kod bloğu olmadan eşleştir.",
+            ),
+            LexqErrorKind::ConstraintViolation => (
+                "Biçimsel kural ihlal edildi.",
+                "Sayıları, zorunlu sözcükleri, yasak sözcükleri ve düzeni denetle.",
+            ),
+            LexqErrorKind::UnitMismatch => (
+                "Çıkarımda birim uyuşmazlığı saptandı.",
+                "Karşılaştırma veya çıkarma öncesi değerleri uyumlu SI birimlerine çevir.",
+            ),
+            LexqErrorKind::SpanNotGrounded | LexqErrorKind::SpanTooLong => (
+                "Kanıt alıntısı hatası.",
+                "Metinden doğrudan kısa ve birebir bir alıntı seç.",
+            ),
+            LexqErrorKind::ParametricLeak => (
+                "Metin dışından bilgi sızdırıldı.",
+                "Yalnızca verilen metindeki bilgilere dayan ve eksikse çekin.",
+            ),
+            LexqErrorKind::ConflictPairMismatch => (
+                "Kaynak karşılaştırması uyuşmadı.",
+                "Farklılaşan tek özelliği ve her iki kaynak değerini birebir bildir.",
+            ),
+            LexqErrorKind::NoProgress => (
+                "Ara adımda ilerleme sağlanmadı.",
+                "Her satırda yeni bir çıkarım veya güncelleme ekle.",
+            ),
+            LexqErrorKind::StateViolation => (
+                "Durum güncellemesi kurallarla çelişti.",
+                "İpuçlarını baştan tek tek izleyerek adımları yeniden kur.",
+            ),
+        },
+    }
 }
 
 fn safe_fallback_guidance(err_kind: LexqErrorKind) -> (&'static str, &'static str) {
